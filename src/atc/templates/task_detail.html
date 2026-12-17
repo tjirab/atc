@@ -6,7 +6,8 @@
   <div class="brand">
     <a href="/" class="btn btn-sm">&larr; Dashboard</a>
     <a href="/analytics" class="btn btn-sm">Analytics</a>
-    <img src="/assets/atc.svg" alt="atc" class="brand-logo" style="height:28px;width:28px;">
+    <img src="/assets/atc.svg" alt="atc" class="brand-logo logo-dark" style="height:28px;width:28px;">
+    <img src="/assets/atc-light.svg" alt="atc" class="brand-logo logo-light" style="height:28px;width:28px;">
     <h1>Task #{{ task.id }} · {{ task.repo_name }}#{{ task.issue_number }}</h1>
     <span class="badge badge-{{ task.status }}">{{ task.status }}</span>
   </div>
@@ -17,6 +18,7 @@
     {% if task.status in ['needs_human', 'failed', 'cancelled'] %}
       <button class="btn-primary" onclick="retryTask({{ task.id }})">Retry Task</button>
     {% endif %}
+    {% include "_theme_switcher.html" %}
   </div>
 </div>
 

@@ -179,3 +179,48 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
         r_del = client.delete(f"/api/repos/{repo_id}")
         assert r_del.status_code == 200
         assert r_del.json()["deleted"] is True
+
+
+def test_theme_switcher_and_light_assets(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir))
+    task = db.create_task(repo["id"], 42, issue_title="Theme check", status="queued")
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        r_light_logo = client.get("/assets/atc-light.svg")
+        assert r_light_logo.status_code == 200
+        assert "<svg" in r_light_logo.text
+
+        for path in ("/", "/analytics", f"/tasks/{task['id']}"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            html = resp.text
+
+            assert ':root[data-theme="light"]' in html
+            assert "color-scheme: light;" in html
+            assert html.index("localStorage.getItem('atc-theme')") < html.index("<style>")
+
+            assert 'class="theme-switcher"' in html
+            assert 'data-theme-choice="light"' in html
+            assert 'data-theme-choice="dark"' in html
+            assert 'data-theme-choice="system"' in html
+
+            assert 'src="/assets/atc.svg"' in html
+            assert "logo-dark" in html
+            assert 'src="/assets/atc-light.svg"' in html
+            assert "logo-light" in html
+
+            assert "prefers-color-scheme: light" in html
+            assert "function setTheme" in html
+            assert "addEventListener('storage'" in html
+
