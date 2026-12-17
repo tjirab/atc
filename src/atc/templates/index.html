@@ -4,7 +4,8 @@
 {% block content %}
 <div class="header">
   <div class="brand">
-    <img src="/assets/atc.svg" alt="atc" class="brand-logo">
+    <img src="/assets/atc.svg" alt="atc" class="brand-logo logo-dark">
+    <img src="/assets/atc-light.svg" alt="atc" class="brand-logo logo-light">
     <div>
       <div class="row-flex" style="gap:10px;">
         <h1>atc</h1>
@@ -20,6 +21,7 @@
     <a href="/analytics" class="btn">Analytics</a>
     <button onclick="togglePlugins()">Plugins</button>
     <button onclick="toggleSettings()">Settings</button>
+    {% include "_theme_switcher.html" %}
   </div>
 </div>
 

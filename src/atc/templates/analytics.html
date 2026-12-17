@@ -5,7 +5,8 @@
 <div class="header">
   <div class="brand">
     <a href="/" class="btn btn-sm">&larr; Dashboard</a>
-    <img src="/assets/atc.svg" alt="atc" class="brand-logo" style="height:28px;width:28px;">
+    <img src="/assets/atc.svg" alt="atc" class="brand-logo logo-dark" style="height:28px;width:28px;">
+    <img src="/assets/atc-light.svg" alt="atc" class="brand-logo logo-light" style="height:28px;width:28px;">
     <div>
       <h1>Analytics &amp; Audit</h1>
       <div class="brand-sub">Spend &amp; duration by step, task, repo, model, and over time</div>
@@ -16,6 +17,7 @@
     <a id="export-steps-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps">Export CSV (Steps)</a>
     <a id="export-turns-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=turns">Export CSV (Turns)</a>
     <a id="export-steps-json" class="btn btn-sm" href="/api/audit/export?format=json&amp;scope=steps">Export JSON</a>
+    {% include "_theme_switcher.html" %}
   </div>
 </div>
 
