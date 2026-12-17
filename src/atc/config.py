@@ -1,32 +1,35 @@
-"""Configuration constants and path resolution for atc."""
+"""Configuration constants and cross-platform path resolution for atc."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-
-def find_project_root() -> Path:
-    """Resolve the repository root containing schemas and assets."""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        if (parent / "schemas" / "worker.schema.json").is_file():
-            return parent
-    return Path.cwd()
+PACKAGE_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = PACKAGE_DIR / "assets"
+WORKER_SCHEMA_PATH = PACKAGE_DIR / "schemas" / "worker.schema.json"
+REVIEW_SCHEMA_PATH = PACKAGE_DIR / "schemas" / "review.schema.json"
 
 
-PROJECT_ROOT = find_project_root()
-ASSETS_DIR = PROJECT_ROOT / "assets"
-WORKER_SCHEMA_PATH = PROJECT_ROOT / "schemas" / "worker.schema.json"
-REVIEW_SCHEMA_PATH = PROJECT_ROOT / "schemas" / "review.schema.json"
+def default_db_path() -> Path:
+    """Return the OS-appropriate default SQLite database path."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "atc" / "atc.db"
+    state_home = os.environ.get("XDG_STATE_HOME")
+    base = Path(state_home).expanduser() if state_home else (Path.home() / ".local" / "state")
+    return base / "atc" / "atc.db"
 
-DEFAULT_DB_PATH = Path.home() / ".local" / "state" / "atc" / "atc.db"
+
+DEFAULT_DB_PATH = default_db_path()
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "runner_enabled": "false",
     "default_agent": "agy",
     "default_review_agent": "",
     "default_task_provider": "github",
+    "worker_command": "/process-task",
+    "review_command": "/review",
     "quota_group": "Gemini Models",
     "min_5h_pct": "20",
     "min_weekly_pct": "15",
@@ -56,4 +59,4 @@ def resolve_db_path(cli_db: str | Path | None = None) -> Path:
     env_db = os.environ.get("ATC_DB")
     if env_db:
         return Path(env_db).expanduser().resolve()
-    return DEFAULT_DB_PATH
+    return default_db_path()

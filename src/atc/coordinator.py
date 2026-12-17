@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import shutil
 import subprocess
+import sys
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,17 +58,26 @@ def _extract_step_label(step: dict[str, Any]) -> str:
     return single_line[:160]
 
 
-def _send_macos_notification(title: str, body: str) -> None:
-    """Best-effort macOS desktop notification via osascript."""
+def _send_desktop_notification(title: str, body: str) -> None:
+    """Best-effort desktop notification on macOS (osascript) or Linux (notify-send)."""
     try:
-        script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
-        subprocess.run(
-            ["osascript", "-e", script],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            check=False,
-        )
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+            subprocess.run(
+                ["osascript", "-e", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        elif sys.platform.startswith("linux") and shutil.which("notify-send"):
+            subprocess.run(
+                ["notify-send", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
     except Exception:
         pass
 
@@ -516,7 +527,7 @@ class Coordinator:
                 f"Coordinator paused cleanly (resets {report.weekly_reset or 'unknown'})."
             )
             self._record_log(msg)
-            _send_macos_notification("atc paused", msg)
+            _send_desktop_notification("atc paused", msg)
             self._broadcast_state()
             return False
 
@@ -531,7 +542,7 @@ class Coordinator:
                 f"5h quota at {report.five_h_pct}% (< {min_5h}% floor); "
                 f"waiting {wait_secs}s until {wake_at}."
             )
-            _send_macos_notification(
+            _send_desktop_notification(
                 "atc waiting for 5h quota",
                 f"5h quota at {report.five_h_pct}%. Sleeping {wait_secs // 60}m.",
             )
@@ -700,7 +711,8 @@ class Coordinator:
                 repo_path, str(issue_num), repo["queue_label"], repo["in_progress_label"]
             )
 
-        prompt = build_worker_prompt(issue_num)
+        worker_cmd = self.db.get_settings().get("worker_command", "/process-task")
+        prompt = build_worker_prompt(issue_num, command=worker_cmd)
         result = await self._run_turn_with_retries(
             task_id=task_id,
             repo=repo,
@@ -793,7 +805,8 @@ class Coordinator:
         self.db.update_task(task_id, status="reviewing", phase="review")
         self._broadcast_state()
 
-        prompt = build_review_prompt(pr_number, repo["queue_label"])
+        review_cmd = self.db.get_settings().get("review_command", "/review")
+        prompt = build_review_prompt(pr_number, repo["queue_label"], command=review_cmd)
         result = await self._run_turn_with_retries(
             task_id=task_id,
             repo=repo,
@@ -846,7 +859,7 @@ class Coordinator:
                 blocking_issues=[],
                 finished_at=_utc_iso(),
             )
-            _send_macos_notification(
+            _send_desktop_notification(
                 f"atc ({repo['name']})",
                 f"PR #{pr_number} for #{issue_num} approved and ready",
             )
@@ -1187,6 +1200,6 @@ class Coordinator:
             fields.update(extra_fields)
         self.db.update_task(task_id, **fields)
         self._record_log(f"Task #{task_id} flagged {status}: {reason[:120]}", task_id=task_id)
-        _send_macos_notification(
+        _send_desktop_notification(
             f"atc ({repo['name']})", f"Issue #{issue_number} needs human attention"
         )

@@ -166,7 +166,7 @@ class Database:
                 )
 
     def _ensure_columns(self, conn: sqlite3.Connection) -> None:
-        """Idempotently add extensibility columns when upgrading an agy-runner DB."""
+        """Idempotently add columns when upgrading an older atc SQLite database."""
         migrations: dict[str, list[tuple[str, str]]] = {
             "repos": [
                 ("task_provider", "TEXT NOT NULL DEFAULT 'github'"),

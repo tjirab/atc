@@ -77,7 +77,7 @@ class StubTaskProvider:
 
 
 def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
-    repo_dir = tmp_path / "tff"
+    repo_dir = tmp_path / "alpha"
     repo_dir.mkdir()
 
     db = Database(tmp_path / "atc.db")
@@ -169,7 +169,7 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
 
         r_detail = client.get(f"/tasks/{task_id}")
         assert r_detail.status_code == 200
-        assert "tff#15" in r_detail.text
+        assert "alpha#15" in r_detail.text
 
         # Init labels
         r_labels = client.post(f"/api/repos/{repo_id}/init-labels")

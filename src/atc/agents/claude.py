@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import shutil
-import signal
 from typing import Any
 
 from atc.agents.agy import extract_structured_output, is_quota_error_text
@@ -17,6 +15,8 @@ from atc.agents.base import (
     EventCallback,
     QuotaReport,
     TokenUsage,
+    subprocess_session_kwargs,
+    terminate_process_group,
 )
 
 CLAUDE_MODELS: list[dict[str, str]] = [
@@ -70,12 +70,12 @@ class ClaudeCodeAgentProvider:
             cwd=str(request.workdir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+            **subprocess_session_kwargs(),
         )
         try:
             stdout_b, stderr_b = await proc.communicate()
         except asyncio.CancelledError:
-            await self._terminate_process_group(proc)
+            await terminate_process_group(proc)
             raise
 
         stdout = stdout_b.decode("utf-8", errors="replace").strip()
@@ -134,16 +134,3 @@ class ClaudeCodeAgentProvider:
             is_quota_error=is_quota_error_text(f"{error_msg}\n{stderr}"),
             return_code=rc,
         )
-
-    async def _terminate_process_group(self, proc: asyncio.subprocess.Process) -> None:
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                await proc.wait()

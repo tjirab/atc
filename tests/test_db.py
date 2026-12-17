@@ -5,7 +5,33 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
+from atc.config import (
+    ASSETS_DIR,
+    PACKAGE_DIR,
+    REVIEW_SCHEMA_PATH,
+    WORKER_SCHEMA_PATH,
+    resolve_db_path,
+)
 from atc.db import Database
+
+
+def test_bundled_assets_and_portable_db_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert WORKER_SCHEMA_PATH.is_file()
+    assert REVIEW_SCHEMA_PATH.is_file()
+    assert (ASSETS_DIR / "atc.svg").is_file()
+    assert PACKAGE_DIR in WORKER_SCHEMA_PATH.parents
+    assert PACKAGE_DIR in ASSETS_DIR.parents
+
+    monkeypatch.delenv("ATC_DB", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert resolve_db_path() == (tmp_path / "xdg" / "atc" / "atc.db")
+
+    monkeypatch.setenv("ATC_DB", str(tmp_path / "custom.db"))
+    assert resolve_db_path() == (tmp_path / "custom.db").resolve()
 
 
 def test_schema_and_settings_roundtrip(tmp_path: Path) -> None:
@@ -26,8 +52,8 @@ def test_schema_and_settings_roundtrip(tmp_path: Path) -> None:
 def test_repo_crud_with_providers(tmp_path: Path) -> None:
     db = Database(tmp_path / "atc.db")
     repo = db.add_repo(
-        "tff",
-        "/tmp/tff",
+        "alpha",
+        str(tmp_path / "alpha"),
         task_provider="github",
         task_providers=["github", "local", "github"],
         agent_provider="agy",
@@ -74,8 +100,8 @@ def test_repo_crud_with_providers(tmp_path: Path) -> None:
     assert db.list_repos() == []
 
 
-def test_legacy_agy_runner_db_migration(tmp_path: Path) -> None:
-    """Pointing atc Database at an agy-runner SQLite DB upgrades columns without data loss."""
+def test_legacy_db_migration(tmp_path: Path) -> None:
+    """Pointing atc Database at a legacy SQLite DB upgrades columns without data loss."""
     legacy_path = tmp_path / "runner.db"
     conn = sqlite3.connect(str(legacy_path))
     conn.executescript(
@@ -142,7 +168,7 @@ def test_legacy_agy_runner_db_migration(tmp_path: Path) -> None:
             finished_at TEXT
         );
         INSERT INTO repos (name, path, created_at)
-            VALUES ('tff', '/tmp/tff', '2026-12-17T00:00:00Z');
+            VALUES ('alpha', '/repos/alpha', '2026-12-17T00:00:00Z');
         INSERT INTO tasks (repo_id, issue_number, status, phase, started_at, updated_at)
             VALUES (1, 42, 'approved', 'done', '2026-12-17T00:00:00Z', '2026-12-17T00:05:00Z');
         INSERT INTO turns (task_id, kind, round, status, total_tokens, started_at)

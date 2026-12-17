@@ -56,6 +56,14 @@
         <select id="settings-task-provider" name="default_task_provider" style="width:100%"></select>
       </label>
       <label>
+        <div class="muted" style="font-size:12px;">Worker Command (optional)</div>
+        <input name="worker_command" placeholder="/process-task" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Review Command (optional)</div>
+        <input name="review_command" placeholder="/review" style="width:100%" />
+      </label>
+      <label>
         <div class="muted" style="font-size:12px;">Quota Group</div>
         <input name="quota_group" style="width:100%" />
       </label>
@@ -147,7 +155,7 @@
     <h2 class="card-title" style="margin:0;">Repositories</h2>
     <div class="spacer"></div>
     <form onsubmit="addRepo(event)" class="row-flex">
-      <input id="new-repo-path" placeholder="/Users/bartschuijt/git/my-repo" style="width:240px" required />
+      <input id="new-repo-path" placeholder="~/code/my-repo" style="width:240px" required />
       <select id="new-repo-provider" title="Task Provider"></select>
       <select id="new-repo-agent" title="Worker Agent"></select>
       <input id="new-repo-label" value="auto-ready" style="width:110px" title="Queue label" />
@@ -580,7 +588,7 @@
     filterSel.value = prevFilter;
 
     if (!repos.length) {
-      grid.innerHTML = '<div class="muted">No repositories configured. Add <code>/Users/bartschuijt/git/tff</code> or <code>dpf</code> above.</div>';
+      grid.innerHTML = '<div class="muted">No repositories configured. Add a local repository path (e.g. <code>~/code/my-repo</code>) above.</div>';
       return;
     }
 

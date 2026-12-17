@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import shutil
-import signal
 from typing import Any
 
 from atc.agents.agy import extract_structured_output, is_quota_error_text, parse_stream_event
@@ -16,6 +14,8 @@ from atc.agents.base import (
     EventCallback,
     QuotaReport,
     TokenUsage,
+    subprocess_session_kwargs,
+    terminate_process_group,
 )
 
 CODEX_MODELS: list[dict[str, str]] = [
@@ -65,7 +65,7 @@ class CodexAgentProvider:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=10 * 1024 * 1024,
-            start_new_session=True,
+            **subprocess_session_kwargs(),
         )
 
         thread_id = request.resume_conv_id
@@ -114,7 +114,7 @@ class CodexAgentProvider:
             rc = await proc.wait()
             await stderr_task
         except asyncio.CancelledError:
-            await self._terminate_process_group(proc)
+            await terminate_process_group(proc)
             stderr_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await stderr_task
@@ -136,16 +136,3 @@ class CodexAgentProvider:
             is_quota_error=is_quota_error_text(f"{error_msg}\n{stderr_text}"),
             return_code=rc,
         )
-
-    async def _terminate_process_group(self, proc: asyncio.subprocess.Process) -> None:
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                await proc.wait()

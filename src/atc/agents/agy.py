@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import re
 import shutil
-import signal
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +18,8 @@ from atc.agents.base import (
     QuotaGroup,
     QuotaReport,
     TokenUsage,
+    subprocess_session_kwargs,
+    terminate_process_group,
 )
 
 QUOTA_ERROR_RE = re.compile(
@@ -195,7 +195,7 @@ class AgyAgentProvider:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=10 * 1024 * 1024,
-            start_new_session=True,
+            **subprocess_session_kwargs(),
         )
 
         conversation_id = request.resume_conv_id
@@ -249,7 +249,7 @@ class AgyAgentProvider:
             rc = await proc.wait()
             await stderr_task
         except asyncio.CancelledError:
-            await self._terminate_process_group(proc)
+            await terminate_process_group(proc)
             stderr_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await stderr_task
@@ -291,16 +291,3 @@ class AgyAgentProvider:
             is_quota_error=is_quota_error_text(err),
             return_code=rc,
         )
-
-    async def _terminate_process_group(self, proc: asyncio.subprocess.Process) -> None:
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                await proc.wait()

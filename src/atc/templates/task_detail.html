@@ -35,7 +35,7 @@
         <td>
           {% if task.worker_conv_id %}
             <div class="row-flex">
-              <code id="resume-cmd" class="mono">agy --resume {{ task.worker_conv_id }}</code>
+              <code id="resume-cmd" class="mono">{{ task.agent_provider or 'agy' }} --resume {{ task.worker_conv_id }}</code>
               <button class="btn-sm" onclick="copyResume()">Copy</button>
             </div>
           {% else %}-{% endif %}
