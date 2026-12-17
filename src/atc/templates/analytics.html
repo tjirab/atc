@@ -1,0 +1,367 @@
+{% extends "base.html" %}
+{% block title %}Analytics &amp; Audit · atc{% endblock %}
+
+{% block content %}
+<div class="header">
+  <div class="brand">
+    <a href="/" class="btn btn-sm">&larr; Dashboard</a>
+    <img src="/assets/atc.svg" alt="atc" class="brand-logo" style="height:28px;width:28px;">
+    <div>
+      <h1>Analytics &amp; Audit</h1>
+      <div class="brand-sub">Spend &amp; duration by step, task, repo, model, and over time</div>
+    </div>
+  </div>
+  <div class="actions">
+    <a id="export-steps-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps">Export CSV (Steps)</a>
+    <a id="export-turns-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=turns">Export CSV (Turns)</a>
+    <a id="export-steps-json" class="btn btn-sm" href="/api/audit/export?format=json&amp;scope=steps">Export JSON</a>
+  </div>
+</div>
+
+<!-- Filter Bar -->
+<div class="card">
+  <div class="row-flex" style="gap:14px;">
+    <label class="row-flex" style="gap:6px;">
+      <span class="muted" style="font-size:12px;">Repository</span>
+      <select id="filter-repo" onchange="reloadAnalytics()">
+        <option value="">All Repositories</option>
+        {% for r in repos %}
+          <option value="{{ r.id }}">{{ r.name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="row-flex" style="gap:6px;">
+      <span class="muted" style="font-size:12px;">Model</span>
+      <select id="filter-model" onchange="reloadAnalytics()">
+        <option value="">All Models</option>
+      </select>
+    </label>
+    <label class="row-flex" style="gap:6px;">
+      <span class="muted" style="font-size:12px;">Window</span>
+      <select id="filter-days" onchange="reloadAnalytics()">
+        <option value="7">Last 7 days</option>
+        <option value="30" selected>Last 30 days</option>
+        <option value="90">Last 90 days</option>
+        <option value="0">All time</option>
+      </select>
+    </label>
+    <div class="spacer"></div>
+    <button class="btn-sm" onclick="reloadAnalytics()">Refresh</button>
+  </div>
+</div>
+
+<!-- Summary KPIs -->
+<div class="card">
+  <h2 class="card-title">Global / Filtered Summary</h2>
+  <div class="grid-4" id="summary-kpis"></div>
+</div>
+
+<!-- Over Time Chart -->
+<div class="card">
+  <div class="row-flex" style="margin-bottom:10px;">
+    <h2 class="card-title" style="margin:0;">Spend &amp; Duration Over Time</h2>
+    <div class="spacer"></div>
+    <button id="metric-tokens-btn" class="btn-sm btn-primary" onclick="setChartMetric('tokens')">Tokens / Day</button>
+    <button id="metric-dur-btn" class="btn-sm" onclick="setChartMetric('duration')">Duration / Day</button>
+  </div>
+  <div id="over-time-chart" style="width:100%; overflow-x:auto;"></div>
+</div>
+
+<!-- Phase & Step Type Breakdown -->
+<div class="grid-2">
+  <div class="card">
+    <h2 class="card-title">By Task Phase</h2>
+    <div id="by-phase-box"></div>
+  </div>
+  <div class="card">
+    <h2 class="card-title">By Execution Step / Tool</h2>
+    <div id="by-step-box"></div>
+  </div>
+</div>
+
+<!-- By Repository & By Model -->
+<div class="grid-2">
+  <div class="card">
+    <h2 class="card-title">By Repository</h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Repo</th>
+            <th>Tasks</th>
+            <th>Turns</th>
+            <th>Total Tokens</th>
+            <th>Avg / Task</th>
+            <th>Duration</th>
+          </tr>
+        </thead>
+        <tbody id="by-repo-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card">
+    <h2 class="card-title">By Model</h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Turns</th>
+            <th>Tokens</th>
+            <th>Cache Hit</th>
+            <th>Duration</th>
+            <th>Tok/s</th>
+          </tr>
+        </thead>
+        <tbody id="by-model-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Heaviest Tasks & Slowest Steps -->
+<div class="grid-2">
+  <div class="card">
+    <h2 class="card-title">Heaviest Tasks (Top Spend)</h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Task</th>
+            <th>Status</th>
+            <th>Rounds</th>
+            <th>Tokens</th>
+            <th>Duration</th>
+          </tr>
+        </thead>
+        <tbody id="heaviest-tasks-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card">
+    <h2 class="card-title">Slowest &amp; Top-Spend Individual Steps</h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Task / Phase</th>
+            <th>Step</th>
+            <th>Detail</th>
+            <th>Duration</th>
+            <th>Tokens</th>
+          </tr>
+        </thead>
+        <tbody id="slowest-steps-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let ANALYTICS = {{ initial_analytics | tojson }};
+  let CHART_METRIC = 'tokens';
+
+  function currentFilterParams() {
+    const repo_id = document.getElementById('filter-repo').value;
+    const model = document.getElementById('filter-model').value;
+    const days = document.getElementById('filter-days').value;
+    const qs = new URLSearchParams();
+    if (repo_id) qs.set('repo_id', repo_id);
+    if (model) qs.set('model', model);
+    qs.set('days', days || '0');
+    return qs;
+  }
+
+  function updateExportLinks() {
+    const base = currentFilterParams();
+    const sCsv = new URLSearchParams(base); sCsv.set('format', 'csv'); sCsv.set('scope', 'steps');
+    const tCsv = new URLSearchParams(base); tCsv.set('format', 'csv'); tCsv.set('scope', 'turns');
+    const sJson = new URLSearchParams(base); sJson.set('format', 'json'); sJson.set('scope', 'steps');
+    document.getElementById('export-steps-csv').href = `/api/audit/export?${sCsv.toString()}`;
+    document.getElementById('export-turns-csv').href = `/api/audit/export?${tCsv.toString()}`;
+    document.getElementById('export-steps-json').href = `/api/audit/export?${sJson.toString()}`;
+  }
+
+  async function reloadAnalytics() {
+    updateExportLinks();
+    try {
+      const res = await fetch(`/api/analytics?${currentFilterParams().toString()}`);
+      if (!res.ok) throw new Error(res.statusText);
+      ANALYTICS = await res.json();
+      renderAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function setChartMetric(metric) {
+    CHART_METRIC = metric;
+    document.getElementById('metric-tokens-btn').className = metric === 'tokens' ? 'btn-sm btn-primary' : 'btn-sm';
+    document.getElementById('metric-dur-btn').className = metric === 'duration' ? 'btn-sm btn-primary' : 'btn-sm';
+    renderOverTime();
+  }
+
+  function renderModelFilter() {
+    const sel = document.getElementById('filter-model');
+    const prev = sel.value;
+    const models = ANALYTICS.available_models || [];
+    sel.innerHTML = '<option value="">All Models</option>' +
+      models.map(m => `<option value="${m}">${m}</option>`).join('');
+    sel.value = models.includes(prev) ? prev : '';
+  }
+
+  function renderSummary() {
+    const s = ANALYTICS.summary || {};
+    document.getElementById('summary-kpis').innerHTML = `
+      <div>
+        <div class="kpi-value" style="color:var(--sky)">${fmtNum(s.total_tokens)}</div>
+        <div class="kpi-sub">In ${fmtNum(s.input_tokens)} · Out ${fmtNum(s.output_tokens)} · Think ${fmtNum(s.thinking_tokens)}</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--apricot)">${fmtDur(s.total_duration_seconds)}</div>
+        <div class="kpi-sub">${s.total_tasks || 0} tasks (${s.approved_count || 0} approved) · ${s.total_turns || 0} turns</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--sage)">${fmtNum(s.avg_task_tokens)}</div>
+        <div class="kpi-sub">Avg Tokens / Task · Avg ${fmtDur(s.avg_task_duration_seconds)}</div>
+      </div>
+      <div>
+        <div class="kpi-value">${s.cache_hit_pct || 0}%</div>
+        <div class="kpi-sub">Cache Hit · ${fmtNum(s.total_steps)} audited steps</div>
+      </div>`;
+  }
+
+  function renderOverTime() {
+    const container = document.getElementById('over-time-chart');
+    const series = ANALYTICS.over_time || [];
+    if (!series.length) {
+      container.innerHTML = '<div class="muted">No activity in the selected window.</div>';
+      return;
+    }
+    const W = Math.max(640, series.length * 46);
+    const H = 190;
+    const padL = 56, padR = 16, padT = 16, padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxVal = Math.max(1, ...series.map(d => CHART_METRIC === 'tokens' ? d.total_tokens : d.total_duration_seconds));
+    const barGap = 8;
+    const barW = Math.max(12, Math.floor((plotW / series.length) - barGap));
+
+    const bars = series.map((d, idx) => {
+      const val = CHART_METRIC === 'tokens' ? d.total_tokens : d.total_duration_seconds;
+      const barH = Math.max(2, Math.round((val / maxVal) * plotH));
+      const x = padL + idx * (barW + barGap);
+      const y = padT + (plotH - barH);
+      const fill = CHART_METRIC === 'tokens' ? 'var(--sky)' : 'var(--apricot)';
+      const tip = `${d.date}: ${fmtNum(d.total_tokens)} tokens, ${fmtDur(d.total_duration_seconds)} (${d.task_count} tasks, ${d.turn_count} turns)`;
+      const label = d.date.slice(5);
+      return `
+        <g>
+          <title>${tip}</title>
+          <rect x="${x}" y="${y}" width="${barW}" height="${barH}" rx="3" fill="${fill}" opacity="0.88" />
+          <text x="${x + barW / 2}" y="${H - 12}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)">${label}</text>
+        </g>`;
+    }).join('');
+
+    const maxLabel = CHART_METRIC === 'tokens' ? fmtNum(maxVal) : fmtDur(maxVal);
+    container.innerHTML = `
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:190px; display:block;">
+        <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3,3" />
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--border)" />
+        <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--mono)">${maxLabel}</text>
+        <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--mono)">0</text>
+        ${bars}
+      </svg>`;
+  }
+
+  function renderBarBreakdown(containerId, items, keyField, emptyMsg) {
+    const el = document.getElementById(containerId);
+    if (!items || !items.length) {
+      el.innerHTML = `<div class="muted">${emptyMsg}</div>`;
+      return;
+    }
+    el.innerHTML = items.map(item => `
+      <div style="margin-bottom:12px;">
+        <div class="row-flex" style="font-size:12px;">
+          <strong class="mono">${item[keyField]}</strong>
+          <span class="muted">${item.turn_count ?? item.step_count}×</span>
+          <span class="spacer"></span>
+          <span class="mono">${fmtNum(item.total_tokens)} tok (${item.pct_tokens}%) · ${fmtDur(item.total_duration_seconds)} (${item.pct_duration}%)</span>
+        </div>
+        <div class="grid-2" style="gap:8px; margin-top:4px;">
+          <div class="progress-track" title="Token share"><div class="progress-fill" style="width:${item.pct_tokens}%; background:var(--sky);"></div></div>
+          <div class="progress-track" title="Duration share"><div class="progress-fill" style="width:${item.pct_duration}%; background:var(--apricot);"></div></div>
+        </div>
+      </div>`).join('');
+  }
+
+  function renderTables() {
+    const repos = ANALYTICS.by_repo || [];
+    document.getElementById('by-repo-tbody').innerHTML = repos.length
+      ? repos.map(r => `
+          <tr>
+            <td class="mono"><strong>${r.repo_name}</strong></td>
+            <td class="mono">${r.task_count} (${r.approved_count} ok)</td>
+            <td class="mono">${r.turn_count}</td>
+            <td class="mono">${fmtNum(r.total_tokens)}</td>
+            <td class="mono">${fmtNum(r.avg_task_tokens)}</td>
+            <td class="mono">${fmtDur(r.total_duration_seconds)}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="6" class="muted">No repository turns recorded.</td></tr>';
+
+    const models = ANALYTICS.by_model || [];
+    document.getElementById('by-model-tbody').innerHTML = models.length
+      ? models.map(m => `
+          <tr>
+            <td class="mono"><strong>${m.model}</strong></td>
+            <td class="mono">${m.turn_count}</td>
+            <td class="mono">${fmtNum(m.total_tokens)}</td>
+            <td class="mono">${m.cache_hit_pct}%</td>
+            <td class="mono">${fmtDur(m.total_duration_seconds)}</td>
+            <td class="mono">${m.tokens_per_second}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="6" class="muted">No model telemetry recorded.</td></tr>';
+
+    const tasks = ANALYTICS.heaviest_tasks || [];
+    document.getElementById('heaviest-tasks-tbody').innerHTML = tasks.length
+      ? tasks.map(t => `
+          <tr>
+            <td>
+              <a href="/tasks/${t.task_id}" class="mono"><strong>${t.repo_name}#${t.issue_number}</strong></a>
+              <div class="muted" style="font-size:11px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${t.issue_title || ''}</div>
+            </td>
+            <td><span class="badge badge-${t.status}">${t.status}</span></td>
+            <td class="mono">${t.round}</td>
+            <td class="mono">${fmtNum(t.total_tokens)}</td>
+            <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No tasks recorded.</td></tr>';
+
+    const steps = ANALYTICS.slowest_steps || [];
+    document.getElementById('slowest-steps-tbody').innerHTML = steps.length
+      ? steps.map(s => `
+          <tr>
+            <td class="mono"><a href="/tasks/${s.task_id}">${s.repo_name}#${s.issue_number}</a> <span class="muted">${s.turn_kind} r${s.round}</span></td>
+            <td class="mono"><span class="badge badge-provider">${s.tool_name || s.step_type}</span></td>
+            <td class="mono muted" style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${s.label}">${s.label}</td>
+            <td class="mono"><strong>${fmtDur(s.duration_seconds)}</strong></td>
+            <td class="mono">${fmtNum(s.total_tokens)}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No step-level rows recorded yet (populated as new turns run).</td></tr>';
+  }
+
+  function renderAll() {
+    renderModelFilter();
+    renderSummary();
+    renderOverTime();
+    renderBarBreakdown('by-phase-box', ANALYTICS.by_phase, 'kind', 'No turn phases recorded.');
+    renderBarBreakdown('by-step-box', ANALYTICS.by_step_type, 'step_key', 'No step telemetry recorded yet.');
+    renderTables();
+  }
+
+  updateExportLinks();
+  renderAll();
+</script>
+{% endblock %}

@@ -1,0 +1,492 @@
+"""Tests for Coordinator multi-agent, multi-provider orchestration."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from atc.agents import (
+    AgentRegistry,
+    AgentTurnRequest,
+    AgentTurnResult,
+    EventCallback,
+    QuotaBucket,
+    QuotaGroup,
+    QuotaReport,
+    TokenUsage,
+)
+from atc.coordinator import Coordinator
+from atc.db import Database
+from atc.providers import TaskProviderRegistry, WorkItem
+
+
+def make_quota(five_h: float = 0.9, weekly: float = 0.9) -> QuotaReport:
+    return QuotaReport(
+        selected_group="Gemini Models",
+        fetched_at="2026-12-17T14:00:00Z",
+        groups=[
+            QuotaGroup(
+                name="Gemini Models",
+                description="Gemini",
+                buckets=[
+                    QuotaBucket("w", "Weekly", "weekly", weekly, "2026-12-23T16:00:00Z"),
+                    QuotaBucket("5h", "5h", "5h", five_h, "2026-12-17T18:00:00Z"),
+                ],
+            )
+        ],
+    )
+
+
+class FakeTaskProvider:
+    name = "github"
+    display_name = "Fake GitHub"
+
+    def __init__(self, queued: list[WorkItem] | None = None) -> None:
+        self.queued = queued or []
+        self.open_reviews = 0
+        self.transitions: list[tuple[str, str | None, str | None]] = []
+        self.ready_reviews: list[str] = []
+        self.comments: list[tuple[str, str, str]] = []
+
+    async def validate_workspace(self, path: str | Path) -> Path:
+        return Path(path).resolve()
+
+    async def count_open_reviews(self, workspace: Path) -> int:
+        return self.open_reviews
+
+    async def list_queued_items(
+        self, workspace: Path, queue_filter: str, limit: int = 20
+    ) -> list[WorkItem]:
+        return list(self.queued)
+
+    async def get_item(self, workspace: Path, item_id: str) -> WorkItem:
+        return WorkItem(
+            id=str(item_id),
+            title=f"Issue {item_id}",
+            url=f"https://github.com/org/repo/issues/{item_id}",
+        )
+
+    async def transition_item(
+        self, workspace: Path, item_id: str, remove_tag: str | None, add_tag: str | None
+    ) -> None:
+        self.transitions.append((item_id, remove_tag, add_tag))
+
+    async def mark_review_ready(self, workspace: Path, review_id: str) -> None:
+        self.ready_reviews.append(review_id)
+
+    async def post_comment(
+        self, workspace: Path, target_kind: str, target_id: str, body: str
+    ) -> None:
+        self.comments.append((target_kind, target_id, body))
+
+    async def init_tags(self, workspace: Path, tags: dict[str, tuple[str, str]]) -> None:
+        return None
+
+
+class FakeAgentProvider:
+    def __init__(
+        self,
+        name: str,
+        quota: QuotaReport | None,
+        turns: list[AgentTurnResult],
+    ) -> None:
+        self.name = name
+        self.display_name = f"Fake {name}"
+        self.quota = quota
+        self.turns = list(turns)
+        self.requests: list[AgentTurnRequest] = []
+
+    async def fetch_quota(self, quota_group: str) -> QuotaReport | None:
+        self.last_quota_group = quota_group
+        return self.quota
+
+    def is_available(self) -> bool:
+        return True
+
+    async def list_models(self) -> list[dict[str, str]]:
+        return [{"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"}]
+
+    async def run_turn(
+        self,
+        request: AgentTurnRequest,
+        on_event: EventCallback | None = None,
+    ) -> AgentTurnResult:
+        self.requests.append(request)
+        return self.turns.pop(0)
+
+
+def make_registries(
+    agents: list[FakeAgentProvider],
+    provider: FakeTaskProvider,
+) -> tuple[AgentRegistry, TaskProviderRegistry]:
+    agent_reg = AgentRegistry(load_builtins=False, load_entry_points=False)
+    for a in agents:
+        agent_reg.register(a)
+    tp_reg = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    tp_reg.register(provider)
+    return agent_reg, tp_reg
+
+
+async def test_happy_path_cross_agent_review(tmp_path: Path) -> None:
+    """Worker uses 'worker-agent', reviewer uses distinct 'reviewer-agent' (quota=None)."""
+    repo_dir = tmp_path / "tff"
+    wt_dir = tmp_path / "wt-42"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.add_repo(
+        "tff",
+        str(repo_dir),
+        task_provider="github",
+        agent_provider="worker-agent",
+        review_agent_provider="reviewer-agent",
+        max_rounds=3,
+    )
+
+    provider = FakeTaskProvider(
+        queued=[WorkItem(id="42", title="Fix parser", url="https://github.com/o/r/issues/42")]
+    )
+    worker_agent = FakeAgentProvider(
+        "worker-agent",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="worker-conv-1",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 99,
+                    "pr_url": "https://github.com/o/r/pull/99",
+                    "branch": "fix/42-parser",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Implemented fix",
+                },
+                response_text="",
+                usage=TokenUsage(1000, 200, 50, 100, 1200),
+                duration_seconds=10.0,
+                num_turns=2,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="worker-conv-1",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 99,
+                    "pr_url": "https://github.com/o/r/pull/99",
+                    "branch": "fix/42-parser",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Added test",
+                },
+                response_text="",
+                usage=TokenUsage(400, 100, 10, 200, 500),
+                duration_seconds=4.0,
+                num_turns=1,
+            ),
+        ],
+    )
+    reviewer_agent = FakeAgentProvider(
+        "reviewer-agent",
+        None,  # no quota endpoint
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-conv-1",
+                structured_output={
+                    "verdict": "REQUEST_CHANGES",
+                    "blocking_issues": ["Add edge-case test"],
+                    "triaged_issue_urls": [],
+                    "summary": "Missing edge test",
+                },
+                response_text="",
+                usage=TokenUsage(500, 100, 20, 0, 600),
+                duration_seconds=5.0,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-conv-2",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "triaged_issue_urls": [],
+                    "summary": "All checks pass",
+                },
+                response_text="",
+                usage=TokenUsage(300, 50, 10, 100, 350),
+                duration_seconds=3.0,
+                num_turns=1,
+            ),
+        ],
+    )
+
+    agent_reg, tp_reg = make_registries([worker_agent, reviewer_agent], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    task = await coord._select_next_task()
+    assert task is not None
+    await coord._execute_task(task)
+
+    finished = db.get_task(task["id"])
+    assert finished is not None
+    assert finished["status"] == "approved"
+    assert finished["round"] == 2
+    assert finished["total_tokens"] == 2650
+    assert provider.ready_reviews == ["99"]
+    assert ("42", "auto-in-progress", "auto-pr-open") in provider.transitions
+
+    # Verify worker resumed its session while reviewer stayed fresh
+    assert worker_agent.requests[0].resume_conv_id == ""
+    assert worker_agent.requests[1].resume_conv_id == "worker-conv-1"
+    assert reviewer_agent.requests[0].resume_conv_id == ""
+    assert reviewer_agent.requests[1].resume_conv_id == ""
+
+    # Verify each turn recorded the distinct agent_provider
+    turns = db.list_turns(task["id"])
+    assert [t["agent_provider"] for t in turns] == [
+        "worker-agent",
+        "reviewer-agent",
+        "worker-agent",
+        "reviewer-agent",
+    ]
+
+
+async def test_max_rounds_exceeded_escalates_needs_human(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "dpf"
+    wt_dir = tmp_path / "wt-7"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.add_repo("dpf", str(repo_dir), max_rounds=1)
+
+    provider = FakeTaskProvider(
+        queued=[WorkItem(id="7", title="Bug", url="https://github.com/o/r/issues/7")]
+    )
+    agy = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w1",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 12,
+                    "pr_url": "https://github.com/o/r/pull/12",
+                    "branch": "fix/7-bug",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Done",
+                },
+                response_text="",
+                usage=TokenUsage(100, 20, 0, 0, 120),
+                duration_seconds=1.0,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r1",
+                structured_output={
+                    "verdict": "REQUEST_CHANGES",
+                    "blocking_issues": ["Still failing lint"],
+                    "triaged_issue_urls": [],
+                    "summary": "Lint errors remain",
+                },
+                response_text="",
+                usage=TokenUsage(100, 20, 0, 0, 120),
+                duration_seconds=1.0,
+                num_turns=1,
+            ),
+        ],
+    )
+
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+    task = await coord._select_next_task()
+    assert task is not None
+    await coord._execute_task(task)
+
+    finished = db.get_task(task["id"])
+    assert finished is not None
+    assert finished["status"] == "needs_human"
+    assert finished["blocking_issues"] == ["Still failing lint"]
+    assert len(provider.comments) == 1
+    assert provider.comments[0][:2] == ("pr", "12")
+    assert ("7", "auto-in-progress", "auto-needs-human") in provider.transitions
+
+
+async def test_weekly_quota_floor_pauses_cleanly(tmp_path: Path) -> None:
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("min_weekly_pct", "15")
+
+    agy = FakeAgentProvider("agy", make_quota(five_h=0.90, weekly=0.10), [])
+    agent_reg, tp_reg = make_registries([agy], FakeTaskProvider())
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    ok = await coord._ensure_quota_ready("agy")
+    assert ok is False
+    assert coord.engine_state == "weekly_paused"
+    assert db.get_settings()["runner_enabled"] == "false"
+
+
+async def test_draining_pause_and_trigger_retry(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "tff"
+    wt_dir = tmp_path / "wt-5"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    repo = db.add_repo("tff", str(repo_dir), max_rounds=3)
+
+    provider = FakeTaskProvider(
+        queued=[WorkItem(id="5", title="Task", url="https://github.com/o/r/issues/5")]
+    )
+
+    class PausingAgent(FakeAgentProvider):
+        async def run_turn(
+            self,
+            request: AgentTurnRequest,
+            on_event: EventCallback | None = None,
+        ) -> AgentTurnResult:
+            res = await super().run_turn(request, on_event=on_event)
+            db.set_setting("runner_enabled", "false")
+            return res
+
+    agy = PausingAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w5",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 55,
+                    "pr_url": "https://github.com/o/r/pull/55",
+                    "branch": "feat/5",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Implemented",
+                },
+                response_text="",
+                usage=TokenUsage(100, 10, 0, 0, 110),
+                duration_seconds=1.0,
+                num_turns=1,
+            ),
+        ],
+    )
+
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+    task = await coord._select_next_task()
+    assert task is not None
+    await coord._execute_task(task)
+
+    paused_task = db.get_task(task["id"])
+    assert paused_task is not None
+    assert paused_task["phase"] == "review"
+    assert paused_task["status"] == "reviewing"
+    assert len(agy.requests) == 1
+
+    # Also test manual trigger & retry
+    t2 = await coord.trigger_issue(repo["id"], 88)
+    assert t2["status"] == "queued"
+    db.update_task(t2["id"], status="failed", error_message="boom")
+    retried = await coord.retry_task(t2["id"])
+    assert retried["status"] == "queued"
+    assert retried["error_message"] == ""
+
+
+async def test_multi_provider_and_per_repo_model_quota_inference(tmp_path: Path) -> None:
+    """Repo with ['github', 'local'] picks items from both and infers quota group."""
+    repo_dir = tmp_path / "dpf"
+    wt_dir = tmp_path / "wt-101"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.add_repo(
+        "dpf",
+        str(repo_dir),
+        task_providers=["github", "local"],
+        agent_provider="agy",
+        worker_model="claude-opus-5-5-high",
+        review_model="gemini-4-neon-high",
+        max_rounds=2,
+    )
+
+    gh_provider = FakeTaskProvider(queued=[])
+    local_provider = FakeTaskProvider(
+        queued=[WorkItem(id="101", title="Local task", url="")]
+    )
+    local_provider.name = "local"
+    local_provider.display_name = "Fake Local"
+
+    seen_quota_groups: list[str] = []
+
+    class TrackingAgy(FakeAgentProvider):
+        async def fetch_quota(self, quota_group: str) -> QuotaReport | None:
+            seen_quota_groups.append(quota_group)
+            return self.quota
+
+    agy = TrackingAgy(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-101",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 200,
+                    "pr_url": "https://github.com/o/r/pull/200",
+                    "branch": "feat/101",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Done",
+                },
+                response_text="",
+                usage=TokenUsage(100, 50, 0, 0, 150),
+                duration_seconds=1.0,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-101",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "triaged_issue_urls": [],
+                    "summary": "Clean",
+                },
+                response_text="",
+                usage=TokenUsage(80, 20, 0, 0, 100),
+                duration_seconds=1.0,
+                num_turns=1,
+            ),
+        ],
+    )
+
+    agent_reg = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agent_reg.register(agy)
+    tp_reg = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    tp_reg.register(gh_provider)
+    tp_reg.register(local_provider)
+
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+    await coord.refresh_models()
+    assert coord.agent_models["agy"][0]["id"] == "claude-opus-5-5-high"
+
+    task = await coord._select_next_task()
+    assert task is not None
+    assert task["source_provider"] == "local"
+    await coord._execute_task(task)
+
+    assert agy.requests[0].model == "claude-opus-5-5-high"
+    assert agy.requests[1].model == "gemini-4-neon-high"
+    assert "Claude and GPT models" in seen_quota_groups
+    assert "Gemini Models" in seen_quota_groups
+    assert local_provider.ready_reviews == ["200"]
+    assert gh_provider.ready_reviews == []

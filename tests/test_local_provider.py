@@ -1,0 +1,65 @@
+"""Tests for LocalTaskProvider (`.atc/tasks.json`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from atc.providers import LocalTaskProvider, TaskProviderError
+
+
+async def test_local_task_provider_lifecycle(tmp_path: Path) -> None:
+    provider = LocalTaskProvider()
+    ws = await provider.validate_workspace(tmp_path)
+    assert ws == tmp_path.resolve()
+
+    await provider.init_tags(ws, {"auto-ready": ("0E8A16", "Ready")})
+    qfile = ws / ".atc" / "tasks.json"
+    assert qfile.is_file()
+
+    qfile.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "id": "101",
+                        "title": "Refactor widget",
+                        "url": "",
+                        "state": "OPEN",
+                        "labels": ["auto-ready"],
+                    },
+                    {
+                        "id": "102",
+                        "title": "Already open PR",
+                        "url": "",
+                        "state": "OPEN",
+                        "labels": ["auto-pr-open"],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert await provider.count_open_reviews(ws) == 1
+    queued = await provider.list_queued_items(ws, "auto-ready")
+    assert [item.id for item in queued] == ["101"]
+
+    item = await provider.get_item(ws, "101")
+    assert item.title == "Refactor widget"
+
+    await provider.transition_item(ws, "101", "auto-ready", "auto-in-progress")
+    assert await provider.list_queued_items(ws, "auto-ready") == []
+
+    await provider.post_comment(ws, "issue", "101", "Review note")
+    await provider.mark_review_ready(ws, "101")
+    saved = json.loads(qfile.read_text(encoding="utf-8"))
+    t101 = next(t for t in saved["tasks"] if t["id"] == "101")
+    assert t101["labels"] == ["auto-in-progress"]
+    assert t101["pr_ready"] is True
+    assert t101["comments"] == [{"target_kind": "issue", "body": "Review note"}]
+
+    with pytest.raises(TaskProviderError, match="not found"):
+        await provider.get_item(ws, "999")

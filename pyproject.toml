@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "atc"
+version = "0.1.0"
+description = "Agent Task Coordinator — extensible multi-agent, multi-provider task automation daemon and web dashboard"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "jinja2>=3.1",
+    "python-multipart>=0.0.9",
+]
+
+[project.scripts]
+atc = "atc.cli:main"
+
+[project.entry-points."atc.agents"]
+agy = "atc.agents.agy:AgyAgentProvider"
+claude = "atc.agents.claude:ClaudeCodeAgentProvider"
+codex = "atc.agents.codex:CodexAgentProvider"
+
+[project.entry-points."atc.task_providers"]
+github = "atc.providers.github:GitHubTaskProvider"
+local = "atc.providers.local:LocalTaskProvider"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+    "ruff>=0.7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/atc"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

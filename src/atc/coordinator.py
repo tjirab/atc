@@ -1,0 +1,1192 @@
+"""Multi-agent, multi-provider async Coordinator with quota gating and SSE events."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import subprocess
+from collections import deque
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from atc.agents import (
+    AgentProvider,
+    AgentRegistry,
+    AgentTurnRequest,
+    AgentTurnResult,
+    QuotaReport,
+    TokenUsage,
+    seconds_until_reset,
+)
+from atc.config import REVIEW_SCHEMA_PATH, WORKER_SCHEMA_PATH
+from atc.db import Database
+from atc.prompts import build_fix_prompt, build_review_prompt, build_worker_prompt
+from atc.providers import TaskProvider, TaskProviderError, TaskProviderRegistry
+
+
+def _utc_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_step_label(step: dict[str, Any]) -> str:
+    """Extract a concise single-line label (command, file path, query) from a step_update."""
+    tool_info = step.get("tool_info")
+    params = tool_info.get("parameters") if isinstance(tool_info, dict) else None
+    raw = ""
+    if isinstance(params, dict):
+        for key in (
+            "CommandLine",
+            "command",
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
+            "DirectoryPath",
+            "Query",
+            "Pattern",
+        ):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                raw = val.strip()
+                break
+    if not raw:
+        raw = str(step.get("tool_name") or step.get("tool") or step.get("step_type") or "")
+    single_line = " ".join(raw.split())
+    return single_line[:160]
+
+
+def _send_macos_notification(title: str, body: str) -> None:
+    """Best-effort macOS desktop notification via osascript."""
+    try:
+        script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+        subprocess.run(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+class EventBus:
+    """In-memory pub/sub for SSE clients plus a ring buffer of recent activity events."""
+
+    def __init__(self, max_history: int = 100) -> None:
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._history: deque[dict[str, Any]] = deque(maxlen=max_history)
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+        self._subscribers.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(queue)
+
+    def history(self) -> list[dict[str, Any]]:
+        return list(self._history)
+
+    def publish(self, event_type: str, data: dict[str, Any], *, record: bool = False) -> None:
+        payload = {"type": event_type, "ts": _utc_iso(), **data}
+        if record:
+            self._history.append(payload)
+        for queue in list(self._subscribers):
+            if queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(payload)
+
+
+class Coordinator:
+    """Coordinates multiple repositories across pluggable AgentProvider & TaskProvider backends."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        agents: AgentRegistry | None = None,
+        task_providers: TaskProviderRegistry | None = None,
+        worker_schema_path: Path = WORKER_SCHEMA_PATH,
+        review_schema_path: Path = REVIEW_SCHEMA_PATH,
+    ) -> None:
+        self.db = db
+        self.agents = agents or AgentRegistry()
+        self.task_providers = task_providers or TaskProviderRegistry()
+        self.worker_schema_path = worker_schema_path
+        self.review_schema_path = review_schema_path
+
+        self.bus = EventBus()
+        self.engine_state: str = "paused"
+        self.active_task_id: int | None = None
+        self.active_turn_tokens: dict[str, int] = TokenUsage().to_dict()
+        self.quota_report: QuotaReport | None = None
+        self.quota_error: str | None = None
+        self.quota_wait_until: str | None = None
+        self.repo_queues: dict[str, list[dict[str, Any]]] = {}
+        self.agent_models: dict[str, list[dict[str, str]]] = {}
+
+        self._wake_event = asyncio.Event()
+        self._main_task: asyncio.Task[None] | None = None
+        self._active_turn_task: asyncio.Task[AgentTurnResult] | None = None
+        self._cancel_requested = False
+        self._stop_requested = False
+        self._rr_index = 0
+        self._last_quota_refresh = 0.0
+
+    # --- Provider Resolution ---
+
+    def resolve_task_providers(self, repo: dict[str, Any]) -> list[TaskProvider]:
+        settings = self.db.get_settings()
+        names = repo.get("task_providers") or [
+            repo.get("task_provider") or settings.get("default_task_provider") or "github"
+        ]
+        return [self.task_providers.get(str(n)) for n in names]
+
+    def resolve_task_provider(self, repo: dict[str, Any]) -> TaskProvider:
+        return self.resolve_task_providers(repo)[0]
+
+    def resolve_task_provider_for_task(
+        self, task: dict[str, Any], repo: dict[str, Any]
+    ) -> TaskProvider:
+        name = task.get("source_provider") or repo.get("task_provider") or "github"
+        return self.task_providers.get(str(name))
+
+    def resolve_agent(self, repo: dict[str, Any], *, is_review: bool) -> AgentProvider:
+        settings = self.db.get_settings()
+        worker_name = repo.get("agent_provider") or settings.get("default_agent") or "agy"
+        if is_review:
+            rev_name = (
+                repo.get("review_agent_provider")
+                or settings.get("default_review_agent")
+                or worker_name
+            )
+            return self.agents.get(rev_name)
+        return self.agents.get(worker_name)
+
+    def resolve_turn_model_and_effort(
+        self, repo: dict[str, Any], *, is_review: bool
+    ) -> tuple[str, str]:
+        settings = self.db.get_settings()
+        if is_review:
+            model = (
+                repo.get("review_model")
+                or settings.get("review_model")
+                or repo.get("worker_model")
+                or settings.get("worker_model")
+                or ""
+            )
+            effort = (
+                repo.get("review_effort")
+                or settings.get("review_effort")
+                or repo.get("worker_effort")
+                or settings.get("worker_effort")
+                or ""
+            )
+            return model, effort
+        model = repo.get("worker_model") or settings.get("worker_model") or ""
+        effort = repo.get("worker_effort") or settings.get("worker_effort") or ""
+        return model, effort
+
+    def resolve_quota_group(self, repo: dict[str, Any], *, is_review: bool) -> str:
+        settings = self.db.get_settings()
+        explicit = str(repo.get("quota_group") or "").strip()
+        if explicit:
+            return explicit
+        model, _ = self.resolve_turn_model_and_effort(repo, is_review=is_review)
+        lowered = model.lower()
+        if lowered.startswith(("claude", "gpt")):
+            return "Claude and GPT models"
+        if lowered.startswith("gemini"):
+            return "Gemini Models"
+        return settings.get("quota_group") or "Gemini Models"
+
+    # --- Lifecycle ---
+
+    async def start(self) -> None:
+        """Start the background coordinator loop."""
+        if self._main_task and not self._main_task.done():
+            return
+        self._stop_requested = False
+        settings = self.db.get_settings()
+        self.engine_state = "idle" if settings.get("runner_enabled") == "true" else "paused"
+        self._main_task = asyncio.create_task(self._run_loop(), name="atc-coordinator")
+        await self.refresh_models()
+        await self.refresh_quota()
+
+    async def stop(self) -> None:
+        """Cancel any active turn and stop the background coordinator loop."""
+        self._stop_requested = True
+        self._wake_event.set()
+        if self._active_turn_task and not self._active_turn_task.done():
+            self._active_turn_task.cancel()
+        if self._main_task and not self._main_task.done():
+            self._main_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._main_task
+
+    # --- Public Controls ---
+
+    def _is_enabled(self) -> bool:
+        return self.db.get_settings().get("runner_enabled") == "true"
+
+    def _record_log(self, message: str, *, task_id: int | None = None) -> None:
+        self.bus.publish(
+            "activity",
+            {"message": message, "task_id": task_id},
+            record=True,
+        )
+
+    def _broadcast_state(self) -> None:
+        self.bus.publish("state", {"snapshot": self.snapshot()}, record=False)
+
+    async def set_runner_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Enable or pause the coordinator globally (draining gracefully if mid-turn)."""
+        self.db.set_setting("runner_enabled", "true" if enabled else "false")
+        if enabled:
+            if self.engine_state in ("paused", "weekly_paused"):
+                self.engine_state = "idle"
+            self.quota_wait_until = None
+            self._record_log("Coordinator enabled.")
+        else:
+            if self._active_turn_task and not self._active_turn_task.done():
+                self.engine_state = "draining"
+                self._record_log("Coordinator pausing after current turn finishes (draining)...")
+            else:
+                self.engine_state = "paused"
+                self._record_log("Coordinator paused.")
+        self._wake_event.set()
+        self._broadcast_state()
+        return self.snapshot()
+
+    async def cancel_active_task(self) -> bool:
+        """Cancel the currently executing agent turn."""
+        if not self._active_turn_task or self._active_turn_task.done():
+            return False
+        self._cancel_requested = True
+        self._active_turn_task.cancel()
+        self._record_log("Cancellation requested for active turn.", task_id=self.active_task_id)
+        return True
+
+    async def trigger_issue(
+        self,
+        repo_id: int,
+        issue_number: int,
+        *,
+        provider_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Queue a specific work item for immediate pickup."""
+        repo = self.db.get_repo(repo_id)
+        if not repo:
+            raise ValueError(f"Repository {repo_id} not found")
+        if self.db.has_active_task_for_issue(repo_id, issue_number):
+            raise ValueError(f"Issue #{issue_number} in {repo['name']} already has an active task")
+
+        if provider_name:
+            provider = self.task_providers.get(provider_name)
+        else:
+            provider = self.resolve_task_provider(repo)
+        item = await provider.get_item(Path(repo["path"]), str(issue_number))
+        task = self.db.create_task(
+            repo_id,
+            issue_number,
+            source_provider=provider.name,
+            issue_title=item.title,
+            issue_url=item.url,
+            status="queued",
+            phase="implement",
+            round_num=1,
+            max_rounds=int(repo["max_rounds"]),
+        )
+        self._record_log(
+            f"Manually queued {repo['name']}#{issue_number} ({provider.name}): "
+            f"{task['issue_title']}",
+            task_id=task["id"],
+        )
+        self._wake_event.set()
+        self._broadcast_state()
+        return task
+
+    async def retry_task(self, task_id: int) -> dict[str, Any]:
+        """Re-queue a failed, cancelled, or needs_human task from its last checkpoint."""
+        task = self.db.get_task(task_id)
+        if not task:
+            raise ValueError(f"Task {task_id} not found")
+        if task["status"] in ("queued", "implementing", "reviewing", "fixing"):
+            raise ValueError(f"Task #{task_id} is already {task['status']}")
+
+        has_pr = int(task["pr_number"] or 0) > 0 and bool(task["worktree_dir"])
+        next_phase = "review" if has_pr else "implement"
+        next_round = int(task["round"] or 1)
+        if next_phase == "review" and next_round > int(task["max_rounds"]):
+            next_round = int(task["max_rounds"])
+
+        updated = self.db.update_task(
+            task_id,
+            status="queued",
+            phase=next_phase,
+            round=next_round,
+            error_message="",
+            finished_at=None,
+        )
+        assert updated is not None
+        self._record_log(
+            f"Re-queued task #{task_id} ({updated['repo_name']}#{updated['issue_number']}) "
+            f"at phase={next_phase}, round={next_round}",
+            task_id=task_id,
+        )
+        self._wake_event.set()
+        self._broadcast_state()
+        return updated
+
+    async def refresh_models(self) -> None:
+        """Discover available models for each installed agent provider."""
+        for info in self.agents.list_providers():
+            name = info["name"]
+            agent = self.agents.get(name)
+            if not agent.is_available():
+                self.agent_models.setdefault(name, [])
+                continue
+            try:
+                self.agent_models[name] = await agent.list_models()
+            except Exception as exc:
+                self._record_log(f"Model discovery failed for {name}: {exc}")
+
+    async def refresh_quota(
+        self,
+        agent_name: str | None = None,
+        quota_group: str | None = None,
+    ) -> tuple[QuotaReport | None, bool]:
+        """Refresh quota from the specified or default agent.
+
+        Returns `(report, supports_quota)`. When `supports_quota` is False, callers
+        should skip quota gating rather than treating `report is None` as an error.
+        """
+        settings = self.db.get_settings()
+        target_agent_name = agent_name or settings.get("default_agent") or "agy"
+        group_name = quota_group or settings.get("quota_group") or "Gemini Models"
+        try:
+            agent = self.agents.get(target_agent_name)
+            report = await agent.fetch_quota(group_name)
+            if report is None:
+                self.quota_error = None
+                return None, False
+            self.quota_report = report
+            self.quota_error = None
+            self._last_quota_refresh = asyncio.get_running_loop().time()
+            return report, True
+        except Exception as exc:
+            self.quota_error = str(exc)
+            return None, True
+
+    async def poll_repo(self, repo: dict[str, Any]) -> list[dict[str, Any]]:
+        """Poll open review counts and queued items across all configured task providers."""
+        repo_path = Path(repo["path"])
+        open_prs = 0
+        serialized: list[dict[str, Any]] = []
+        for provider in self.resolve_task_providers(repo):
+            open_prs += await provider.count_open_reviews(repo_path)
+            items = await provider.list_queued_items(repo_path, repo["queue_label"], limit=20)
+            for item in items:
+                serialized.append(
+                    {
+                        "number": int(item.id),
+                        "id": item.id,
+                        "title": item.title,
+                        "url": item.url,
+                        "provider": provider.name,
+                    }
+                )
+        self.db.update_repo_poll_stats(repo["id"], open_prs, len(serialized))
+        self.repo_queues[str(repo["id"])] = serialized
+        return serialized
+
+    async def refresh_now(self) -> dict[str, Any]:
+        """Refresh models, quota, and poll all enabled repositories immediately."""
+        await self.refresh_models()
+        await self.refresh_quota()
+        for repo in self.db.list_repos():
+            if not repo["enabled"]:
+                continue
+            try:
+                await self.poll_repo(repo)
+            except Exception as exc:
+                self._record_log(f"Poll failed for {repo['name']}: {exc}")
+        self._wake_event.set()
+        self._broadcast_state()
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return full dashboard state payload for `/api/state` and SSE."""
+        settings = self.db.get_settings()
+        active_task = self.db.get_task(self.active_task_id) if self.active_task_id else None
+        agents_meta = [
+            {**a, "models": self.agent_models.get(a["name"], [])}
+            for a in self.agents.list_providers()
+        ]
+        return {
+            "engine_state": self.engine_state,
+            "runner_enabled": settings.get("runner_enabled") == "true",
+            "active_task_id": self.active_task_id,
+            "active_task": active_task,
+            "active_turn_tokens": dict(self.active_turn_tokens),
+            "quota": self.quota_report.to_dict() if self.quota_report else None,
+            "quota_error": self.quota_error,
+            "quota_wait_until": self.quota_wait_until,
+            "settings": settings,
+            "repos": self.db.list_repos(),
+            "repo_queues": self.repo_queues,
+            "tasks": self.db.list_tasks(limit=100),
+            "kpis": self.db.get_kpi_stats(),
+            "events": self.bus.history(),
+            "available_agents": agents_meta,
+            "available_task_providers": self.task_providers.list_providers(),
+        }
+
+    # --- Background Coordinator Loop ---
+
+    async def _sleep_wakeable(self, seconds: float) -> None:
+        self._wake_event.clear()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._wake_event.wait(), timeout=max(0.5, seconds))
+
+    async def _run_loop(self) -> None:
+        while not self._stop_requested:
+            try:
+                now = asyncio.get_running_loop().time()
+                if now - self._last_quota_refresh >= 60.0 or self.quota_report is None:
+                    await self.refresh_quota()
+                    self._broadcast_state()
+
+                if not self._is_enabled():
+                    if self.engine_state != "weekly_paused":
+                        self.engine_state = "paused"
+                    self.quota_wait_until = None
+                    self._broadcast_state()
+                    await self._sleep_wakeable(60.0)
+                    continue
+
+                if not await self._ensure_quota_ready():
+                    continue
+
+                task = await self._select_next_task()
+                if task is None:
+                    self.engine_state = "idle"
+                    self._broadcast_state()
+                    poll_sec = max(15, int(self.db.get_settings().get("poll_interval_sec") or 300))
+                    await self._sleep_wakeable(float(poll_sec))
+                    continue
+
+                await self._execute_task(task)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._record_log(f"Coordinator loop error: {exc}")
+                self._broadcast_state()
+                await self._sleep_wakeable(15.0)
+
+    async def _ensure_quota_ready(
+        self, agent_name: str | None = None, quota_group: str | None = None
+    ) -> bool:
+        """Gate execution against weekly and 5h quota floors when the agent supports quotas."""
+        settings = self.db.get_settings()
+        min_weekly = int(settings.get("min_weekly_pct") or 15)
+        min_5h = int(settings.get("min_5h_pct") or 20)
+
+        report, supports_quota = await self.refresh_quota(agent_name, quota_group)
+        if not supports_quota:
+            return True
+
+        if report is None:
+            self._record_log(f"Quota check failed ({self.quota_error}); backing off 60s.")
+            self.engine_state = "waiting_quota"
+            self._broadcast_state()
+            await self._sleep_wakeable(60.0)
+            return False
+
+        if report.weekly_pct < min_weekly:
+            self.db.set_setting("runner_enabled", "false")
+            self.engine_state = "weekly_paused"
+            self.quota_wait_until = report.weekly_reset
+            msg = (
+                f"Weekly quota at {report.weekly_pct}% (< {min_weekly}% floor). "
+                f"Coordinator paused cleanly (resets {report.weekly_reset or 'unknown'})."
+            )
+            self._record_log(msg)
+            _send_macos_notification("atc paused", msg)
+            self._broadcast_state()
+            return False
+
+        if report.five_h_pct < min_5h:
+            wait_secs = max(60, seconds_until_reset(report.five_h_reset) + 75)
+            wake_at = (datetime.now(UTC) + timedelta(seconds=wait_secs)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            self.engine_state = "waiting_quota"
+            self.quota_wait_until = wake_at
+            self._record_log(
+                f"5h quota at {report.five_h_pct}% (< {min_5h}% floor); "
+                f"waiting {wait_secs}s until {wake_at}."
+            )
+            _send_macos_notification(
+                "atc waiting for 5h quota",
+                f"5h quota at {report.five_h_pct}%. Sleeping {wait_secs // 60}m.",
+            )
+            self._broadcast_state()
+            await self._sleep_wakeable(float(wait_secs))
+            self.quota_wait_until = None
+            return False
+
+        self.quota_wait_until = None
+        return True
+
+    async def _select_next_task(self) -> dict[str, Any] | None:
+        """Select resumable task, manually queued task, or round-robin provider work item."""
+        resumable = self.db.find_resumable_task()
+        if resumable:
+            return resumable
+
+        queued = self.db.find_queued_task()
+        if queued:
+            return queued
+
+        repos = [r for r in self.db.list_repos() if r["enabled"]]
+        if not repos:
+            return None
+
+        count = len(repos)
+        start_idx = self._rr_index % count
+        for offset in range(count):
+            idx = (start_idx + offset) % count
+            repo = repos[idx]
+            try:
+                issues = await self.poll_repo(repo)
+            except (TaskProviderError, KeyError) as exc:
+                self._record_log(f"Provider poll failed for {repo['name']}: {exc}")
+                continue
+
+            fresh_repo = self.db.get_repo(repo["id"]) or repo
+            max_prs = int(fresh_repo["max_open_prs"])
+            if max_prs > 0 and int(fresh_repo["open_prs_count"]) >= max_prs:
+                self._record_log(
+                    f"Skipping {repo['name']}: open PRs "
+                    f"({fresh_repo['open_prs_count']}/{max_prs}) reached cap."
+                )
+                continue
+
+            for issue in issues:
+                issue_num = int(issue["number"])
+                if self.db.has_active_task_for_issue(repo["id"], issue_num):
+                    continue
+                self._rr_index = (idx + 1) % count
+                task = self.db.create_task(
+                    repo["id"],
+                    issue_num,
+                    source_provider=str(issue.get("provider") or repo["task_provider"]),
+                    issue_title=issue.get("title", ""),
+                    issue_url=issue.get("url", ""),
+                    status="queued",
+                    phase="implement",
+                    round_num=1,
+                    max_rounds=int(fresh_repo["max_rounds"]),
+                )
+                self._record_log(
+                    f"Picked up {repo['name']}#{issue_num} ({task['source_provider']}): "
+                    f"{task['issue_title']}",
+                    task_id=task["id"],
+                )
+                return task
+
+        self._rr_index = (start_idx + 1) % count
+        return None
+
+    # --- Task Execution State Machine ---
+
+    async def _execute_task(self, task: dict[str, Any]) -> None:
+        task_id = int(task["id"])
+        repo = self.db.get_repo(int(task["repo_id"]))
+        if not repo:
+            self.db.update_task(task_id, status="failed", error_message="Repository deleted")
+            return
+
+        self.active_task_id = task_id
+        self._cancel_requested = False
+        try:
+            if task["phase"] == "implement":
+                ok = await self._run_implement_phase(task, repo)
+                if not ok:
+                    return
+                task = self.db.get_task(task_id) or task
+
+            while int(task["round"]) <= int(task["max_rounds"]):
+                if not self._is_enabled():
+                    self.engine_state = "paused"
+                    self._record_log(
+                        f"Paused before {task['phase']} round {task['round']}.",
+                        task_id=task_id,
+                    )
+                    self._broadcast_state()
+                    return
+
+                review_agent = self.resolve_agent(repo, is_review=True)
+                review_qgroup = self.resolve_quota_group(repo, is_review=True)
+                if not await self._ensure_quota_ready(review_agent.name, review_qgroup):
+                    self.db.update_task(task_id, status="waiting_quota")
+                    return
+
+                if task["phase"] == "review":
+                    done = await self._run_review_phase(task, repo)
+                    if done:
+                        return
+                    task = self.db.get_task(task_id) or task
+
+                if task["phase"] == "fix":
+                    if not self._is_enabled():
+                        self.engine_state = "paused"
+                        self._record_log(
+                            f"Paused before fix round {task['round']}.", task_id=task_id
+                        )
+                        self._broadcast_state()
+                        return
+                    worker_agent = self.resolve_agent(repo, is_review=False)
+                    worker_qgroup = self.resolve_quota_group(repo, is_review=False)
+                    if not await self._ensure_quota_ready(worker_agent.name, worker_qgroup):
+                        self.db.update_task(task_id, status="waiting_quota")
+                        return
+
+                    ok = await self._run_fix_phase(task, repo)
+                    if not ok:
+                        return
+                    task = self.db.get_task(task_id) or task
+        except asyncio.CancelledError:
+            if self._cancel_requested:
+                self.db.update_task(
+                    task_id,
+                    status="cancelled",
+                    error_message="Cancelled by user",
+                    finished_at=_utc_iso(),
+                )
+                self._record_log(f"Task #{task_id} cancelled.", task_id=task_id)
+            else:
+                raise
+        finally:
+            self.active_task_id = None
+            self.active_turn_tokens = TokenUsage().to_dict()
+            self._broadcast_state()
+
+    async def _run_implement_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
+        task_id = int(task["id"])
+        issue_num = int(task["issue_number"])
+        repo_path = Path(repo["path"])
+        provider = self.resolve_task_provider_for_task(task, repo)
+        agent = self.resolve_agent(repo, is_review=False)
+        qgroup = self.resolve_quota_group(repo, is_review=False)
+
+        if not self._is_enabled():
+            return False
+        if not await self._ensure_quota_ready(agent.name, qgroup):
+            self.db.update_task(task_id, status="waiting_quota")
+            return False
+
+        self.engine_state = "running"
+        self.db.update_task(task_id, status="implementing", phase="implement")
+        self._broadcast_state()
+
+        with contextlib.suppress(TaskProviderError):
+            await provider.transition_item(
+                repo_path, str(issue_num), repo["queue_label"], repo["in_progress_label"]
+            )
+
+        prompt = build_worker_prompt(issue_num)
+        result = await self._run_turn_with_retries(
+            task_id=task_id,
+            repo=repo,
+            agent=agent,
+            kind="implement",
+            round_num=1,
+            workdir=repo_path,
+            prompt=prompt,
+            schema_path=self.worker_schema_path,
+            is_review=False,
+            resume_conv_id=task.get("worker_conv_id") or "",
+        )
+        if result is None:
+            return False
+
+        if result.status != "SUCCESS" or not result.structured_output:
+            err_detail = result.error or "missing structured output"
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                int(task.get("pr_number") or 0),
+                f"Worker failed during implementation: {err_detail}",
+                status="failed",
+            )
+            return False
+
+        out = result.structured_output
+        w_status = str(out.get("status") or "")
+        pr_number = int(out.get("pr_number") or 0)
+        pr_url = str(out.get("pr_url") or "")
+        branch = str(out.get("branch") or "")
+        raw_wt = str(out.get("worktree_dir") or "")
+        summary = str(out.get("summary") or "")
+
+        wt_path = Path(raw_wt)
+        if raw_wt and not wt_path.is_absolute():
+            wt_path = (repo_path / wt_path).resolve()
+
+        if w_status != "done" or pr_number <= 0 or not raw_wt or not wt_path.is_dir():
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                pr_number,
+                f"Worker could not complete #{issue_num} (status={w_status}, pr={pr_number}, "
+                f"worktree='{raw_wt}'). Summary: {summary}",
+                status="needs_human",
+                extra_fields={
+                    "worker_conv_id": result.conversation_id,
+                    "pr_number": pr_number,
+                    "pr_url": pr_url,
+                    "branch": branch,
+                    "worktree_dir": str(wt_path) if raw_wt else "",
+                    "last_summary": summary,
+                },
+            )
+            return False
+
+        self.db.update_task(
+            task_id,
+            status="reviewing",
+            phase="review",
+            round=1,
+            worker_conv_id=result.conversation_id,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            branch=branch,
+            worktree_dir=str(wt_path),
+            last_summary=summary,
+        )
+        self._record_log(
+            f"Implementation ready: PR #{pr_number} ({pr_url})", task_id=task_id
+        )
+        return True
+
+    async def _run_review_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
+        """Run fresh `/review`. Return True if task reached a terminal state."""
+        task_id = int(task["id"])
+        issue_num = int(task["issue_number"])
+        pr_number = int(task["pr_number"])
+        round_num = int(task["round"])
+        max_rounds = int(task["max_rounds"])
+        repo_path = Path(repo["path"])
+        worktree_path = Path(task["worktree_dir"])
+        provider = self.resolve_task_provider_for_task(task, repo)
+        agent = self.resolve_agent(repo, is_review=True)
+
+        self.engine_state = "running"
+        self.db.update_task(task_id, status="reviewing", phase="review")
+        self._broadcast_state()
+
+        prompt = build_review_prompt(pr_number, repo["queue_label"])
+        result = await self._run_turn_with_retries(
+            task_id=task_id,
+            repo=repo,
+            agent=agent,
+            kind="review",
+            round_num=round_num,
+            workdir=worktree_path,
+            prompt=prompt,
+            schema_path=self.review_schema_path,
+            is_review=True,
+            resume_conv_id="",
+        )
+        if result is None:
+            return True
+
+        if result.status != "SUCCESS" or not result.structured_output:
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                pr_number,
+                f"Review round {round_num} failed: {result.error or 'missing structured output'}",
+                status="failed",
+            )
+            return True
+
+        out = result.structured_output
+        verdict = str(out.get("verdict") or "")
+        blocking = [str(x) for x in (out.get("blocking_issues") or [])]
+        summary = str(out.get("summary") or "")
+
+        self._record_log(
+            f"Review round {round_num}/{max_rounds} ({agent.name}): "
+            f"verdict={verdict}, blocking={len(blocking)}",
+            task_id=task_id,
+        )
+
+        if verdict == "APPROVE" and len(blocking) == 0:
+            await provider.mark_review_ready(repo_path, str(pr_number))
+            with contextlib.suppress(TaskProviderError):
+                await provider.transition_item(
+                    repo_path, str(issue_num), repo["in_progress_label"], repo["pr_open_label"]
+                )
+            self.db.update_task(
+                task_id,
+                status="approved",
+                phase="done",
+                last_verdict=verdict,
+                last_summary=summary,
+                blocking_issues=[],
+                finished_at=_utc_iso(),
+            )
+            _send_macos_notification(
+                f"atc ({repo['name']})",
+                f"PR #{pr_number} for #{issue_num} approved and ready",
+            )
+            self._record_log(
+                f"PR #{pr_number} marked ready for review ({task['pr_url']}).", task_id=task_id
+            )
+            return True
+
+        if round_num >= max_rounds:
+            bullets = "\n".join(f"- {item}" for item in blocking) or "- (none listed)"
+            comment = (
+                f"Automated review did not approve PR #{pr_number} after {max_rounds} rounds.\n\n"
+                f"**Last Verdict**: `{verdict}`\n"
+                f"**Summary**: {summary}\n\n"
+                f"**Remaining Blocking Issues**:\n{bullets}"
+            )
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                pr_number,
+                comment,
+                status="needs_human",
+                extra_fields={
+                    "last_verdict": verdict,
+                    "last_summary": summary,
+                    "blocking_issues": blocking,
+                },
+            )
+            return True
+
+        self.db.update_task(
+            task_id,
+            status="fixing",
+            phase="fix",
+            last_verdict=verdict,
+            last_summary=summary,
+            blocking_issues=blocking,
+        )
+        return False
+
+    async def _run_fix_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
+        task_id = int(task["id"])
+        issue_num = int(task["issue_number"])
+        pr_number = int(task["pr_number"])
+        round_num = int(task["round"])
+        worktree_path = Path(task["worktree_dir"])
+        agent = self.resolve_agent(repo, is_review=False)
+
+        self.engine_state = "running"
+        self.db.update_task(task_id, status="fixing", phase="fix")
+        self._broadcast_state()
+
+        prompt = build_fix_prompt(
+            pr_number,
+            round_num,
+            task.get("last_summary") or "",
+            task.get("blocking_issues") or [],
+        )
+        result = await self._run_turn_with_retries(
+            task_id=task_id,
+            repo=repo,
+            agent=agent,
+            kind="fix",
+            round_num=round_num,
+            workdir=worktree_path,
+            prompt=prompt,
+            schema_path=self.worker_schema_path,
+            is_review=False,
+            resume_conv_id=task.get("worker_conv_id") or "",
+        )
+        if result is None:
+            return False
+
+        if result.status != "SUCCESS" or not result.structured_output:
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                pr_number,
+                f"Fix round {round_num} failed: {result.error or 'missing structured output'}",
+                status="failed",
+            )
+            return False
+
+        out = result.structured_output
+        fix_status = str(out.get("status") or "")
+        fix_summary = str(out.get("summary") or "")
+        conv_id = result.conversation_id or task.get("worker_conv_id") or ""
+
+        if fix_status != "done":
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                pr_number,
+                f"Worker reported blocked during fix round {round_num}: {fix_summary}",
+                status="needs_human",
+                extra_fields={"worker_conv_id": conv_id, "last_summary": fix_summary},
+            )
+            return False
+
+        self.db.update_task(
+            task_id,
+            status="reviewing",
+            phase="review",
+            round=round_num + 1,
+            worker_conv_id=conv_id,
+            last_summary=fix_summary,
+            blocking_issues=[],
+        )
+        return True
+
+    async def _run_turn_with_retries(
+        self,
+        *,
+        task_id: int,
+        repo: dict[str, Any],
+        agent: AgentProvider,
+        kind: str,
+        round_num: int,
+        workdir: Path,
+        prompt: str,
+        schema_path: Path,
+        is_review: bool,
+        resume_conv_id: str,
+    ) -> AgentTurnResult | None:
+        settings = self.db.get_settings()
+        model, effort = self.resolve_turn_model_and_effort(repo, is_review=is_review)
+        timeout = (
+            settings.get("review_timeout") or "20m"
+            if is_review
+            else settings.get("worker_timeout") or "30m"
+        )
+        qgroup = self.resolve_quota_group(repo, is_review=is_review)
+
+        mode = settings.get("agy_mode") or "auto"
+        skip_perms = settings.get("skip_permissions") == "true"
+
+        current_resume = resume_conv_id
+        for attempt in range(1, 4):
+            self.active_turn_tokens = TokenUsage().to_dict()
+            turn_id = self.db.create_turn(
+                task_id,
+                kind=kind,
+                round_num=round_num,
+                agent_provider=agent.name,
+                model=model,
+                conversation_id=current_resume,
+            )
+            self._record_log(
+                f"Starting {kind} turn via {agent.name} (round {round_num}, attempt {attempt})...",
+                task_id=task_id,
+            )
+
+            step_usages: dict[int, TokenUsage] = {}
+
+            async def on_event(
+                ev: dict[str, Any],
+                *,
+                _turn_id: int = turn_id,
+                _step_usages: dict[int, TokenUsage] = step_usages,
+            ) -> None:
+                ev_type = ev.get("event")
+                if ev_type == "init":
+                    cid = ev.get("conversation_id") or ""
+                    self.bus.publish(
+                        "activity",
+                        {"message": f"Session initialized ({cid[:8]})", "task_id": task_id},
+                        record=True,
+                    )
+                elif ev_type == "step_update":
+                    step = ev.get("step_update") or {}
+                    step_index = int(step.get("step_index") or 0)
+                    step_type = str(step.get("step_type") or "step")
+                    state = str(step.get("state") or "")
+                    tool = str(step.get("tool_name") or step.get("tool") or "")
+                    duration = float(step.get("duration_seconds") or 0.0)
+                    step_usage = TokenUsage()
+                    if isinstance(step.get("usage"), dict):
+                        step_usage = TokenUsage.from_dict(step["usage"])
+                        _step_usages[step_index] = step_usage
+                        self.active_turn_tokens = {
+                            "input_tokens": sum(u.input_tokens for u in _step_usages.values()),
+                            "output_tokens": sum(u.output_tokens for u in _step_usages.values()),
+                            "thinking_tokens": sum(
+                                u.thinking_tokens for u in _step_usages.values()
+                            ),
+                            "cache_read_tokens": sum(
+                                u.cache_read_tokens for u in _step_usages.values()
+                            ),
+                            "total_tokens": sum(u.total_tokens for u in _step_usages.values()),
+                        }
+
+                    step_label = _extract_step_label(step)
+                    terminal = state in ("DONE", "ERROR", "FAILED", "CANCELLED")
+                    if terminal:
+                        self.db.record_turn_step(
+                            _turn_id,
+                            task_id,
+                            step_index=step_index,
+                            step_type=step_type,
+                            tool_name=tool,
+                            label=step_label,
+                            state=state,
+                            duration_seconds=duration,
+                            input_tokens=step_usage.input_tokens,
+                            output_tokens=step_usage.output_tokens,
+                            thinking_tokens=step_usage.thinking_tokens,
+                            cache_read_tokens=step_usage.cache_read_tokens,
+                            total_tokens=step_usage.total_tokens,
+                        )
+
+                    head = f"{step_type} ({tool})" if tool else step_type
+                    dur_tag = f" · {duration:.1f}s" if duration > 0 else ""
+                    has_ctx = terminal and step_label != (tool or step_type)
+                    ctx = f" {step_label[:70]}" if has_ctx else ""
+                    self.bus.publish(
+                        "activity",
+                        {
+                            "message": f"Step {step_index}: {head} [{state}{dur_tag}]{ctx}",
+                            "task_id": task_id,
+                            "tokens": self.active_turn_tokens,
+                        },
+                        record=terminal,
+                    )
+
+            req = AgentTurnRequest(
+                workdir=workdir,
+                prompt=prompt,
+                schema_path=schema_path,
+                timeout=timeout,
+                mode=mode,
+                model=model,
+                effort=effort,
+                resume_conv_id=current_resume,
+                skip_permissions=skip_perms,
+            )
+
+            try:
+                self._active_turn_task = asyncio.create_task(
+                    agent.run_turn(req, on_event=on_event)
+                )
+                result = await self._active_turn_task
+            except asyncio.CancelledError:
+                self.db.finish_turn(
+                    turn_id,
+                    status="cancelled",
+                    input_tokens=self.active_turn_tokens["input_tokens"],
+                    output_tokens=self.active_turn_tokens["output_tokens"],
+                    thinking_tokens=self.active_turn_tokens["thinking_tokens"],
+                    cache_read_tokens=self.active_turn_tokens["cache_read_tokens"],
+                    total_tokens=self.active_turn_tokens["total_tokens"],
+                    error_message="Cancelled",
+                )
+                raise
+            finally:
+                self._active_turn_task = None
+
+            if result.conversation_id:
+                current_resume = result.conversation_id
+                if not is_review:
+                    self.db.update_task(task_id, worker_conv_id=current_resume)
+
+            verdict = ""
+            summary = ""
+            if isinstance(result.structured_output, dict):
+                verdict = str(result.structured_output.get("verdict") or "")
+                summary = str(result.structured_output.get("summary") or "")
+
+            self.db.finish_turn(
+                turn_id,
+                status="success" if result.status == "SUCCESS" else "error",
+                conversation_id=result.conversation_id,
+                verdict=verdict,
+                summary=summary,
+                input_tokens=result.usage.input_tokens,
+                output_tokens=result.usage.output_tokens,
+                thinking_tokens=result.usage.thinking_tokens,
+                cache_read_tokens=result.usage.cache_read_tokens,
+                total_tokens=result.usage.total_tokens,
+                num_turns=result.num_turns,
+                duration_seconds=result.duration_seconds,
+                error_message=result.error,
+            )
+            self._broadcast_state()
+
+            if result.status == "SUCCESS":
+                return result
+
+            if result.is_quota_error and attempt < 3:
+                self._record_log(
+                    f"Hit rate/quota limit during {kind} (attempt {attempt}/3); waiting...",
+                    task_id=task_id,
+                )
+                if not await self._ensure_quota_ready(agent.name, qgroup):
+                    self.db.update_task(task_id, status="waiting_quota")
+                    return None
+                await self._sleep_wakeable(120.0)
+                if not self._is_enabled():
+                    return None
+                continue
+
+            return result
+
+        return None
+
+    async def _escalate_needs_human(
+        self,
+        task: dict[str, Any],
+        repo: dict[str, Any],
+        issue_number: int,
+        pr_number: int,
+        reason: str,
+        *,
+        status: str = "needs_human",
+        extra_fields: dict[str, Any] | None = None,
+    ) -> None:
+        task_id = int(task["id"])
+        repo_path = Path(repo["path"])
+        provider = self.resolve_task_provider_for_task(task, repo)
+        with contextlib.suppress(TaskProviderError):
+            await provider.transition_item(
+                repo_path, str(issue_number), repo["in_progress_label"], repo["needs_human_label"]
+            )
+        with contextlib.suppress(TaskProviderError):
+            if pr_number > 0:
+                await provider.post_comment(repo_path, "pr", str(pr_number), reason)
+            else:
+                await provider.post_comment(repo_path, "issue", str(issue_number), reason)
+
+        fields: dict[str, Any] = {
+            "status": status,
+            "error_message": reason,
+            "finished_at": _utc_iso(),
+        }
+        if extra_fields:
+            fields.update(extra_fields)
+        self.db.update_task(task_id, **fields)
+        self._record_log(f"Task #{task_id} flagged {status}: {reason[:120]}", task_id=task_id)
+        _send_macos_notification(
+            f"atc ({repo['name']})", f"Issue #{issue_number} needs human attention"
+        )

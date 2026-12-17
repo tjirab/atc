@@ -1,0 +1,254 @@
+"""CLI entrypoint for atc (Agent Task Coordinator)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sqlite3
+import sys
+
+import uvicorn
+
+from atc.agents import AgentRegistry
+from atc.config import resolve_db_path
+from atc.db import Database
+from atc.providers import TaskProviderError, TaskProviderRegistry
+from atc.web import create_app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="atc",
+        description="Agent Task Coordinator — multi-agent, multi-provider task automation daemon",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    serve_p = sub.add_parser("serve", help="Start the coordinator daemon and localhost dashboard")
+    serve_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    serve_p.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    serve_p.add_argument("--db", default=None, help="Path to SQLite database")
+    serve_p.add_argument(
+        "--autostart",
+        action="store_true",
+        help="Enable the coordinator loop immediately on startup",
+    )
+
+    add_p = sub.add_parser("add-repo", help="Register a repository with atc")
+    add_p.add_argument("path", help="Path to local repository workspace")
+    add_p.add_argument("--name", default=None, help="Display name (default: directory name)")
+    add_p.add_argument(
+        "--provider",
+        action="append",
+        dest="providers",
+        default=None,
+        help="Task provider plugin name (repeatable; default: github)",
+    )
+    add_p.add_argument(
+        "--agent", default="agy", help="Worker agent plugin name (default: agy)"
+    )
+    add_p.add_argument(
+        "--review-agent",
+        default="",
+        help="Optional distinct review agent plugin name (default: same as --agent)",
+    )
+    add_p.add_argument("--worker-model", default="", help="Per-repo worker model override")
+    add_p.add_argument("--review-model", default="", help="Per-repo review model override")
+    add_p.add_argument("--quota-group", default="", help="Per-repo quota group override")
+    add_p.add_argument(
+        "--queue-label", default="auto-ready", help="Queue label (default: auto-ready)"
+    )
+    add_p.add_argument(
+        "--max-rounds", type=int, default=3, help="Max review/fix rounds (default: 3)"
+    )
+    add_p.add_argument(
+        "--max-open-prs", type=int, default=5, help="Open PR cap (default: 5)"
+    )
+    add_p.add_argument("--disabled", action="store_true", help="Register repository as disabled")
+    add_p.add_argument("--db", default=None, help="Path to SQLite database")
+
+    edit_p = sub.add_parser("edit-repo", help="Update configuration for a registered repository")
+    edit_p.add_argument("repo_id", type=int, help="Repository ID")
+    edit_p.add_argument(
+        "--provider",
+        action="append",
+        dest="providers",
+        default=None,
+        help="Replace task provider list (repeatable)",
+    )
+    edit_p.add_argument("--agent", default=None, help="Worker agent plugin name")
+    edit_p.add_argument("--review-agent", default=None, help="Review agent plugin name")
+    edit_p.add_argument("--worker-model", default=None, help="Per-repo worker model override")
+    edit_p.add_argument("--review-model", default=None, help="Per-repo review model override")
+    edit_p.add_argument("--quota-group", default=None, help="Per-repo quota group override")
+    edit_p.add_argument("--queue-label", default=None, help="Queue label")
+    edit_p.add_argument("--max-rounds", type=int, default=None, help="Max review/fix rounds")
+    edit_p.add_argument("--max-open-prs", type=int, default=None, help="Open PR cap")
+    edit_p.add_argument("--enable", action="store_true", help="Enable repository")
+    edit_p.add_argument("--disable", action="store_true", help="Disable repository")
+    edit_p.add_argument("--db", default=None, help="Path to SQLite database")
+
+    list_p = sub.add_parser("list-repos", help="List registered repositories")
+    list_p.add_argument("--db", default=None, help="Path to SQLite database")
+
+    sub.add_parser("list-providers", help="List discovered agent and task provider plugins")
+
+    return parser
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    db = Database(resolve_db_path(args.db))
+    if args.autostart:
+        db.set_setting("runner_enabled", "true")
+    app = create_app(db, start_coordinator=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
+def _cmd_add_repo(args: argparse.Namespace) -> int:
+    db = Database(resolve_db_path(args.db))
+    agents = AgentRegistry()
+    providers = TaskProviderRegistry()
+    provider_names = args.providers or ["github"]
+
+    try:
+        resolved_providers = [providers.get(p) for p in provider_names]
+        agents.get(args.agent)
+        if args.review_agent:
+            agents.get(args.review_agent)
+        root = asyncio.run(resolved_providers[0].validate_workspace(args.path))
+    except (KeyError, TaskProviderError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    name = (args.name or root.name).strip() or root.name
+    try:
+        repo = db.add_repo(
+            name,
+            str(root),
+            enabled=not args.disabled,
+            task_provider=provider_names[0],
+            task_providers=provider_names,
+            agent_provider=args.agent,
+            review_agent_provider=args.review_agent,
+            worker_model=args.worker_model,
+            review_model=args.review_model,
+            quota_group=args.quota_group,
+            queue_label=args.queue_label,
+            max_rounds=max(1, args.max_rounds),
+            max_open_prs=max(0, args.max_open_prs),
+        )
+    except sqlite3.IntegrityError:
+        print(f"Repository already registered: {root}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Added repo #{repo['id']}: {repo['name']} ({repo['path']}) "
+        f"[enabled={bool(repo['enabled'])}, providers={repo['task_providers']}, "
+        f"agent={repo['agent_provider']}, label={repo['queue_label']}]"
+    )
+    return 0
+
+
+def _cmd_edit_repo(args: argparse.Namespace) -> int:
+    db = Database(resolve_db_path(args.db))
+    if not db.get_repo(args.repo_id):
+        print(f"Repository #{args.repo_id} not found", file=sys.stderr)
+        return 1
+
+    agents = AgentRegistry()
+    providers = TaskProviderRegistry()
+    try:
+        if args.providers is not None:
+            for p in args.providers:
+                providers.get(p)
+        if args.agent is not None:
+            agents.get(args.agent)
+        if args.review_agent:
+            agents.get(args.review_agent)
+    except KeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    enabled_val: bool | None = None
+    if args.enable and args.disable:
+        print("Error: cannot specify both --enable and --disable", file=sys.stderr)
+        return 1
+    if args.enable:
+        enabled_val = True
+    elif args.disable:
+        enabled_val = False
+
+    repo = db.update_repo(
+        args.repo_id,
+        enabled=enabled_val,
+        task_providers=args.providers,
+        agent_provider=args.agent,
+        review_agent_provider=args.review_agent,
+        worker_model=args.worker_model,
+        review_model=args.review_model,
+        quota_group=args.quota_group,
+        queue_label=args.queue_label,
+        max_rounds=max(1, args.max_rounds) if args.max_rounds is not None else None,
+        max_open_prs=max(0, args.max_open_prs) if args.max_open_prs is not None else None,
+    )
+    assert repo is not None
+    print(
+        f"Updated repo #{repo['id']}: {repo['name']} "
+        f"[enabled={bool(repo['enabled'])}, providers={repo['task_providers']}, "
+        f"agent={repo['agent_provider']}, model={repo['worker_model'] or 'default'}]"
+    )
+    return 0
+
+
+def _cmd_list_repos(args: argparse.Namespace) -> int:
+    db = Database(resolve_db_path(args.db))
+    repos = db.list_repos()
+    if not repos:
+        print("No repositories registered.")
+        return 0
+    for r in repos:
+        state = "enabled" if r["enabled"] else "disabled"
+        rev = r.get("review_agent_provider") or ""
+        agent_str = f"{r['agent_provider']}->{rev}" if rev else r["agent_provider"]
+        providers_str = ",".join(r.get("task_providers") or [r["task_provider"]])
+        model_str = f"  model={r['worker_model']}" if r.get("worker_model") else ""
+        print(
+            f"#{r['id']}  {r['name']:<14}  {state:<8}  "
+            f"providers={providers_str}  agent={agent_str}{model_str}  "
+            f"label={r['queue_label']}  prs={r['open_prs_count']}/{r['max_open_prs']}  {r['path']}"
+        )
+    return 0
+
+
+def _cmd_list_providers() -> int:
+    agents = AgentRegistry()
+    providers = TaskProviderRegistry()
+    print("Agent Providers (entry point group: atc.agents):")
+    for a in agents.list_providers():
+        status = "installed" if a.get("available") else "not installed"
+        print(f"  - {a['name']:<12} {a['display_name']} [{status}]")
+    print("Task Providers (entry point group: atc.task_providers):")
+    for p in providers.list_providers():
+        print(f"  - {p['name']:<12} {p['display_name']}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "serve":
+        return _cmd_serve(args)
+    if args.command == "add-repo":
+        return _cmd_add_repo(args)
+    if args.command == "edit-repo":
+        return _cmd_edit_repo(args)
+    if args.command == "list-repos":
+        return _cmd_list_repos(args)
+    if args.command == "list-providers":
+        return _cmd_list_providers()
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

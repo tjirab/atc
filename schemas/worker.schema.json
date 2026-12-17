@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["done", "blocked"],
+      "description": "Whether implementation, verification, and push/PR creation succeeded or is blocked."
+    },
+    "pr_number": {
+      "type": "integer",
+      "description": "GitHub pull request number opened or updated (0 if blocked before PR creation)."
+    },
+    "pr_url": {
+      "type": "string",
+      "description": "Full URL of the GitHub pull request (empty string if blocked)."
+    },
+    "branch": {
+      "type": "string",
+      "description": "Feature branch name created for this issue."
+    },
+    "worktree_dir": {
+      "type": "string",
+      "description": "Absolute path to the git worktree directory used for this issue."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise technical summary of changes or why the task is blocked."
+    }
+  },
+  "required": ["status", "pr_number", "pr_url", "branch", "worktree_dir", "summary"]
+}

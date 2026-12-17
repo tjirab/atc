@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}atc — Agent Task Coordinator{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Kode+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    /* Coolors Palette: #fcd0a1 #b1b695 #a690a4 #5e4b56 #afd2e9 */
+    :root {
+      --bg: #1b1519;
+      --surface: #251d22;
+      --surface-2: #30262c;
+      --border: #5e4b56;
+      --text: #f6f1ee;
+      --muted: #a690a4;
+      --apricot: #fcd0a1;
+      --sage: #b1b695;
+      --lilac: #a690a4;
+      --plum: #5e4b56;
+      --sky: #afd2e9;
+      --danger: #f08a8a;
+      --mono: "Kode Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    a { color: var(--sky); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-family: var(--mono); font-size: 12px; color: var(--apricot); }
+    .container { max-width: 1340px; margin: 0 auto; padding: 20px; }
+    .header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-logo { height: 34px; width: 34px; display: block; }
+    .brand h1 {
+      margin: 0; font-family: var(--mono); font-size: 20px; font-weight: 700;
+      letter-spacing: -0.02em; color: var(--text);
+    }
+    .brand-sub {
+      font-family: var(--mono); font-size: 12px; color: var(--muted);
+    }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 16px; margin-bottom: 16px;
+    }
+    .card-title {
+      font-family: var(--mono); font-size: 12px; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted); margin: 0 0 12px 0; font-weight: 600;
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    .kpi-value {
+      font-family: var(--mono); font-size: 25px; font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+      border-radius: 999px; font-family: var(--mono); font-size: 11px; font-weight: 600;
+      border: 1px solid transparent; text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    .badge-running, .badge-implementing, .badge-reviewing, .badge-fixing {
+      background: rgba(175,210,233,0.14); color: var(--sky); border-color: rgba(175,210,233,0.45);
+    }
+    .badge-approved, .badge-idle, .badge-success {
+      background: rgba(177,182,149,0.16); color: var(--sage); border-color: rgba(177,182,149,0.45);
+    }
+    .badge-waiting_quota, .badge-draining, .badge-queued, .badge-paused {
+      background: rgba(252,208,161,0.14); color: var(--apricot); border-color: rgba(252,208,161,0.45);
+    }
+    .badge-needs_human, .badge-failed, .badge-weekly_paused, .badge-error, .badge-cancelled {
+      background: rgba(240,138,138,0.14); color: var(--danger); border-color: rgba(240,138,138,0.45);
+    }
+    .badge-provider {
+      background: rgba(166,144,164,0.15); color: var(--lilac); border-color: rgba(166,144,164,0.35);
+      text-transform: none;
+    }
+    button, .btn {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 500;
+      font-family: var(--sans); cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    }
+    button:hover, .btn:hover { border-color: var(--lilac); background: #3b2f36; text-decoration: none; }
+    .btn-primary {
+      background: var(--apricot); border-color: var(--apricot); color: #1b1519; font-weight: 600;
+    }
+    .btn-primary:hover { background: #f8c286; border-color: #f8c286; color: #1b1519; }
+    .btn-danger {
+      background: rgba(240,138,138,0.14); border-color: rgba(240,138,138,0.45); color: var(--danger);
+    }
+    .btn-danger:hover { background: rgba(240,138,138,0.24); }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+    input, select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 9px; font-size: 13px;
+    }
+    input:focus, select:focus { outline: none; border-color: var(--sky); }
+    .progress-track {
+      height: 8px; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 999px; overflow: hidden; margin-top: 6px;
+    }
+    .progress-fill { height: 100%; background: var(--sage); transition: width 0.3s ease; }
+    .progress-fill.warn { background: var(--apricot); }
+    .progress-fill.crit { background: var(--danger); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted); font-family: var(--mono); font-weight: 600;
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+    }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    .log-box {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; max-height: 190px; overflow-y: auto; font-family: var(--mono); font-size: 12px;
+    }
+    .log-line { padding: 2px 0; border-bottom: 1px solid rgba(94,75,86,0.35); }
+    .muted { color: var(--muted); }
+    .row-flex { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .spacer { flex: 1; }
+    .hidden { display: none; }
+    .toast {
+      position: fixed; bottom: 18px; right: 18px; background: var(--surface-2);
+      border: 1px solid var(--apricot); color: var(--text); padding: 10px 14px; border-radius: 8px;
+      font-family: var(--mono); font-size: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.45); z-index: 99;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    {% block content %}{% endblock %}
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <script>
+    function showToast(msg, isError = false) {
+      const el = document.getElementById('toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.style.borderColor = isError ? 'var(--danger)' : 'var(--apricot)';
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 4000);
+    }
+    function fmtNum(n) {
+      return Number(n || 0).toLocaleString();
+    }
+    function fmtDur(sec) {
+      const s = Math.round(Number(sec || 0));
+      if (s < 60) return s + 's';
+      const m = Math.floor(s / 60), rem = s % 60;
+      return m + 'm ' + rem + 's';
+    }
+    async function apiPost(url, body = {}) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+      return data;
+    }
+    async function apiPatch(url, body = {}) {
+      const res = await fetch(url, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+      return data;
+    }
+    async function apiDelete(url) {
+      const res = await fetch(url, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+      return data;
+    }
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

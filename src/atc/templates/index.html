@@ -1,0 +1,819 @@
+{% extends "base.html" %}
+{% block title %}atc — Agent Task Coordinator{% endblock %}
+
+{% block content %}
+<div class="header">
+  <div class="brand">
+    <img src="/assets/atc.svg" alt="atc" class="brand-logo">
+    <div>
+      <div class="row-flex" style="gap:10px;">
+        <h1>atc</h1>
+        <span id="engine-badge" class="badge badge-paused">paused</span>
+        <span id="quota-wait-note" class="muted mono hidden"></span>
+      </div>
+      <div class="brand-sub">Agent Task Coordinator</div>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="toggle-runner-btn" class="btn-primary" onclick="toggleRunner()">Enable Coordinator</button>
+    <button onclick="refreshAll()">Refresh</button>
+    <a href="/analytics" class="btn">Analytics</a>
+    <button onclick="togglePlugins()">Plugins</button>
+    <button onclick="toggleSettings()">Settings</button>
+  </div>
+</div>
+
+<datalist id="known-models-list"></datalist>
+
+<!-- Collapsible Plugins Drawer -->
+<div id="plugins-card" class="card hidden">
+  <div class="row-flex" style="margin-bottom: 12px;">
+    <h2 class="card-title" style="margin:0;">Plugins &amp; Model Providers</h2>
+    <div class="spacer"></div>
+    <button type="button" class="btn-sm" onclick="togglePlugins()">Close</button>
+  </div>
+  <div id="plugins-body" class="grid-2"></div>
+  <div class="muted" style="font-size:12px; margin-top:10px;">
+    Extend via Python entry points: <code>atc.agents</code> (AgentProvider) and <code>atc.task_providers</code> (TaskProvider).
+  </div>
+</div>
+
+<!-- Collapsible Settings Drawer -->
+<div id="settings-card" class="card hidden">
+  <h2 class="card-title">Coordinator Settings</h2>
+  <form id="settings-form" onsubmit="saveSettings(event)">
+    <div class="grid-4">
+      <label>
+        <div class="muted" style="font-size:12px;">Default Agent</div>
+        <select id="settings-default-agent" name="default_agent" style="width:100%"></select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Default Review Agent</div>
+        <select id="settings-review-agent" name="default_review_agent" style="width:100%"></select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Default Task Provider</div>
+        <select id="settings-task-provider" name="default_task_provider" style="width:100%"></select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Quota Group</div>
+        <input name="quota_group" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Min 5h Quota %</div>
+        <input name="min_5h_pct" type="number" min="0" max="100" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Min Weekly Quota %</div>
+        <input name="min_weekly_pct" type="number" min="0" max="100" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Poll Interval (sec)</div>
+        <input name="poll_interval_sec" type="number" min="15" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Worker Model (optional)</div>
+        <input name="worker_model" list="known-models-list" placeholder="default" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Review Model (optional)</div>
+        <input name="review_model" list="known-models-list" placeholder="same as worker" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Worker Effort (optional)</div>
+        <input name="worker_effort" placeholder="unset" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Review Effort (optional)</div>
+        <input name="review_effort" placeholder="same as worker" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Execution Mode</div>
+        <select name="agy_mode" style="width:100%">
+          <option value="auto">auto</option>
+          <option value="accept-edits">accept-edits</option>
+          <option value="plan">plan</option>
+        </select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Skip Permissions</div>
+        <select name="skip_permissions" style="width:100%">
+          <option value="false">false</option>
+          <option value="true">true</option>
+        </select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Worker Timeout</div>
+        <input name="worker_timeout" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Review Timeout</div>
+        <input name="review_timeout" style="width:100%" />
+      </label>
+    </div>
+    <div style="margin-top:12px; display:flex; justify-content:flex-end; gap:8px;">
+      <button type="button" onclick="toggleSettings()">Close</button>
+      <button type="submit" class="btn-primary">Save Settings</button>
+    </div>
+  </form>
+</div>
+
+<!-- Quota & KPIs -->
+<div class="grid-2">
+  <div class="card">
+    <h2 class="card-title">Usage Quotas <span id="quota-group-label" class="mono"></span></h2>
+    <div id="quota-container" class="muted">Loading quota...</div>
+  </div>
+  <div class="card">
+    <h2 class="card-title">Lifetime Telemetry</h2>
+    <div class="grid-4" id="kpi-grid"></div>
+  </div>
+</div>
+
+<!-- Active Task & Live Stream -->
+<div class="card">
+  <div class="row-flex" style="margin-bottom: 10px;">
+    <h2 class="card-title" style="margin:0;">Active Execution &amp; Live Activity</h2>
+    <div class="spacer"></div>
+    <button id="cancel-task-btn" class="btn-danger btn-sm hidden" onclick="cancelActiveTask()">Cancel Active Turn</button>
+  </div>
+  <div id="active-task-box" style="margin-bottom: 12px;"></div>
+  <div id="activity-log" class="log-box"></div>
+</div>
+
+<!-- Repositories -->
+<div class="card">
+  <div class="row-flex" style="margin-bottom: 12px;">
+    <h2 class="card-title" style="margin:0;">Repositories</h2>
+    <div class="spacer"></div>
+    <form onsubmit="addRepo(event)" class="row-flex">
+      <input id="new-repo-path" placeholder="/Users/bartschuijt/git/my-repo" style="width:240px" required />
+      <select id="new-repo-provider" title="Task Provider"></select>
+      <select id="new-repo-agent" title="Worker Agent"></select>
+      <input id="new-repo-label" value="auto-ready" style="width:110px" title="Queue label" />
+      <button type="submit" class="btn-primary btn-sm">+ Add Repo</button>
+    </form>
+  </div>
+  <div id="repos-grid" class="grid-2"></div>
+</div>
+
+<!-- Tasks History -->
+<div class="card">
+  <div class="row-flex" style="margin-bottom: 12px;">
+    <h2 class="card-title" style="margin:0;">Task History</h2>
+    <div class="spacer"></div>
+    <select id="filter-repo" onchange="renderTasks()">
+      <option value="">All Repos</option>
+    </select>
+    <select id="filter-status" onchange="renderTasks()">
+      <option value="">All Statuses</option>
+      <option value="approved">approved</option>
+      <option value="implementing">implementing</option>
+      <option value="reviewing">reviewing</option>
+      <option value="fixing">fixing</option>
+      <option value="queued">queued</option>
+      <option value="needs_human">needs_human</option>
+      <option value="failed">failed</option>
+      <option value="cancelled">cancelled</option>
+    </select>
+  </div>
+  <div style="overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Repo / Issue</th>
+          <th>Status</th>
+          <th>Phase / Round</th>
+          <th>PR</th>
+          <th>Tokens Spent</th>
+          <th>Duration</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="tasks-tbody"></tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let STATE = {{ initial_state | tojson }};
+  const EDITING_REPOS = new Set();
+
+  function toggleSettings() {
+    document.getElementById('settings-card').classList.toggle('hidden');
+  }
+
+  function togglePlugins() {
+    document.getElementById('plugins-card').classList.toggle('hidden');
+  }
+
+  function populateProviderDropdowns() {
+    const agents = STATE.available_agents || [{ name: 'agy', display_name: 'Antigravity CLI (agy)', available: true, models: [] }];
+    const providers = STATE.available_task_providers || [{ name: 'github', display_name: 'GitHub Issues & PRs' }];
+
+    const defAgent = document.getElementById('settings-default-agent');
+    const revAgent = document.getElementById('settings-review-agent');
+    const defProv = document.getElementById('settings-task-provider');
+    const addProv = document.getElementById('new-repo-provider');
+    const addAgent = document.getElementById('new-repo-agent');
+    const modelList = document.getElementById('known-models-list');
+
+    if (defAgent) {
+      defAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.available === false ? ' [not installed]' : ''}</option>`).join('');
+    }
+    if (revAgent) {
+      revAgent.innerHTML = '<option value="">same as worker</option>' +
+        agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.available === false ? ' [not installed]' : ''}</option>`).join('');
+    }
+    if (defProv) {
+      defProv.innerHTML = providers.map(p => `<option value="${p.name}">${p.name} (${p.display_name})</option>`).join('');
+    }
+    if (addProv && !addProv.options.length) {
+      addProv.innerHTML = providers.map(p => `<option value="${p.name}">${p.name}</option>`).join('');
+    }
+    if (addAgent && !addAgent.options.length) {
+      addAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name}${a.available === false ? ' (not installed)' : ''}</option>`).join('');
+    }
+    if (modelList) {
+      const seen = new Set();
+      const opts = [];
+      for (const a of agents) {
+        for (const m of (a.models || [])) {
+          if (!seen.has(m.id)) {
+            seen.add(m.id);
+            opts.push(`<option value="${m.id}">${a.name}: ${m.label}</option>`);
+          }
+        }
+      }
+      modelList.innerHTML = opts.join('');
+    }
+  }
+
+  function renderPlugins() {
+    const body = document.getElementById('plugins-body');
+    if (!body) return;
+    const agents = STATE.available_agents || [];
+    const providers = STATE.available_task_providers || [];
+
+    const agentHtml = agents.map(a => {
+      const avail = a.available !== false;
+      const models = a.models || [];
+      return `
+        <div style="padding:8px; border:1px solid var(--border); border-radius:7px; margin-bottom:8px; background:var(--surface-2);">
+          <div class="row-flex">
+            <strong class="mono">${a.name}</strong>
+            <span class="badge ${avail ? 'badge-idle' : 'badge-paused'}">${avail ? 'installed' : 'not installed'}</span>
+            <span class="spacer"></span>
+            <span class="mono muted">${models.length} models</span>
+          </div>
+          <div class="muted" style="font-size:12px; margin-top:3px;">${a.display_name}</div>
+        </div>`;
+    }).join('');
+
+    const provHtml = providers.map(p => `
+      <div style="padding:8px; border:1px solid var(--border); border-radius:7px; margin-bottom:8px; background:var(--surface-2);">
+        <div class="row-flex">
+          <strong class="mono">${p.name}</strong>
+          <span class="badge badge-idle">ready</span>
+        </div>
+        <div class="muted" style="font-size:12px; margin-top:3px;">${p.display_name}</div>
+      </div>`).join('');
+
+    body.innerHTML = `
+      <div>
+        <div class="muted" style="font-size:12px; margin-bottom:6px;">Agent Plugins</div>
+        ${agentHtml}
+      </div>
+      <div>
+        <div class="muted" style="font-size:12px; margin-bottom:6px;">Task Providers</div>
+        ${provHtml}
+      </div>`;
+  }
+
+  function populateSettingsForm(settings) {
+    populateProviderDropdowns();
+    const form = document.getElementById('settings-form');
+    if (!form || form.dataset.dirty === '1') return;
+    for (const [k, v] of Object.entries(settings || {})) {
+      const el = form.elements.namedItem(k);
+      if (el) el.value = v;
+    }
+  }
+
+  document.getElementById('settings-form').addEventListener('input', (e) => {
+    e.currentTarget.dataset.dirty = '1';
+  });
+
+  async function saveSettings(e) {
+    e.preventDefault();
+    const form = e.target;
+    const payload = {};
+    for (const el of form.elements) {
+      if (el.name) payload[el.name] = el.value;
+    }
+    try {
+      const res = await apiPost('/api/settings', payload);
+      form.dataset.dirty = '0';
+      applyState(res.snapshot);
+      showToast('Settings saved');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function toggleRunner() {
+    try {
+      const next = !STATE.runner_enabled;
+      const snap = await apiPost('/api/runner/toggle', { enabled: next });
+      applyState(snap);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      const snap = await apiPost('/api/runner/refresh');
+      applyState(snap);
+      showToast('Refreshed quota & repositories');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function cancelActiveTask() {
+    try {
+      const res = await apiPost('/api/runner/cancel');
+      applyState(res.snapshot);
+      showToast(res.cancelled ? 'Cancellation requested' : 'No active turn');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function addRepo(e) {
+    e.preventDefault();
+    const path = document.getElementById('new-repo-path').value.trim();
+    const task_provider = document.getElementById('new-repo-provider').value || 'github';
+    const agent_provider = document.getElementById('new-repo-agent').value || 'agy';
+    const queue_label = document.getElementById('new-repo-label').value.trim() || 'auto-ready';
+    try {
+      const res = await apiPost('/api/repos', { path, task_provider, agent_provider, queue_label });
+      document.getElementById('new-repo-path').value = '';
+      applyState(res.snapshot);
+      showToast(`Added ${res.repo.name}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function toggleRepo(repoId, enabled) {
+    try {
+      const res = await apiPatch(`/api/repos/${repoId}`, { enabled });
+      applyState(res.snapshot);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function removeRepo(repoId, name) {
+    if (!confirm(`Remove ${name} from atc? Task history for it will also be deleted.`)) return;
+    try {
+      const res = await apiDelete(`/api/repos/${repoId}`);
+      applyState(res.snapshot);
+      showToast(`Removed ${name}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function initRepoLabels(repoId) {
+    try {
+      await apiPost(`/api/repos/${repoId}/init-labels`);
+      showToast('Provider tags initialized');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function triggerIssue(repoId, issueNum, provider = null) {
+    const num = Number(issueNum);
+    if (!num) return;
+    try {
+      const payload = { issue_number: num };
+      if (provider) payload.provider = provider;
+      const res = await apiPost(`/api/repos/${repoId}/trigger`, payload);
+      applyState(res.snapshot);
+      showToast(`Queued issue #${num}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function toggleEditRepo(repoId) {
+    if (EDITING_REPOS.has(repoId)) {
+      EDITING_REPOS.delete(repoId);
+    } else {
+      EDITING_REPOS.add(repoId);
+    }
+    renderRepos();
+  }
+
+  async function saveRepoConfig(e, repoId) {
+    e.preventDefault();
+    const form = e.target;
+    const checkedProviders = Array.from(
+      form.querySelectorAll('input[name="task_providers"]:checked')
+    ).map(el => el.value);
+    if (!checkedProviders.length) {
+      showToast('Select at least one task provider', true);
+      return;
+    }
+    const payload = {
+      task_providers: checkedProviders,
+      agent_provider: form.elements.namedItem('agent_provider').value,
+      review_agent_provider: form.elements.namedItem('review_agent_provider').value,
+      worker_model: form.elements.namedItem('worker_model').value.trim(),
+      review_model: form.elements.namedItem('review_model').value.trim(),
+      worker_effort: form.elements.namedItem('worker_effort').value.trim(),
+      review_effort: form.elements.namedItem('review_effort').value.trim(),
+      quota_group: form.elements.namedItem('quota_group').value,
+      queue_label: form.elements.namedItem('queue_label').value.trim() || 'auto-ready',
+      max_rounds: Number(form.elements.namedItem('max_rounds').value || 3),
+      max_open_prs: Number(form.elements.namedItem('max_open_prs').value || 5),
+    };
+    try {
+      const res = await apiPatch(`/api/repos/${repoId}`, payload);
+      EDITING_REPOS.delete(repoId);
+      applyState(res.snapshot);
+      showToast(`Updated ${res.repo.name}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function retryTask(taskId) {
+    try {
+      const res = await apiPost(`/api/tasks/${taskId}/retry`);
+      applyState(res.snapshot);
+      showToast(`Re-queued task #${taskId}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function barClass(pct) {
+    if (pct < 20) return 'crit';
+    if (pct < 40) return 'warn';
+    return '';
+  }
+
+  function renderQuota() {
+    const q = STATE.quota;
+    const container = document.getElementById('quota-container');
+    const lbl = document.getElementById('quota-group-label');
+    lbl.textContent = q ? `(${q.selected_group})` : '';
+    if (!q) {
+      container.innerHTML = `<span class="muted">${STATE.quota_error || 'Unavailable'}</span>`;
+      return;
+    }
+    let html = '';
+    for (const grp of (q.groups || [])) {
+      const activeTag = grp.name === q.selected_group ? ' <span class="badge badge-idle">active</span>' : '';
+      const f = grp.five_h || {};
+      const w = grp.weekly || {};
+      const fp = f.remaining_pct ?? 0;
+      const wp = w.remaining_pct ?? 0;
+      html += `
+        <div style="margin-bottom:12px;">
+          <div class="row-flex" style="font-size:13px; font-weight:600; margin-bottom:4px;">
+            <span>${grp.name}${activeTag}</span>
+          </div>
+          <div class="grid-2" style="gap:10px;">
+            <div>
+              <div class="row-flex" style="font-size:12px;">
+                <span>5-Hour Window</span><span class="spacer"></span>
+                <span class="mono">${fp}% ${f.reset_time ? '(resets ' + f.reset_time.slice(11,16) + 'Z)' : ''}</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill ${barClass(fp)}" style="width:${fp}%"></div></div>
+            </div>
+            <div>
+              <div class="row-flex" style="font-size:12px;">
+                <span>Weekly Window</span><span class="spacer"></span>
+                <span class="mono">${wp}% ${w.reset_time ? '(resets ' + w.reset_time.slice(0,10) + ')' : ''}</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill ${barClass(wp)}" style="width:${wp}%"></div></div>
+            </div>
+          </div>
+        </div>`;
+    }
+    container.innerHTML = html;
+  }
+
+  function renderKpis() {
+    const k = STATE.kpis || {};
+    document.getElementById('kpi-grid').innerHTML = `
+      <div>
+        <div class="kpi-value" style="color:var(--sage)">${k.approved_count || 0}</div>
+        <div class="kpi-sub">Approved PRs (avg ${k.avg_rounds_approved || 0} rounds)</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--apricot)">${k.needs_human_count || 0}</div>
+        <div class="kpi-sub">Needs Human (${k.failed_count || 0} failed)</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--sky)">${fmtNum(k.total_tokens)}</div>
+        <div class="kpi-sub">In ${fmtNum(k.input_tokens)} · Out ${fmtNum(k.output_tokens)} · Think ${fmtNum(k.thinking_tokens)}</div>
+      </div>
+      <div>
+        <div class="kpi-value">${k.cache_hit_pct || 0}%</div>
+        <div class="kpi-sub">Cache Read (${fmtNum(k.cache_read_tokens)} tok)</div>
+      </div>`;
+  }
+
+  function renderActiveTask() {
+    const box = document.getElementById('active-task-box');
+    const cancelBtn = document.getElementById('cancel-task-btn');
+    const t = STATE.active_task;
+    if (!t) {
+      box.innerHTML = '<div class="muted">No active task running right now.</div>';
+      cancelBtn.classList.add('hidden');
+      return;
+    }
+    cancelBtn.classList.remove('hidden');
+    const live = STATE.active_turn_tokens || {};
+    box.innerHTML = `
+      <div class="row-flex">
+        <span class="badge badge-${t.status}">${t.status}</span>
+        <strong>${t.repo_name}#${t.issue_number}</strong>
+        <span>${t.issue_title || ''}</span>
+        <span class="spacer"></span>
+        <span class="mono">phase=${t.phase} round=${t.round}/${t.max_rounds}</span>
+        <span class="mono">live turn: ${fmtNum(live.total_tokens)} tok</span>
+        <a class="btn btn-sm" href="/tasks/${t.id}">Inspect</a>
+      </div>`;
+  }
+
+  function renderActivityLog() {
+    const box = document.getElementById('activity-log');
+    const events = STATE.events || [];
+    if (!events.length) {
+      box.innerHTML = '<div class="muted">Waiting for coordinator activity...</div>';
+      return;
+    }
+    box.innerHTML = events.slice(-60).map(ev =>
+      `<div class="log-line"><span class="muted">${(ev.ts || '').slice(11,19)}</span> ${ev.message || ''}</div>`
+    ).join('');
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function renderRepos() {
+    const grid = document.getElementById('repos-grid');
+    const repos = STATE.repos || [];
+    const filterSel = document.getElementById('filter-repo');
+    const prevFilter = filterSel.value;
+    filterSel.innerHTML = '<option value="">All Repos</option>' +
+      repos.map(r => `<option value="${r.id}">${r.name}</option>`).join('');
+    filterSel.value = prevFilter;
+
+    if (!repos.length) {
+      grid.innerHTML = '<div class="muted">No repositories configured. Add <code>/Users/bartschuijt/git/tff</code> or <code>dpf</code> above.</div>';
+      return;
+    }
+
+    // Preserve any active edit forms across SSE updates
+    const openForms = new Map();
+    for (const id of EDITING_REPOS) {
+      const existing = document.getElementById(`repo-edit-form-${id}`);
+      if (existing) openForms.set(id, existing);
+    }
+
+    const agents = STATE.available_agents || [{ name: 'agy', display_name: 'agy', available: true }];
+    const allProviders = STATE.available_task_providers || [{ name: 'github', display_name: 'GitHub' }];
+
+    grid.innerHTML = repos.map(r => {
+      const tps = r.task_providers && r.task_providers.length ? r.task_providers : [r.task_provider || 'github'];
+      const queue = (STATE.repo_queues || {})[String(r.id)] || [];
+      const queueHtml = queue.length
+        ? queue.slice(0, 4).map(q =>
+            `<div class="row-flex" style="font-size:12px; margin-top:4px;">
+              ${tps.length > 1 && q.provider ? `<span class="badge badge-provider">${q.provider}</span>` : ''}
+              <a href="${q.url || '#'}" target="_blank">#${q.number}</a>
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:240px;">${q.title}</span>
+              <span class="spacer"></span>
+              <button class="btn-sm" onclick="triggerIssue(${r.id}, ${q.number}, '${q.provider || ''}')">Run</button>
+            </div>`).join('')
+        : '<div class="muted" style="font-size:12px; margin-top:4px;">No queued items cached</div>';
+
+      const ap = r.agent_provider || 'agy';
+      const rp = r.review_agent_provider || '';
+      const agentTag = rp && rp !== ap ? `${ap} / rev:${rp}` : ap;
+      const modelTag = r.worker_model ? `model:${r.worker_model}` : '';
+      const qgTag = r.quota_group ? `quota:${r.quota_group}` : '';
+      const isEditing = EDITING_REPOS.has(r.id);
+
+      const tpBadges = tps.map(p => `<span class="badge badge-provider">${p}</span>`).join(' ');
+      const providerChecks = allProviders.map(p => `
+        <label class="row-flex" style="gap:5px; font-size:12px;">
+          <input type="checkbox" name="task_providers" value="${p.name}" ${tps.includes(p.name) ? 'checked' : ''} />
+          <span class="mono">${p.name}</span>
+        </label>`).join('');
+      const agentOpts = agents.map(a =>
+        `<option value="${a.name}" ${ap === a.name ? 'selected' : ''}>${a.name}${a.available === false ? ' [not installed]' : ''}</option>`
+      ).join('');
+      const revOpts = '<option value="">same as worker</option>' + agents.map(a =>
+        `<option value="${a.name}" ${rp === a.name ? 'selected' : ''}>${a.name}${a.available === false ? ' [not installed]' : ''}</option>`
+      ).join('');
+
+      const editPanel = isEditing ? `
+        <form id="repo-edit-form-${r.id}" onsubmit="saveRepoConfig(event, ${r.id})" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+          <div style="margin-bottom:8px;">
+            <div class="muted" style="font-size:12px; margin-bottom:4px;">Task Providers</div>
+            <div class="row-flex" style="gap:12px;">${providerChecks}</div>
+          </div>
+          <div class="grid-2" style="gap:8px;">
+            <label>
+              <div class="muted" style="font-size:11px;">Worker Agent</div>
+              <select name="agent_provider" style="width:100%">${agentOpts}</select>
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Review Agent</div>
+              <select name="review_agent_provider" style="width:100%">${revOpts}</select>
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Worker Model (override)</div>
+              <input name="worker_model" list="known-models-list" value="${r.worker_model || ''}" placeholder="global default" style="width:100%" />
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Review Model (override)</div>
+              <input name="review_model" list="known-models-list" value="${r.review_model || ''}" placeholder="same / global" style="width:100%" />
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Worker Effort</div>
+              <input name="worker_effort" value="${r.worker_effort || ''}" placeholder="global default" style="width:100%" />
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Review Effort</div>
+              <input name="review_effort" value="${r.review_effort || ''}" placeholder="global default" style="width:100%" />
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Quota Group</div>
+              <select name="quota_group" style="width:100%">
+                <option value="" ${!r.quota_group ? 'selected' : ''}>auto / global default</option>
+                <option value="Gemini Models" ${r.quota_group === 'Gemini Models' ? 'selected' : ''}>Gemini Models</option>
+                <option value="Claude and GPT models" ${r.quota_group === 'Claude and GPT models' ? 'selected' : ''}>Claude and GPT models</option>
+              </select>
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Queue Label</div>
+              <input name="queue_label" value="${r.queue_label || 'auto-ready'}" style="width:100%" />
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Max Rounds</div>
+              <input name="max_rounds" type="number" min="1" value="${r.max_rounds || 3}" style="width:100%" />
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Max Open PRs</div>
+              <input name="max_open_prs" type="number" min="0" value="${r.max_open_prs ?? 5}" style="width:100%" />
+            </label>
+          </div>
+          <div class="row-flex" style="justify-content:flex-end; margin-top:10px;">
+            <button type="button" class="btn-sm" onclick="toggleEditRepo(${r.id})">Cancel</button>
+            <button type="submit" class="btn-primary btn-sm">Save</button>
+          </div>
+        </form>` : '';
+
+      return `
+        <div class="card" id="repo-card-${r.id}" style="margin:0; background:var(--surface-2);">
+          <div class="row-flex" style="margin-bottom:8px;">
+            <strong class="mono" style="font-size:15px;">${r.name}</strong>
+            <span class="badge ${r.enabled ? 'badge-idle' : 'badge-paused'}">${r.enabled ? 'enabled' : 'disabled'}</span>
+            ${tpBadges}
+            <span class="badge badge-provider">${agentTag}</span>
+            ${modelTag ? `<span class="badge badge-provider">${modelTag}</span>` : ''}
+            ${qgTag ? `<span class="badge badge-provider">${qgTag}</span>` : ''}
+            <span class="spacer"></span>
+            <button class="btn-sm" onclick="toggleEditRepo(${r.id})">${isEditing ? 'Close' : 'Edit'}</button>
+            <button class="btn-sm" onclick="toggleRepo(${r.id}, ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn-sm" onclick="initRepoLabels(${r.id})">Init Labels</button>
+            <button class="btn-sm btn-danger" onclick="removeRepo(${r.id}, '${r.name}')">Remove</button>
+          </div>
+          <div class="mono muted" style="margin-bottom:8px;">${r.path}</div>
+          <div class="row-flex" style="font-size:12px; margin-bottom:8px;">
+            <span>Open PRs: <strong>${r.open_prs_count}/${r.max_open_prs}</strong></span>
+            <span>Queue label: <code>${r.queue_label}</code></span>
+            <span>Max rounds: <strong>${r.max_rounds}</strong></span>
+          </div>
+          <div style="border-top:1px solid var(--border); padding-top:8px;">
+            <div class="row-flex" style="margin-bottom:4px;">
+              <span class="muted" style="font-size:12px;">Queued (${r.queued_issues_count})</span>
+              <span class="spacer"></span>
+              <input id="trigger-input-${r.id}" type="number" placeholder="Issue #" style="width:90px; padding:3px 6px;" />
+              <button class="btn-sm" onclick="triggerIssue(${r.id}, document.getElementById('trigger-input-${r.id}').value)">Run #</button>
+            </div>
+            ${queueHtml}
+          </div>
+          ${editPanel}
+        </div>`;
+    }).join('');
+
+    // Re-attach preserved in-progress edit forms so SSE ticks never clobber user input
+    for (const [id, formEl] of openForms.entries()) {
+      const placeholder = document.getElementById(`repo-edit-form-${id}`);
+      if (placeholder && placeholder.parentNode) {
+        placeholder.parentNode.replaceChild(formEl, placeholder);
+      }
+    }
+  }
+
+  function renderTasks() {
+    const repoFilter = document.getElementById('filter-repo').value;
+    const statusFilter = document.getElementById('filter-status').value;
+    const tasks = (STATE.tasks || []).filter(t => {
+      if (repoFilter && String(t.repo_id) !== repoFilter) return false;
+      if (statusFilter && t.status !== statusFilter) return false;
+      return true;
+    });
+    const tbody = document.getElementById('tasks-tbody');
+    if (!tasks.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="muted">No tasks recorded yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = tasks.map(t => {
+      const prLink = t.pr_number > 0
+        ? (t.pr_url ? `<a href="${t.pr_url}" target="_blank">#${t.pr_number}</a>` : `#${t.pr_number}`)
+        : '<span class="muted">-</span>';
+      const canRetry = ['needs_human', 'failed', 'cancelled'].includes(t.status);
+      const tokTitle = `in=${fmtNum(t.input_tokens)} out=${fmtNum(t.output_tokens)} think=${fmtNum(t.thinking_tokens)} cache=${fmtNum(t.cache_read_tokens)}`;
+      return `
+        <tr>
+          <td class="mono">#${t.id}</td>
+          <td>
+            <strong class="mono">${t.repo_name}#${t.issue_number}</strong>
+            <div class="muted" style="font-size:12px; max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${t.issue_title || ''}</div>
+          </td>
+          <td><span class="badge badge-${t.status}">${t.status}</span></td>
+          <td class="mono">${t.phase} (${t.round}/${t.max_rounds})</td>
+          <td class="mono">${prLink}</td>
+          <td class="mono" title="${tokTitle}">${fmtNum(t.total_tokens)}</td>
+          <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
+          <td>
+            <div class="row-flex">
+              <a class="btn btn-sm" href="/tasks/${t.id}">Details</a>
+              ${canRetry ? `<button class="btn-sm" onclick="retryTask(${t.id})">Retry</button>` : ''}
+            </div>
+          </td>
+        </tr>`;
+    }).join('');
+  }
+
+  function applyState(snap) {
+    if (!snap) return;
+    STATE = snap;
+    const badge = document.getElementById('engine-badge');
+    badge.textContent = snap.engine_state;
+    badge.className = `badge badge-${snap.engine_state}`;
+
+    const btn = document.getElementById('toggle-runner-btn');
+    btn.textContent = snap.runner_enabled ? 'Pause Coordinator' : 'Enable Coordinator';
+    btn.className = snap.runner_enabled ? 'btn-danger' : 'btn-primary';
+
+    const waitEl = document.getElementById('quota-wait-note');
+    if (snap.quota_wait_until) {
+      waitEl.textContent = `waiting until ${snap.quota_wait_until}`;
+      waitEl.classList.remove('hidden');
+    } else {
+      waitEl.classList.add('hidden');
+    }
+
+    populateSettingsForm(snap.settings);
+    renderPlugins();
+    renderQuota();
+    renderKpis();
+    renderActiveTask();
+    renderActivityLog();
+    renderRepos();
+    renderTasks();
+  }
+
+  applyState(STATE);
+
+  const es = new EventSource('/events');
+  es.onmessage = (msg) => {
+    try {
+      const ev = JSON.parse(msg.data);
+      if (ev.type === 'state' && ev.snapshot) {
+        applyState(ev.snapshot);
+      } else if (ev.type === 'activity') {
+        if (ev.tokens) STATE.active_turn_tokens = ev.tokens;
+        STATE.events = [...(STATE.events || []).slice(-99), ev];
+        renderActiveTask();
+        renderActivityLog();
+      }
+    } catch (_) {}
+  };
+</script>
+{% endblock %}

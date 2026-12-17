@@ -1,0 +1,240 @@
+{% extends "base.html" %}
+{% block title %}Task #{{ task.id }} · atc{% endblock %}
+
+{% block content %}
+<div class="header">
+  <div class="brand">
+    <a href="/" class="btn btn-sm">&larr; Dashboard</a>
+    <a href="/analytics" class="btn btn-sm">Analytics</a>
+    <img src="/assets/atc.svg" alt="atc" class="brand-logo" style="height:28px;width:28px;">
+    <h1>Task #{{ task.id }} · {{ task.repo_name }}#{{ task.issue_number }}</h1>
+    <span class="badge badge-{{ task.status }}">{{ task.status }}</span>
+  </div>
+  <div class="actions">
+    <a class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps&amp;task_id={{ task.id }}">Export Steps CSV</a>
+    <a class="btn btn-sm" href="/api/tasks/{{ task.id }}/audit">Audit JSON</a>
+    {% if task.status in ['needs_human', 'failed', 'cancelled'] %}
+      <button class="btn-primary" onclick="retryTask({{ task.id }})">Retry Task</button>
+    {% endif %}
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h2 class="card-title">Task Metadata</h2>
+    <table>
+      <tr><th>Issue</th><td>{% if task.issue_url %}<a href="{{ task.issue_url }}" target="_blank">#{{ task.issue_number }} — {{ task.issue_title }}</a>{% else %}#{{ task.issue_number }} — {{ task.issue_title }}{% endif %}</td></tr>
+      <tr><th>Providers</th><td class="mono">{{ task.source_provider or task.task_provider or 'github' }} · worker={{ task.agent_provider or 'agy' }}{% if task.review_agent_provider %} · review={{ task.review_agent_provider }}{% endif %}</td></tr>
+      <tr><th>Pull Request</th><td>{% if task.pr_number %}{% if task.pr_url %}<a href="{{ task.pr_url }}" target="_blank">#{{ task.pr_number }}</a>{% else %}#{{ task.pr_number }}{% endif %}{% else %}-{% endif %}</td></tr>
+      <tr><th>Branch</th><td class="mono">{{ task.branch or '-' }}</td></tr>
+      <tr><th>Worktree</th><td class="mono">{{ task.worktree_dir or '-' }}</td></tr>
+      <tr><th>Phase / Round</th><td class="mono">{{ task.phase }} ({{ task.round }}/{{ task.max_rounds }})</td></tr>
+      <tr><th>Last Verdict</th><td class="mono">{{ task.last_verdict or '-' }}</td></tr>
+      <tr>
+        <th>Resume CLI</th>
+        <td>
+          {% if task.worker_conv_id %}
+            <div class="row-flex">
+              <code id="resume-cmd" class="mono">agy --resume {{ task.worker_conv_id }}</code>
+              <button class="btn-sm" onclick="copyResume()">Copy</button>
+            </div>
+          {% else %}-{% endif %}
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2 class="card-title">Token &amp; Duration Totals</h2>
+    <div class="grid-4" style="margin-bottom:14px;">
+      <div><div class="kpi-value" style="color:var(--sky)">{{ "{:,}".format(task.total_tokens) }}</div><div class="kpi-sub">Total Tokens</div></div>
+      <div><div class="kpi-value">{{ "{:,}".format(task.input_tokens) }}</div><div class="kpi-sub">Input</div></div>
+      <div><div class="kpi-value">{{ "{:,}".format(task.output_tokens) }}</div><div class="kpi-sub">Output</div></div>
+      <div><div class="kpi-value">{{ "{:,}".format(task.thinking_tokens) }}</div><div class="kpi-sub">Thinking</div></div>
+    </div>
+    <div class="muted" style="font-size:13px;">
+      Cache Read: <span class="mono">{{ "{:,}".format(task.cache_read_tokens) }}</span> ·
+      Total Duration: <span class="mono">{{ "%.1fs"|format(task.total_duration_seconds) }}</span>
+    </div>
+    {% if task.last_summary %}
+      <div style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px;">
+        <div class="muted" style="font-size:12px;">Latest Summary</div>
+        <div style="font-size:13px;">{{ task.last_summary }}</div>
+      </div>
+    {% endif %}
+    {% if task.error_message %}
+      <div style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px; color:var(--danger);">
+        <div style="font-size:12px; font-weight:600;">Error / Escalation Note</div>
+        <pre style="white-space:pre-wrap; font-family:var(--mono); font-size:12px; margin:4px 0 0 0;">{{ task.error_message }}</pre>
+      </div>
+    {% endif %}
+  </div>
+</div>
+
+{% if audit and (audit.by_phase or audit.by_step_type) %}
+<div class="grid-2">
+  <div class="card">
+    <h2 class="card-title">Phase Breakdown</h2>
+    {% for p in audit.by_phase %}
+      <div style="margin-bottom:10px;">
+        <div class="row-flex" style="font-size:12px;">
+          <strong class="mono">{{ p.kind }}</strong>
+          <span class="muted">{{ p.turn_count }} turn(s)</span>
+          <span class="spacer"></span>
+          <span class="mono">{{ "{:,}".format(p.total_tokens) }} tok ({{ p.pct_tokens }}%) · {{ "%.1fs"|format(p.total_duration_seconds) }} ({{ p.pct_duration }}%)</span>
+        </div>
+        <div class="grid-2" style="gap:8px; margin-top:4px;">
+          <div class="progress-track"><div class="progress-fill" style="width:{{ p.pct_tokens }}%; background:var(--sky);"></div></div>
+          <div class="progress-track"><div class="progress-fill" style="width:{{ p.pct_duration }}%; background:var(--apricot);"></div></div>
+        </div>
+      </div>
+    {% else %}
+      <div class="muted">No phase data yet.</div>
+    {% endfor %}
+  </div>
+
+  <div class="card">
+    <h2 class="card-title">Step / Tool Breakdown</h2>
+    {% for s in audit.by_step_type %}
+      <div style="margin-bottom:10px;">
+        <div class="row-flex" style="font-size:12px;">
+          <strong class="mono">{{ s.step_key }}</strong>
+          <span class="muted">{{ s.step_count }}&times;</span>
+          <span class="spacer"></span>
+          <span class="mono">{{ "{:,}".format(s.total_tokens) }} tok ({{ s.pct_tokens }}%) · {{ "%.2fs"|format(s.total_duration_seconds) }} ({{ s.pct_duration }}%)</span>
+        </div>
+        <div class="grid-2" style="gap:8px; margin-top:4px;">
+          <div class="progress-track"><div class="progress-fill" style="width:{{ s.pct_tokens }}%; background:var(--sky);"></div></div>
+          <div class="progress-track"><div class="progress-fill" style="width:{{ s.pct_duration }}%; background:var(--apricot);"></div></div>
+        </div>
+      </div>
+    {% else %}
+      <div class="muted">No step-level telemetry recorded for this task.</div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+{% if task.blocking_issues %}
+<div class="card">
+  <h2 class="card-title">Blocking Review Issues</h2>
+  <ul>
+    {% for item in task.blocking_issues %}
+      <li>{{ item }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2 class="card-title">Turn History &amp; Step-by-Step Audit</h2>
+  <div style="overflow-x:auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Kind</th>
+          <th>Agent / Model</th>
+          <th>Round</th>
+          <th>Status</th>
+          <th>Verdict</th>
+          <th>Input</th>
+          <th>Output</th>
+          <th>Thinking</th>
+          <th>Cache</th>
+          <th>Total (% Task)</th>
+          <th>Duration (% Task)</th>
+          <th>Summary / Error</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for turn in turns %}
+        <tr>
+          <td class="mono">{{ turn.id }}</td>
+          <td class="mono">{{ turn.kind }}</td>
+          <td class="mono">
+            <span class="badge badge-provider">{{ turn.agent_provider or 'agy' }}</span>
+            <div class="muted" style="font-size:11px; margin-top:2px;">{{ turn.model_label or turn.model or 'default' }}</div>
+          </td>
+          <td class="mono">{{ turn.round }}</td>
+          <td><span class="badge badge-{{ turn.status }}">{{ turn.status }}</span></td>
+          <td class="mono">{{ turn.verdict or '-' }}</td>
+          <td class="mono">{{ "{:,}".format(turn.input_tokens) }}</td>
+          <td class="mono">{{ "{:,}".format(turn.output_tokens) }}</td>
+          <td class="mono">{{ "{:,}".format(turn.thinking_tokens) }}</td>
+          <td class="mono">{{ "{:,}".format(turn.cache_read_tokens) }}</td>
+          <td class="mono"><strong>{{ "{:,}".format(turn.total_tokens) }}</strong> <span class="muted">({{ turn.pct_tokens }}%)</span></td>
+          <td class="mono">{{ "%.1fs"|format(turn.duration_seconds) }} <span class="muted">({{ turn.pct_duration }}%)</span></td>
+          <td style="max-width:340px;">{{ turn.summary or turn.error_message or '-' }}</td>
+        </tr>
+        {% if turn.steps %}
+        <tr>
+          <td colspan="13" style="background:var(--bg); padding:10px 14px;">
+            <details open>
+              <summary class="mono muted" style="cursor:pointer; font-size:12px;">
+                Step Timeline ({{ turn.steps | length }} step{{ 's' if turn.steps | length != 1 else '' }})
+              </summary>
+              <table style="margin-top:8px; font-size:12px;">
+                <thead>
+                  <tr>
+                    <th>Step</th>
+                    <th>Type / Tool</th>
+                    <th>Detail</th>
+                    <th>State</th>
+                    <th>Duration</th>
+                    <th>Input</th>
+                    <th>Output</th>
+                    <th>Thinking</th>
+                    <th>Cache</th>
+                    <th>Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for st in turn.steps %}
+                  <tr>
+                    <td class="mono">{{ st.step_index }}</td>
+                    <td class="mono"><span class="badge badge-provider">{{ st.tool_name or st.step_type }}</span></td>
+                    <td class="mono muted" style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="{{ st.label }}">{{ st.label }}</td>
+                    <td class="mono">{{ st.state }}</td>
+                    <td class="mono">{{ "%.2fs"|format(st.duration_seconds) }} <span class="muted">({{ st.pct_turn_duration }}%)</span></td>
+                    <td class="mono">{{ "{:,}".format(st.input_tokens) }}</td>
+                    <td class="mono">{{ "{:,}".format(st.output_tokens) }}</td>
+                    <td class="mono">{{ "{:,}".format(st.thinking_tokens) }}</td>
+                    <td class="mono">{{ "{:,}".format(st.cache_read_tokens) }}</td>
+                    <td class="mono"><strong>{{ "{:,}".format(st.total_tokens) }}</strong></td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </details>
+          </td>
+        </tr>
+        {% endif %}
+        {% else %}
+        <tr><td colspan="13" class="muted">No turns executed yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  function copyResume() {
+    const text = document.getElementById('resume-cmd')?.textContent || '';
+    if (text && navigator.clipboard) {
+      navigator.clipboard.writeText(text).then(() => showToast('Copied resume command'));
+    }
+  }
+  async function retryTask(taskId) {
+    try {
+      await apiPost(`/api/tasks/${taskId}/retry`);
+      showToast(`Re-queued task #${taskId}`);
+      setTimeout(() => window.location.reload(), 500);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+</script>
+{% endblock %}

@@ -1,0 +1,181 @@
+"""Tests for FastAPI web dashboard endpoints, static SVG assets, and HTML rendering."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from atc.agents import AgentRegistry, QuotaBucket, QuotaGroup, QuotaReport
+from atc.coordinator import Coordinator
+from atc.db import Database
+from atc.providers import LocalTaskProvider, TaskProviderRegistry, WorkItem
+from atc.web import create_app
+
+
+class StubAgent:
+    name = "agy"
+    display_name = "Stub Agy"
+
+    def is_available(self) -> bool:
+        return True
+
+    async def list_models(self) -> list[dict[str, str]]:
+        return [{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"}]
+
+    async def fetch_quota(self, quota_group: str) -> QuotaReport | None:
+        return QuotaReport(
+            selected_group="Gemini Models",
+            fetched_at="2026-12-17T14:00:00Z",
+            groups=[
+                QuotaGroup(
+                    name="Gemini Models",
+                    description="Gemini",
+                    buckets=[
+                        QuotaBucket("w", "Weekly", "weekly", 0.9, "2026-12-23T16:00:00Z"),
+                        QuotaBucket("5h", "5h", "5h", 0.9, "2026-12-17T18:00:00Z"),
+                    ],
+                )
+            ],
+        )
+
+    async def run_turn(self, request, on_event=None):
+        raise NotImplementedError
+
+
+class StubTaskProvider:
+    name = "github"
+    display_name = "Stub GitHub"
+
+    async def validate_workspace(self, path: str | Path) -> Path:
+        return Path(path).resolve()
+
+    async def count_open_reviews(self, workspace: Path) -> int:
+        return 0
+
+    async def list_queued_items(self, workspace: Path, queue_filter: str, limit: int = 20):
+        return []
+
+    async def get_item(self, workspace: Path, item_id: str) -> WorkItem:
+        return WorkItem(
+            id=str(item_id),
+            title=f"Issue {item_id}",
+            url=f"https://github.com/org/repo/issues/{item_id}",
+        )
+
+    async def transition_item(self, workspace, item_id, remove_tag, add_tag) -> None:
+        return None
+
+    async def mark_review_ready(self, workspace: Path, review_id: str) -> None:
+        return None
+
+    async def post_comment(self, workspace, target_kind, target_id, body) -> None:
+        return None
+
+    async def init_tags(self, workspace: Path, tags: dict[str, tuple[str, str]]) -> None:
+        return None
+
+
+def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "tff"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    providers.register(LocalTaskProvider())
+
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    await_models_init = [{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"}]
+    coord.agent_models["agy"] = await_models_init
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # Dashboard & static SVG assets
+        r_home = client.get("/")
+        assert r_home.status_code == 200
+        assert "Agent Task Coordinator" in r_home.text
+
+        r_logo = client.get("/assets/atc.svg")
+        assert r_logo.status_code == 200
+        assert "<svg" in r_logo.text
+
+        r_fav = client.get("/assets/favicon.svg")
+        assert r_fav.status_code == 200
+        assert "<svg" in r_fav.text
+
+        # State JSON includes available plugins and models
+        r_state = client.get("/api/state")
+        assert r_state.status_code == 200
+        body = r_state.json()
+        assert body["runner_enabled"] is False
+        assert body["available_agents"][0]["name"] == "agy"
+        assert body["available_agents"][0]["available"] is True
+        assert body["available_agents"][0]["models"][0]["id"] == "gemini-4-neon-high"
+        assert {p["name"] for p in body["available_task_providers"]} == {"github", "local"}
+
+        # Add repo with providers
+        r_add = client.post(
+            "/api/repos",
+            json={"path": str(repo_dir), "task_provider": "github", "agent_provider": "agy"},
+        )
+        assert r_add.status_code == 201
+        repo_id = r_add.json()["repo"]["id"]
+
+        # Reject unknown provider cleanly
+        r_bad = client.post(
+            "/api/repos",
+            json={"path": str(repo_dir), "task_provider": "unknown"},
+        )
+        assert r_bad.status_code == 400
+
+        # Patch repo with multiple task providers & per-repo model/quota overrides
+        r_patch = client.patch(
+            f"/api/repos/{repo_id}",
+            json={
+                "enabled": False,
+                "max_rounds": 4,
+                "task_providers": ["github", "local"],
+                "worker_model": "claude-opus-5-5-high",
+                "review_model": "gemini-4-neon-high",
+                "quota_group": "Claude and GPT models",
+            },
+        )
+        assert r_patch.status_code == 200
+        patched = r_patch.json()["repo"]
+        assert patched["enabled"] == 0
+        assert patched["max_rounds"] == 4
+        assert patched["task_providers"] == ["github", "local"]
+        assert patched["worker_model"] == "claude-opus-5-5-high"
+        assert patched["review_model"] == "gemini-4-neon-high"
+        assert patched["quota_group"] == "Claude and GPT models"
+
+        # Toggle coordinator
+        r_toggle = client.post("/api/runner/toggle", json={"enabled": True})
+        assert r_toggle.status_code == 200
+        assert r_toggle.json()["runner_enabled"] is True
+
+        # Update settings
+        r_set = client.post("/api/settings", json={"min_5h_pct": "25"})
+        assert r_set.status_code == 200
+        assert r_set.json()["settings"]["min_5h_pct"] == "25"
+
+        # Trigger issue & view task detail page
+        r_trig = client.post(f"/api/repos/{repo_id}/trigger", json={"issue_number": 15})
+        assert r_trig.status_code == 201
+        task_id = r_trig.json()["task"]["id"]
+
+        r_detail = client.get(f"/tasks/{task_id}")
+        assert r_detail.status_code == 200
+        assert "tff#15" in r_detail.text
+
+        # Init labels
+        r_labels = client.post(f"/api/repos/{repo_id}/init-labels")
+        assert r_labels.status_code == 200
+
+        # Delete repo
+        r_del = client.delete(f"/api/repos/{repo_id}")
+        assert r_del.status_code == 200
+        assert r_del.json()["deleted"] is True

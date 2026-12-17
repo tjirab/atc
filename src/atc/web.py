@@ -1,0 +1,459 @@
+"""FastAPI web dashboard, REST API, static SVG assets, and SSE stream for atc."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+from atc.config import ASSETS_DIR, RUNNER_LABEL_SPECS
+from atc.coordinator import Coordinator
+from atc.db import Database
+from atc.providers import TaskProviderError
+
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+
+STEP_EXPORT_FIELDS = [
+    "task_id",
+    "repo_name",
+    "issue_number",
+    "task_status",
+    "turn_id",
+    "turn_kind",
+    "round",
+    "agent_provider",
+    "model",
+    "step_index",
+    "step_type",
+    "tool_name",
+    "label",
+    "state",
+    "duration_seconds",
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "cache_read_tokens",
+    "total_tokens",
+    "recorded_at",
+]
+TURN_EXPORT_FIELDS = [
+    "task_id",
+    "repo_name",
+    "issue_number",
+    "task_status",
+    "turn_id",
+    "turn_kind",
+    "round",
+    "agent_provider",
+    "model",
+    "status",
+    "verdict",
+    "duration_seconds",
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "cache_read_tokens",
+    "total_tokens",
+    "num_turns",
+    "started_at",
+    "finished_at",
+]
+
+
+def _opt_int(val: str | None) -> int | None:
+    if val is None or not str(val).strip():
+        return None
+    try:
+        return int(val)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid integer parameter: {val}") from exc
+
+
+class ToggleRequest(BaseModel):
+    enabled: bool
+
+
+class AddRepoRequest(BaseModel):
+    path: str
+    name: str | None = None
+    enabled: bool = True
+    task_provider: str = "github"
+    task_providers: list[str] | None = None
+    agent_provider: str = "agy"
+    review_agent_provider: str = ""
+    worker_model: str = ""
+    review_model: str = ""
+    worker_effort: str = ""
+    review_effort: str = ""
+    quota_group: str = ""
+    queue_label: str = "auto-ready"
+    in_progress_label: str = "auto-in-progress"
+    pr_open_label: str = "auto-pr-open"
+    needs_human_label: str = "auto-needs-human"
+    max_rounds: int = 3
+    max_open_prs: int = 5
+
+
+class UpdateRepoRequest(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    task_provider: str | None = None
+    task_providers: list[str] | None = None
+    agent_provider: str | None = None
+    review_agent_provider: str | None = None
+    worker_model: str | None = None
+    review_model: str | None = None
+    worker_effort: str | None = None
+    review_effort: str | None = None
+    quota_group: str | None = None
+    queue_label: str | None = None
+    in_progress_label: str | None = None
+    pr_open_label: str | None = None
+    needs_human_label: str | None = None
+    max_rounds: int | None = None
+    max_open_prs: int | None = None
+
+
+class TriggerIssueRequest(BaseModel):
+    issue_number: int
+    provider: str | None = None
+
+
+def create_app(
+    db: Database,
+    coordinator: Coordinator | None = None,
+    *,
+    start_coordinator: bool = True,
+) -> FastAPI:
+    """Create the FastAPI application wired to a Database and Coordinator."""
+    coord = coordinator or Coordinator(db)
+    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if start_coordinator:
+            await coord.start()
+        try:
+            yield
+        finally:
+            if start_coordinator:
+                await coord.stop()
+
+    app = FastAPI(title="atc — Agent Task Coordinator", lifespan=lifespan)
+    app.state.db = db
+    app.state.coordinator = coord
+
+    if ASSETS_DIR.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
+
+    # --- HTML Pages ---
+
+    @app.get("/", response_class=HTMLResponse)
+    async def dashboard(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request,
+            "index.html",
+            {"initial_state": coord.snapshot()},
+        )
+
+    @app.get("/analytics", response_class=HTMLResponse)
+    async def analytics_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request,
+            "analytics.html",
+            {
+                "initial_analytics": db.get_analytics(days=30),
+                "repos": db.list_repos(),
+            },
+        )
+
+    @app.get("/tasks/{task_id}", response_class=HTMLResponse)
+    async def task_detail(request: Request, task_id: int) -> HTMLResponse:
+        audit = db.get_task_audit(task_id)
+        if not audit:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return templates.TemplateResponse(
+            request,
+            "task_detail.html",
+            {
+                "task": audit["task"],
+                "turns": audit["turns"],
+                "audit": audit,
+            },
+        )
+
+    # --- JSON & SSE APIs ---
+
+    @app.get("/api/state")
+    async def get_state() -> JSONResponse:
+        return JSONResponse(coord.snapshot())
+
+    @app.get("/api/analytics")
+    async def get_analytics(
+        repo_id: str | None = None,
+        model: str | None = None,
+        days: str | None = "30",
+    ) -> JSONResponse:
+        parsed_repo = _opt_int(repo_id)
+        parsed_days = _opt_int(days)
+        if parsed_days == 0:
+            parsed_days = None
+        clean_model = model.strip() if model and model.strip() else None
+        return JSONResponse(
+            db.get_analytics(repo_id=parsed_repo, model=clean_model, days=parsed_days)
+        )
+
+    @app.get("/api/tasks/{task_id}/audit")
+    async def get_task_audit(task_id: int) -> JSONResponse:
+        audit = db.get_task_audit(task_id)
+        if not audit:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return JSONResponse(audit)
+
+    @app.get("/api/audit/export")
+    async def export_audit(
+        format: str = "csv",
+        scope: str = "steps",
+        repo_id: str | None = None,
+        model: str | None = None,
+        days: str | None = None,
+        task_id: str | None = None,
+    ) -> Response:
+        if format not in ("csv", "json"):
+            raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+        if scope not in ("steps", "turns"):
+            raise HTTPException(status_code=400, detail="scope must be 'steps' or 'turns'")
+
+        parsed_repo = _opt_int(repo_id)
+        parsed_days = _opt_int(days)
+        if parsed_days == 0:
+            parsed_days = None
+        parsed_task = _opt_int(task_id)
+        clean_model = model.strip() if model and model.strip() else None
+
+        rows = db.export_audit_rows(
+            scope=scope,
+            repo_id=parsed_repo,
+            model=clean_model,
+            days=parsed_days,
+            task_id=parsed_task,
+        )
+
+        if format == "json":
+            return Response(
+                content=json.dumps(rows, indent=2) + "\n",
+                media_type="application/json",
+                headers={"Content-Disposition": f'attachment; filename="atc-audit-{scope}.json"'},
+            )
+
+        fields = STEP_EXPORT_FIELDS if scope == "steps" else TURN_EXPORT_FIELDS
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="atc-audit-{scope}.csv"'},
+        )
+
+    @app.get("/events")
+    async def sse_events(request: Request) -> StreamingResponse:
+        queue = coord.bus.subscribe()
+
+        async def stream() -> AsyncIterator[str]:
+            try:
+                init_payload = json.dumps({"type": "state", "snapshot": coord.snapshot()})
+                yield f"data: {init_payload}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield f"data: {json.dumps(event)}\n\n"
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                coord.bus.unsubscribe(queue)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/runner/toggle")
+    async def toggle_runner(body: ToggleRequest) -> JSONResponse:
+        snapshot = await coord.set_runner_enabled(body.enabled)
+        return JSONResponse(snapshot)
+
+    @app.post("/api/runner/refresh")
+    async def refresh_runner() -> JSONResponse:
+        snapshot = await coord.refresh_now()
+        return JSONResponse(snapshot)
+
+    @app.post("/api/runner/cancel")
+    async def cancel_runner() -> JSONResponse:
+        cancelled = await coord.cancel_active_task()
+        return JSONResponse({"cancelled": cancelled, "snapshot": coord.snapshot()})
+
+    @app.post("/api/settings")
+    async def update_settings(body: dict[str, Any]) -> JSONResponse:
+        cleaned = {str(k): str(v) for k, v in body.items()}
+        settings = db.update_settings(cleaned)
+        coord._wake_event.set()
+        coord._broadcast_state()
+        return JSONResponse({"settings": settings, "snapshot": coord.snapshot()})
+
+    @app.post("/api/repos")
+    async def add_repo(body: AddRepoRequest) -> JSONResponse:
+        provider_names = body.task_providers or [body.task_provider]
+        try:
+            providers = [coord.task_providers.get(p) for p in provider_names]
+            if not providers:
+                raise ValueError("At least one task provider is required")
+            coord.agents.get(body.agent_provider)
+            if body.review_agent_provider:
+                coord.agents.get(body.review_agent_provider)
+            root = await providers[0].validate_workspace(body.path)
+        except (KeyError, ValueError, TaskProviderError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        repo_name = (body.name or root.name).strip() or root.name
+        try:
+            repo = db.add_repo(
+                repo_name,
+                str(root),
+                enabled=body.enabled,
+                task_provider=provider_names[0],
+                task_providers=provider_names,
+                agent_provider=body.agent_provider,
+                review_agent_provider=body.review_agent_provider,
+                worker_model=body.worker_model,
+                review_model=body.review_model,
+                worker_effort=body.worker_effort,
+                review_effort=body.review_effort,
+                quota_group=body.quota_group,
+                queue_label=body.queue_label,
+                in_progress_label=body.in_progress_label,
+                pr_open_label=body.pr_open_label,
+                needs_human_label=body.needs_human_label,
+                max_rounds=max(1, body.max_rounds),
+                max_open_prs=max(0, body.max_open_prs),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409, detail=f"Repository already registered: {root}"
+            ) from exc
+
+        coord._wake_event.set()
+        coord._broadcast_state()
+        return JSONResponse({"repo": repo, "snapshot": coord.snapshot()}, status_code=201)
+
+    @app.patch("/api/repos/{repo_id}")
+    async def update_repo(repo_id: int, body: UpdateRepoRequest) -> JSONResponse:
+        if not db.get_repo(repo_id):
+            raise HTTPException(status_code=404, detail="Repository not found")
+        try:
+            if body.task_providers is not None:
+                if not body.task_providers:
+                    raise ValueError("At least one task provider is required")
+                for p in body.task_providers:
+                    coord.task_providers.get(p)
+            if body.task_provider is not None:
+                coord.task_providers.get(body.task_provider)
+            if body.agent_provider is not None:
+                coord.agents.get(body.agent_provider)
+            if body.review_agent_provider:
+                coord.agents.get(body.review_agent_provider)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        repo = db.update_repo(
+            repo_id,
+            name=body.name,
+            enabled=body.enabled,
+            task_provider=body.task_provider,
+            task_providers=body.task_providers,
+            agent_provider=body.agent_provider,
+            review_agent_provider=body.review_agent_provider,
+            worker_model=body.worker_model,
+            review_model=body.review_model,
+            worker_effort=body.worker_effort,
+            review_effort=body.review_effort,
+            quota_group=body.quota_group,
+            queue_label=body.queue_label,
+            in_progress_label=body.in_progress_label,
+            pr_open_label=body.pr_open_label,
+            needs_human_label=body.needs_human_label,
+            max_rounds=max(1, body.max_rounds) if body.max_rounds is not None else None,
+            max_open_prs=max(0, body.max_open_prs) if body.max_open_prs is not None else None,
+        )
+        coord._wake_event.set()
+        coord._broadcast_state()
+        return JSONResponse({"repo": repo, "snapshot": coord.snapshot()})
+
+    @app.delete("/api/repos/{repo_id}")
+    async def delete_repo(repo_id: int) -> JSONResponse:
+        if not db.delete_repo(repo_id):
+            raise HTTPException(status_code=404, detail="Repository not found")
+        coord.repo_queues.pop(str(repo_id), None)
+        coord._broadcast_state()
+        return JSONResponse({"deleted": True, "snapshot": coord.snapshot()})
+
+    @app.post("/api/repos/{repo_id}/init-labels")
+    async def init_repo_labels(repo_id: int) -> JSONResponse:
+        repo = db.get_repo(repo_id)
+        if not repo:
+            raise HTTPException(status_code=404, detail="Repository not found")
+        tags = {
+            repo[field]: spec for field, spec in RUNNER_LABEL_SPECS.items() if repo.get(field)
+        }
+        try:
+            for provider in coord.resolve_task_providers(repo):
+                await provider.init_tags(Path(repo["path"]), tags)
+        except TaskProviderError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        coord._record_log(f"Initialized provider tags for {repo['name']}.")
+        return JSONResponse({"ok": True})
+
+    @app.post("/api/repos/{repo_id}/trigger")
+    async def trigger_repo_issue(repo_id: int, body: TriggerIssueRequest) -> JSONResponse:
+        try:
+            task = await coord.trigger_issue(
+                repo_id,
+                body.issue_number,
+                provider_name=body.provider,
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TaskProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return JSONResponse({"task": task, "snapshot": coord.snapshot()}, status_code=201)
+
+    @app.post("/api/tasks/{task_id}/retry")
+    async def retry_task(task_id: int) -> JSONResponse:
+        try:
+            task = await coord.retry_task(task_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"task": task, "snapshot": coord.snapshot()})
+
+    return app

@@ -1,0 +1,171 @@
+"""Tests for SQLite Database persistence, legacy migration, and KPI aggregations."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from atc.db import Database
+
+
+def test_schema_and_settings_roundtrip(tmp_path: Path) -> None:
+    db = Database(tmp_path / "atc.db")
+    settings = db.get_settings()
+    assert settings["runner_enabled"] == "false"
+    assert settings["default_agent"] == "agy"
+    assert settings["default_task_provider"] == "github"
+    assert settings["quota_group"] == "Gemini Models"
+
+    db.set_setting("runner_enabled", "true")
+    updated = db.update_settings({"min_5h_pct": "25", "unknown_key": "ignored"})
+    assert updated["runner_enabled"] == "true"
+    assert updated["min_5h_pct"] == "25"
+    assert "unknown_key" not in updated
+
+
+def test_repo_crud_with_providers(tmp_path: Path) -> None:
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo(
+        "tff",
+        "/tmp/tff",
+        task_provider="github",
+        task_providers=["github", "local", "github"],
+        agent_provider="agy",
+        review_agent_provider="claude",
+        worker_model="claude-opus-5-5-high",
+        review_model="gemini-4-neon-high",
+        quota_group="Claude and GPT models",
+        max_rounds=4,
+        max_open_prs=3,
+    )
+    assert repo["task_provider"] == "github"
+    assert repo["task_providers"] == ["github", "local"]
+    assert repo["agent_provider"] == "agy"
+    assert repo["review_agent_provider"] == "claude"
+    assert repo["worker_model"] == "claude-opus-5-5-high"
+    assert repo["review_model"] == "gemini-4-neon-high"
+    assert repo["quota_group"] == "Claude and GPT models"
+
+    db.update_repo_poll_stats(repo["id"], open_prs_count=2, queued_issues_count=5)
+    fetched = db.get_repo(repo["id"])
+    assert fetched is not None
+    assert fetched["open_prs_count"] == 2
+    assert fetched["queued_issues_count"] == 5
+
+    db.update_repo(
+        repo["id"],
+        enabled=False,
+        task_providers=["local"],
+        review_agent_provider="",
+        worker_model="gemini-4-neon-medium",
+    )
+    fetched2 = db.get_repo(repo["id"])
+    assert fetched2 is not None
+    assert fetched2["enabled"] == 0
+    assert fetched2["task_providers"] == ["local"]
+    assert fetched2["task_provider"] == "local"
+    assert fetched2["review_agent_provider"] == ""
+    assert fetched2["worker_model"] == "gemini-4-neon-medium"
+
+    t = db.create_task(repo["id"], 9, source_provider="local", issue_title="Local item")
+    assert t["source_provider"] == "local"
+
+    assert db.delete_repo(repo["id"]) is True
+    assert db.list_repos() == []
+
+
+def test_legacy_agy_runner_db_migration(tmp_path: Path) -> None:
+    """Pointing atc Database at an agy-runner SQLite DB upgrades columns without data loss."""
+    legacy_path = tmp_path / "runner.db"
+    conn = sqlite3.connect(str(legacy_path))
+    conn.executescript(
+        """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE repos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            queue_label TEXT NOT NULL DEFAULT 'auto-ready',
+            in_progress_label TEXT NOT NULL DEFAULT 'auto-in-progress',
+            pr_open_label TEXT NOT NULL DEFAULT 'auto-pr-open',
+            needs_human_label TEXT NOT NULL DEFAULT 'auto-needs-human',
+            max_rounds INTEGER NOT NULL DEFAULT 3,
+            max_open_prs INTEGER NOT NULL DEFAULT 5,
+            last_polled_at TEXT,
+            open_prs_count INTEGER NOT NULL DEFAULT 0,
+            queued_issues_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+            issue_number INTEGER NOT NULL,
+            issue_title TEXT NOT NULL DEFAULT '',
+            issue_url TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            round INTEGER NOT NULL DEFAULT 1,
+            max_rounds INTEGER NOT NULL DEFAULT 3,
+            worker_conv_id TEXT NOT NULL DEFAULT '',
+            pr_number INTEGER NOT NULL DEFAULT 0,
+            pr_url TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            worktree_dir TEXT NOT NULL DEFAULT '',
+            last_verdict TEXT NOT NULL DEFAULT '',
+            last_summary TEXT NOT NULL DEFAULT '',
+            blocking_issues_json TEXT NOT NULL DEFAULT '[]',
+            error_message TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE TABLE turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            round INTEGER NOT NULL DEFAULT 1,
+            conversation_id TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            verdict TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            thinking_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            num_turns INTEGER NOT NULL DEFAULT 0,
+            duration_seconds REAL NOT NULL DEFAULT 0.0,
+            error_message TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        INSERT INTO repos (name, path, created_at)
+            VALUES ('tff', '/tmp/tff', '2026-12-17T00:00:00Z');
+        INSERT INTO tasks (repo_id, issue_number, status, phase, started_at, updated_at)
+            VALUES (1, 42, 'approved', 'done', '2026-12-17T00:00:00Z', '2026-12-17T00:05:00Z');
+        INSERT INTO turns (task_id, kind, round, status, total_tokens, started_at)
+            VALUES (1, 'implement', 1, 'success', 5000, '2026-12-17T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(legacy_path)
+    repos = db.list_repos()
+    assert len(repos) == 1
+    assert repos[0]["task_provider"] == "github"
+    assert repos[0]["task_providers"] == ["github"]
+    assert repos[0]["agent_provider"] == "agy"
+    assert repos[0]["worker_model"] == ""
+    assert repos[0]["quota_group"] == ""
+
+    tasks = db.list_tasks()
+    assert len(tasks) == 1
+    assert tasks[0]["issue_number"] == 42
+    assert tasks[0]["source_provider"] == "github"
+    assert tasks[0]["total_tokens"] == 5000
+
+    turns = db.list_turns(1)
+    assert turns[0]["agent_provider"] == "agy"

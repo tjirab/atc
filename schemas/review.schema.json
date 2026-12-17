@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["APPROVE", "REQUEST_CHANGES", "COMMENT"],
+      "description": "Final code review verdict."
+    },
+    "blocking_issues": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Actionable must-fix blocking issues. Empty array when verdict is APPROVE."
+    },
+    "triaged_issue_urls": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "URLs of non-blocking follow-up GitHub issues created during review."
+    },
+    "summary": {
+      "type": "string",
+      "description": "1-2 sentence technical rationale for the verdict."
+    }
+  },
+  "required": ["verdict", "blocking_issues", "triaged_issue_urls", "summary"]
+}
