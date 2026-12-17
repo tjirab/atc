@@ -32,6 +32,7 @@ class ClaudeCodeAgentProvider:
 
     name = "claude"
     display_name = "Claude Code CLI (claude)"
+    experimental: bool = True
 
     def is_available(self) -> bool:
         return shutil.which("claude") is not None

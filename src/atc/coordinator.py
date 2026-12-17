@@ -711,7 +711,7 @@ class Coordinator:
                 repo_path, str(issue_num), repo["queue_label"], repo["in_progress_label"]
             )
 
-        worker_cmd = self.db.get_settings().get("worker_command", "/process-task")
+        worker_cmd = self.db.get_settings().get("worker_command", "")
         prompt = build_worker_prompt(issue_num, command=worker_cmd)
         result = await self._run_turn_with_retries(
             task_id=task_id,
@@ -790,7 +790,7 @@ class Coordinator:
         return True
 
     async def _run_review_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
-        """Run fresh `/review`. Return True if task reached a terminal state."""
+        """Run fresh code review. Return True if task reached a terminal state."""
         task_id = int(task["id"])
         issue_num = int(task["issue_number"])
         pr_number = int(task["pr_number"])
@@ -805,7 +805,7 @@ class Coordinator:
         self.db.update_task(task_id, status="reviewing", phase="review")
         self._broadcast_state()
 
-        review_cmd = self.db.get_settings().get("review_command", "/review")
+        review_cmd = self.db.get_settings().get("review_command", "")
         prompt = build_review_prompt(pr_number, repo["queue_label"], command=review_cmd)
         result = await self._run_turn_with_retries(
             task_id=task_id,

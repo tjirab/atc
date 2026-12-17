@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import shutil
 import sqlite3
 import sys
+from pathlib import Path
 
 import uvicorn
 
 from atc.agents import AgentRegistry
-from atc.config import resolve_db_path
+from atc.config import SKILLS_DIR, resolve_db_path
 from atc.db import Database
 from atc.providers import TaskProviderError, TaskProviderRegistry
 from atc.web import create_app
@@ -91,6 +93,27 @@ def build_parser() -> argparse.ArgumentParser:
     list_p.add_argument("--db", default=None, help="Path to SQLite database")
 
     sub.add_parser("list-providers", help="List discovered agent and task provider plugins")
+
+    skills_p = sub.add_parser(
+        "install-skills",
+        help="Install bundled generalized process-task and review skills",
+    )
+    skills_p.add_argument(
+        "--agent",
+        choices=["agy", "claude", "project"],
+        default="agy",
+        help="Target skill directory preset (default: agy -> ~/.gemini/config/skills)",
+    )
+    skills_p.add_argument(
+        "--target",
+        default=None,
+        help="Explicit target directory (overrides --agent)",
+    )
+    skills_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing SKILL.md files",
+    )
 
     return parser
 
@@ -225,11 +248,45 @@ def _cmd_list_providers() -> int:
     providers = TaskProviderRegistry()
     print("Agent Providers (entry point group: atc.agents):")
     for a in agents.list_providers():
-        status = "installed" if a.get("available") else "not installed"
+        tags = ["installed" if a.get("available") else "not installed"]
+        if a.get("experimental"):
+            tags.append("experimental")
+        status = ", ".join(tags)
         print(f"  - {a['name']:<12} {a['display_name']} [{status}]")
     print("Task Providers (entry point group: atc.task_providers):")
     for p in providers.list_providers():
         print(f"  - {p['name']:<12} {p['display_name']}")
+    return 0
+
+
+SKILL_TARGET_PRESETS: dict[str, Path] = {
+    "agy": Path.home() / ".gemini" / "config" / "skills",
+    "claude": Path.home() / ".claude" / "skills",
+    "project": Path(".agents") / "skills",
+}
+
+
+def _resolve_skills_target(agent: str, target: str | None) -> Path:
+    if target:
+        return Path(target).expanduser().resolve()
+    if agent == "project":
+        return (Path.cwd() / ".agents" / "skills").resolve()
+    return SKILL_TARGET_PRESETS[agent].expanduser().resolve()
+
+
+def _cmd_install_skills(args: argparse.Namespace) -> int:
+    dest_root = _resolve_skills_target(args.agent, args.target)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    for skill_name in ("process-task", "review"):
+        src = SKILLS_DIR / skill_name / "SKILL.md"
+        dest_dir = dest_root / skill_name
+        dest = dest_dir / "SKILL.md"
+        if dest.exists() and not args.force:
+            print(f"Skipped {skill_name}: {dest} already exists (pass --force to overwrite)")
+            continue
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        print(f"Installed {skill_name}: {dest}")
     return 0
 
 
@@ -246,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_list_repos(args)
     if args.command == "list-providers":
         return _cmd_list_providers()
+    if args.command == "install-skills":
+        return _cmd_install_skills(args)
     parser.print_help()
     return 1
 

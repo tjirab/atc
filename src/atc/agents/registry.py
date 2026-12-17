@@ -49,6 +49,7 @@ class AgentRegistry:
                 "name": p.name,
                 "display_name": p.display_name,
                 "available": p.is_available(),
+                "experimental": bool(getattr(p, "experimental", False)),
             }
             for p in self._providers.values()
         ]

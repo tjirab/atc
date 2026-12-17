@@ -57,11 +57,11 @@
       </label>
       <label>
         <div class="muted" style="font-size:12px;">Worker Command (optional)</div>
-        <input name="worker_command" placeholder="/process-task" style="width:100%" />
+        <input name="worker_command" placeholder="(built-in) or e.g. /process-task" style="width:100%" />
       </label>
       <label>
         <div class="muted" style="font-size:12px;">Review Command (optional)</div>
-        <input name="review_command" placeholder="/review" style="width:100%" />
+        <input name="review_command" placeholder="(built-in) or e.g. /review" style="width:100%" />
       </label>
       <label>
         <div class="muted" style="font-size:12px;">Quota Group</div>
@@ -230,11 +230,11 @@
     const modelList = document.getElementById('known-models-list');
 
     if (defAgent) {
-      defAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.available === false ? ' [not installed]' : ''}</option>`).join('');
+      defAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`).join('');
     }
     if (revAgent) {
       revAgent.innerHTML = '<option value="">same as worker</option>' +
-        agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.available === false ? ' [not installed]' : ''}</option>`).join('');
+        agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`).join('');
     }
     if (defProv) {
       defProv.innerHTML = providers.map(p => `<option value="${p.name}">${p.name} (${p.display_name})</option>`).join('');
@@ -243,7 +243,7 @@
       addProv.innerHTML = providers.map(p => `<option value="${p.name}">${p.name}</option>`).join('');
     }
     if (addAgent && !addAgent.options.length) {
-      addAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name}${a.available === false ? ' (not installed)' : ''}</option>`).join('');
+      addAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' (not installed)' : ''}</option>`).join('');
     }
     if (modelList) {
       const seen = new Set();
@@ -269,11 +269,13 @@
     const agentHtml = agents.map(a => {
       const avail = a.available !== false;
       const models = a.models || [];
+      const expBadge = a.experimental ? '<span class="badge badge-paused">experimental</span>' : '';
       return `
         <div style="padding:8px; border:1px solid var(--border); border-radius:7px; margin-bottom:8px; background:var(--surface-2);">
           <div class="row-flex">
             <strong class="mono">${a.name}</strong>
             <span class="badge ${avail ? 'badge-idle' : 'badge-paused'}">${avail ? 'installed' : 'not installed'}</span>
+            ${expBadge}
             <span class="spacer"></span>
             <span class="mono muted">${models.length} models</span>
           </div>
@@ -630,10 +632,10 @@
           <span class="mono">${p.name}</span>
         </label>`).join('');
       const agentOpts = agents.map(a =>
-        `<option value="${a.name}" ${ap === a.name ? 'selected' : ''}>${a.name}${a.available === false ? ' [not installed]' : ''}</option>`
+        `<option value="${a.name}" ${ap === a.name ? 'selected' : ''}>${a.name}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`
       ).join('');
       const revOpts = '<option value="">same as worker</option>' + agents.map(a =>
-        `<option value="${a.name}" ${rp === a.name ? 'selected' : ''}>${a.name}${a.available === false ? ' [not installed]' : ''}</option>`
+        `<option value="${a.name}" ${rp === a.name ? 'selected' : ''}>${a.name}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`
       ).join('');
 
       const editPanel = isEditing ? `

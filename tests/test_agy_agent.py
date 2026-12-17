@@ -106,7 +106,10 @@ def test_seconds_until_reset_and_helpers() -> None:
 def test_registries_builtin_and_custom() -> None:
     agents = AgentRegistry(load_entry_points=False)
     assert agents.get("agy").name == "agy"
-    assert [p["name"] for p in agents.list_providers()] == ["agy", "claude", "codex"]
+    listed = agents.list_providers()
+    assert [p["name"] for p in listed] == ["agy", "claude", "codex"]
+    exp_map = {p["name"]: p["experimental"] for p in listed}
+    assert exp_map == {"agy": False, "claude": True, "codex": True}
 
     providers = TaskProviderRegistry(load_entry_points=False)
     assert providers.get("github").name == "github"

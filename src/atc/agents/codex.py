@@ -30,6 +30,7 @@ class CodexAgentProvider:
 
     name = "codex"
     display_name = "OpenAI Codex CLI (codex)"
+    experimental: bool = True
 
     def is_available(self) -> bool:
         return shutil.which("codex") is not None
