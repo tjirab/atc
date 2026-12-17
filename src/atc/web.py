@@ -475,7 +475,10 @@ def create_app(
                 await provider.init_tags(Path(repo["path"]), tags)
         except TaskProviderError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        coord._record_log(f"Initialized provider tags for {repo['name']}.")
+        coord._record_log(
+            f"Initialized provider tags for {repo['name']}.",
+            update_activity=False,
+        )
         return JSONResponse({"ok": True})
 
     @app.post("/api/repos/{repo_id}/trigger")

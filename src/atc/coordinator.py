@@ -132,6 +132,10 @@ class Coordinator:
 
         self.bus = EventBus()
         self.engine_state: str = "paused"
+        self.current_activity: str = "Coordinator paused."
+        self.current_activity_at: str | None = None
+        self.last_poll_at: str | None = None
+        self.next_poll_at: str | None = None
         self.active_task_id: int | None = None
         self.active_turn_tokens: dict[str, int] = TokenUsage().to_dict()
         self.quota_report: QuotaReport | None = None
@@ -223,7 +227,12 @@ class Coordinator:
             return
         self._stop_requested = False
         settings = self.db.get_settings()
-        self.engine_state = "idle" if settings.get("runner_enabled") == "true" else "paused"
+        if settings.get("runner_enabled") == "true":
+            self.engine_state = "idle"
+            self._set_activity("Starting coordinator...")
+        else:
+            self.engine_state = "paused"
+            self._set_activity("Coordinator paused.")
         self._main_task = asyncio.create_task(self._run_loop(), name="atc-coordinator")
         await self.refresh_models()
         await self.refresh_quota()
@@ -244,12 +253,43 @@ class Coordinator:
     def _is_enabled(self) -> bool:
         return self.db.get_settings().get("runner_enabled") == "true"
 
-    def _record_log(self, message: str, *, task_id: int | None = None) -> None:
-        self.bus.publish(
-            "activity",
-            {"message": message, "task_id": task_id},
-            record=True,
-        )
+    def _set_activity(
+        self,
+        message: str,
+        *,
+        task_id: int | None = None,
+        publish: bool = False,
+        record: bool = False,
+        tokens: dict[str, int] | None = None,
+    ) -> None:
+        now = _utc_iso()
+        self.current_activity = message
+        self.current_activity_at = now
+        if publish:
+            payload: dict[str, Any] = {
+                "message": message,
+                "task_id": task_id,
+                "is_current": True,
+            }
+            if tokens is not None:
+                payload["tokens"] = tokens
+            self.bus.publish("activity", payload, record=record)
+
+    def _record_log(
+        self,
+        message: str,
+        *,
+        task_id: int | None = None,
+        update_activity: bool = True,
+    ) -> None:
+        if update_activity:
+            self._set_activity(message, task_id=task_id, publish=True, record=True)
+        else:
+            self.bus.publish(
+                "activity",
+                {"message": message, "task_id": task_id, "is_current": False},
+                record=True,
+            )
 
     def _broadcast_state(self) -> None:
         self.bus.publish("state", {"snapshot": self.snapshot()}, record=False)
@@ -260,14 +300,16 @@ class Coordinator:
         if enabled:
             if self.engine_state in ("paused", "weekly_paused"):
                 self.engine_state = "idle"
+                self._set_activity("Coordinator enabled — preparing to poll...")
             self.quota_wait_until = None
-            self._record_log("Coordinator enabled.")
+            self._record_log("Coordinator enabled.", update_activity=False)
         else:
             if self._active_turn_task and not self._active_turn_task.done():
                 self.engine_state = "draining"
                 self._record_log("Coordinator pausing after current turn finishes (draining)...")
             else:
                 self.engine_state = "paused"
+                self.next_poll_at = None
                 self._record_log("Coordinator paused.")
         self._wake_event.set()
         self._broadcast_state()
@@ -316,6 +358,7 @@ class Coordinator:
             f"Manually queued {repo['name']}#{issue_number} ({provider.name}): "
             f"{task['issue_title']}",
             task_id=task["id"],
+            update_activity=False,
         )
         self._wake_event.set()
         self._broadcast_state()
@@ -348,6 +391,7 @@ class Coordinator:
             f"Re-queued task #{task_id} ({updated['repo_name']}#{updated['issue_number']}) "
             f"at phase={next_phase}, round={next_round}",
             task_id=task_id,
+            update_activity=False,
         )
         self._wake_event.set()
         self._broadcast_state()
@@ -364,7 +408,7 @@ class Coordinator:
             try:
                 self.agent_models[name] = await agent.list_models()
             except Exception as exc:
-                self._record_log(f"Model discovery failed for {name}: {exc}")
+                self._record_log(f"Model discovery failed for {name}: {exc}", update_activity=False)
 
     async def refresh_quota(
         self,
@@ -413,10 +457,25 @@ class Coordinator:
                 )
         self.db.update_repo_poll_stats(repo["id"], open_prs, len(serialized))
         self.repo_queues[str(repo["id"])] = serialized
+        self.last_poll_at = _utc_iso()
         return serialized
+
+    def _idle_activity_message(self) -> str:
+        enabled_repos = [r for r in self.db.list_repos() if r["enabled"]]
+        return (
+            "Idle — waiting for next poll."
+            if enabled_repos
+            else "Idle — no enabled repositories."
+        )
 
     async def refresh_now(self) -> dict[str, Any]:
         """Refresh models, quota, and poll all enabled repositories immediately."""
+        was_idle = self.active_task_id is None
+        prev_activity = self.current_activity
+        prev_activity_at = self.current_activity_at
+        if was_idle:
+            self._set_activity("Refreshing quota and repositories...")
+            self._broadcast_state()
         await self.refresh_models()
         await self.refresh_quota()
         for repo in self.db.list_repos():
@@ -425,7 +484,19 @@ class Coordinator:
             try:
                 await self.poll_repo(repo)
             except Exception as exc:
-                self._record_log(f"Poll failed for {repo['name']}: {exc}")
+                self._record_log(
+                    f"Poll failed for {repo['name']}: {exc}",
+                    update_activity=False,
+                )
+        self.last_poll_at = _utc_iso()
+        if was_idle and self.active_task_id is None:
+            if not self._is_enabled() and self.engine_state != "weekly_paused":
+                self._set_activity("Coordinator paused.")
+            elif self.engine_state == "idle":
+                self._set_activity(self._idle_activity_message())
+            else:
+                self.current_activity = prev_activity
+                self.current_activity_at = prev_activity_at
         self._wake_event.set()
         self._broadcast_state()
         return self.snapshot()
@@ -433,6 +504,11 @@ class Coordinator:
     def snapshot(self) -> dict[str, Any]:
         """Return full dashboard state payload for `/api/state` and SSE."""
         settings = self.db.get_settings()
+        repos = self.db.list_repos()
+        last_poll_at = self.last_poll_at or max(
+            (str(r["last_polled_at"]) for r in repos if r.get("last_polled_at")),
+            default=None,
+        )
         active_task = self.db.get_task(self.active_task_id) if self.active_task_id else None
         agents_meta = [
             {**a, "models": self.agent_models.get(a["name"], [])}
@@ -441,6 +517,10 @@ class Coordinator:
         return {
             "engine_state": self.engine_state,
             "runner_enabled": settings.get("runner_enabled") == "true",
+            "current_activity": self.current_activity,
+            "current_activity_at": self.current_activity_at,
+            "last_poll_at": last_poll_at,
+            "next_poll_at": self.next_poll_at,
             "active_task_id": self.active_task_id,
             "active_task": active_task,
             "active_turn_tokens": dict(self.active_turn_tokens),
@@ -448,7 +528,7 @@ class Coordinator:
             "quota_error": self.quota_error,
             "quota_wait_until": self.quota_wait_until,
             "settings": settings,
-            "repos": self.db.list_repos(),
+            "repos": repos,
             "repo_queues": self.repo_queues,
             "tasks": self.db.list_tasks(limit=100),
             "kpis": self.db.get_kpi_stats(),
@@ -473,8 +553,10 @@ class Coordinator:
                     self._broadcast_state()
 
                 if not self._is_enabled():
+                    self.next_poll_at = None
                     if self.engine_state != "weekly_paused":
                         self.engine_state = "paused"
+                        self._set_activity("Coordinator paused.")
                     self.quota_wait_until = None
                     self._broadcast_state()
                     await self._sleep_wakeable(60.0)
@@ -483,21 +565,35 @@ class Coordinator:
                 if not await self._ensure_quota_ready():
                     continue
 
+                self.next_poll_at = None
+                self._set_activity("Checking repositories for queued work...")
+                self._broadcast_state()
+
                 task = await self._select_next_task()
                 if task is None:
                     self.engine_state = "idle"
-                    self._broadcast_state()
                     poll_sec = max(15, int(self.db.get_settings().get("poll_interval_sec") or 300))
+                    self.next_poll_at = (
+                        datetime.now(UTC) + timedelta(seconds=poll_sec)
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    self._set_activity(self._idle_activity_message())
+                    self._broadcast_state()
                     await self._sleep_wakeable(float(poll_sec))
+                    self.next_poll_at = None
                     continue
 
+                self.next_poll_at = None
                 await self._execute_task(task)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
+                self.next_poll_at = (datetime.now(UTC) + timedelta(seconds=15)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
                 self._record_log(f"Coordinator loop error: {exc}")
                 self._broadcast_state()
                 await self._sleep_wakeable(15.0)
+                self.next_poll_at = None
 
     async def _ensure_quota_ready(
         self, agent_name: str | None = None, quota_group: str | None = None
@@ -512,6 +608,7 @@ class Coordinator:
             return True
 
         if report is None:
+            self.next_poll_at = None
             self._record_log(f"Quota check failed ({self.quota_error}); backing off 60s.")
             self.engine_state = "waiting_quota"
             self._broadcast_state()
@@ -519,6 +616,7 @@ class Coordinator:
             return False
 
         if report.weekly_pct < min_weekly:
+            self.next_poll_at = None
             self.db.set_setting("runner_enabled", "false")
             self.engine_state = "weekly_paused"
             self.quota_wait_until = report.weekly_reset
@@ -532,6 +630,7 @@ class Coordinator:
             return False
 
         if report.five_h_pct < min_5h:
+            self.next_poll_at = None
             wait_secs = max(60, seconds_until_reset(report.five_h_reset) + 75)
             wake_at = (datetime.now(UTC) + timedelta(seconds=wait_secs)).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
@@ -566,6 +665,7 @@ class Coordinator:
 
         repos = [r for r in self.db.list_repos() if r["enabled"]]
         if not repos:
+            self.last_poll_at = _utc_iso()
             return None
 
         count = len(repos)
@@ -573,6 +673,8 @@ class Coordinator:
         for offset in range(count):
             idx = (start_idx + offset) % count
             repo = repos[idx]
+            self._set_activity(f"Polling {repo['name']}...")
+            self._broadcast_state()
             try:
                 issues = await self.poll_repo(repo)
             except (TaskProviderError, KeyError) as exc:
@@ -612,6 +714,7 @@ class Coordinator:
                 return task
 
         self._rr_index = (start_idx + 1) % count
+        self.last_poll_at = _utc_iso()
         return None
 
     # --- Task Execution State Machine ---
@@ -1030,9 +1133,10 @@ class Coordinator:
                 ev_type = ev.get("event")
                 if ev_type == "init":
                     cid = ev.get("conversation_id") or ""
-                    self.bus.publish(
-                        "activity",
-                        {"message": f"Session initialized ({cid[:8]})", "task_id": task_id},
+                    self._set_activity(
+                        f"Session initialized ({cid[:8]})",
+                        task_id=task_id,
+                        publish=True,
                         record=True,
                     )
                 elif ev_type == "step_update":
@@ -1096,14 +1200,12 @@ class Coordinator:
                     dur_tag = f" · {duration:.1f}s" if duration > 0 else ""
                     has_ctx = terminal and step_label != (tool or step_type)
                     ctx = f" {step_label[:70]}" if has_ctx else ""
-                    self.bus.publish(
-                        "activity",
-                        {
-                            "message": f"Step {step_index}: {head} [{state}{dur_tag}]{ctx}",
-                            "task_id": task_id,
-                            "tokens": self.active_turn_tokens,
-                        },
+                    self._set_activity(
+                        f"Step {step_index}: {head} [{state}{dur_tag}]{ctx}",
+                        task_id=task_id,
+                        publish=True,
                         record=terminal,
+                        tokens=self.active_turn_tokens,
                     )
 
             req = AgentTurnRequest(

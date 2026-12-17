@@ -490,3 +490,408 @@ async def test_multi_provider_and_per_repo_model_quota_inference(tmp_path: Path)
     assert "Gemini Models" in seen_quota_groups
     assert local_provider.ready_reviews == ["200"]
     assert gh_provider.ready_reviews == []
+
+
+async def test_poll_clocks_and_live_activity_tracking(tmp_path: Path) -> None:
+    """Verify last_poll_at, next_poll_at, and current_activity across coordinator states."""
+    import asyncio
+    import contextlib
+
+    repo_dir = tmp_path / "gamma"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("poll_interval_sec", "45")
+    repo = db.add_repo("gamma", str(repo_dir))
+
+    provider = FakeTaskProvider(queued=[])
+    agy = FakeAgentProvider("agy", make_quota(), [])
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    # Initial paused state and DB fallback for last_poll_at
+    snap0 = coord.snapshot()
+    assert snap0["current_activity"] == "Coordinator paused."
+    assert snap0["last_poll_at"] is None
+    assert snap0["next_poll_at"] is None
+
+    db.update_repo_poll_stats(repo["id"], 1, 2)
+    snap_db = coord.snapshot()
+    assert snap_db["last_poll_at"] is not None
+
+    # Side-channel logs (trigger_issue / retry_task / update_activity=False) do not clobber activity
+    triggered = await coord.trigger_issue(repo["id"], 12)
+    assert coord.current_activity == "Coordinator paused."
+    db.update_task(triggered["id"], status="failed")
+    await coord.retry_task(triggered["id"])
+    assert coord.current_activity == "Coordinator paused."
+
+    # Mark task approved so loop goes idle and sets next_poll_at
+    db.update_task(triggered["id"], status="approved")
+
+    # refresh_now updates last_poll_at and restores paused activity
+    refreshed = await coord.refresh_now()
+    assert refreshed["last_poll_at"] is not None
+    assert refreshed["current_activity"] == "Coordinator paused."
+
+    # Run loop briefly while enabled: polls repo, goes idle, sets next_poll_at
+    db.set_setting("runner_enabled", "true")
+    await coord.start()
+    try:
+        for _ in range(40):
+            if coord.next_poll_at is not None and coord.engine_state == "idle":
+                break
+            await asyncio.sleep(0.02)
+        assert coord.engine_state == "idle"
+        assert coord.last_poll_at is not None
+        assert coord.next_poll_at is not None
+        assert coord.current_activity == "Idle — waiting for next poll."
+
+        # Pausing clears next_poll_at and updates current_activity
+        paused_snap = await coord.set_runner_enabled(False)
+        assert paused_snap["engine_state"] == "paused"
+        assert paused_snap["next_poll_at"] is None
+        assert paused_snap["current_activity"] == "Coordinator paused."
+    finally:
+        with contextlib.suppress(Exception):
+            await coord.stop()
+
+
+async def test_live_activity_updates_from_turn_events(tmp_path: Path) -> None:
+    """Turn init and step_update events update current_activity and publish is_current."""
+    repo_dir = tmp_path / "delta"
+    wt_dir = tmp_path / "wt-9"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.add_repo("delta", str(repo_dir), max_rounds=1)
+
+    class EventEmittingAgent(FakeAgentProvider):
+        async def run_turn(
+            self,
+            request: AgentTurnRequest,
+            on_event: EventCallback | None = None,
+        ) -> AgentTurnResult:
+            if on_event:
+                await on_event({"event": "init", "conversation_id": "abcd1234efgh"})
+                assert coord.current_activity == "Session initialized (abcd1234)"
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 1,
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "state": "RUNNING",
+                            "tool_info": {"parameters": {"CommandLine": "pytest"}},
+                        },
+                    }
+                )
+                assert "Step 1: tool (run_command) [RUNNING]" in coord.current_activity
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 1,
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "state": "DONE",
+                            "duration_seconds": 1.2,
+                            "tool_info": {"parameters": {"CommandLine": "pytest"}},
+                        },
+                    }
+                )
+                assert "Step 1: tool (run_command) [DONE · 1.2s] pytest" in coord.current_activity
+            return await super().run_turn(request, on_event=on_event)
+
+    provider = FakeTaskProvider(
+        queued=[WorkItem(id="9", title="Live check", url="https://github.com/o/r/issues/9")]
+    )
+    agy = EventEmittingAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="abcd1234efgh",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 90,
+                    "pr_url": "https://github.com/o/r/pull/90",
+                    "branch": "feat/9",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Done",
+                },
+                response_text="",
+                usage=TokenUsage(50, 10, 0, 0, 60),
+                duration_seconds=1.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-9",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "triaged_issue_urls": [],
+                    "summary": "Approved",
+                },
+                response_text="",
+                usage=TokenUsage(30, 5, 0, 0, 35),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    sub = coord.bus.subscribe()
+    try:
+        task = await coord._select_next_task()
+        assert task is not None
+        await coord._execute_task(task)
+        assert coord.current_activity_at is not None
+
+        seen_events = []
+        while not sub.empty():
+            seen_events.append(sub.get_nowait())
+        running_ev = [
+            e
+            for e in seen_events
+            if e.get("type") == "activity" and "[RUNNING]" in e.get("message", "")
+        ]
+        assert len(running_ev) == 2
+        assert all(e["is_current"] is True for e in running_ev)
+    finally:
+        coord.bus.unsubscribe(sub)
+
+
+async def test_coordinator_activity_and_poll_clock_edge_branches(tmp_path: Path) -> None:
+    """Cover paused start, enable/resume, refresh_now states, errors, and quota paths."""
+    import asyncio
+    import contextlib
+
+    repo_dir = tmp_path / "omega"
+    wt_dir = tmp_path / "wt-omega"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("min_weekly_pct", "15")
+    db.set_setting("min_5h_pct", "20")
+
+    class FlakyModelsAgent(FakeAgentProvider):
+        fail_models = False
+        fail_quota = False
+
+        async def list_models(self) -> list[dict[str, str]]:
+            if self.fail_models:
+                raise RuntimeError("models unavailable")
+            return await super().list_models()
+
+        async def fetch_quota(self, quota_group: str) -> QuotaReport | None:
+            if self.fail_quota:
+                raise RuntimeError("quota offline")
+            return self.quota
+
+    class FlakyTaskProvider(FakeTaskProvider):
+        fail_poll = False
+
+        async def list_queued_items(
+            self, workspace: Path, queue_filter: str, limit: int = 20
+        ) -> list[WorkItem]:
+            if self.fail_poll:
+                raise RuntimeError("gh timeout")
+            return await super().list_queued_items(workspace, queue_filter, limit)
+
+    agy = FlakyModelsAgent("agy", make_quota(), [])
+    provider = FlakyTaskProvider()
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    # 1. start() when runner_enabled == "false" enters paused state and runs paused loop branch
+    await coord.start()
+    try:
+        for _ in range(30):
+            if coord.engine_state == "paused" and coord.bus.history():
+                break
+            await asyncio.sleep(0.02)
+        assert coord.engine_state == "paused"
+        assert coord.current_activity == "Coordinator paused."
+        assert coord.next_poll_at is None
+
+        # 2. set_runner_enabled(True) from paused transitions to idle
+        enabled_snap = await coord.set_runner_enabled(True)
+        assert enabled_snap["engine_state"] == "idle"
+        assert enabled_snap["quota_wait_until"] is None
+    finally:
+        with contextlib.suppress(Exception):
+            await coord.stop()
+
+    # 3. set_runner_enabled(True) from weekly_paused transitions to idle
+    coord.engine_state = "weekly_paused"
+    coord.quota_wait_until = "2026-12-23T16:00:00Z"
+    resumed = await coord.set_runner_enabled(True)
+    assert resumed["engine_state"] == "idle"
+    assert resumed["quota_wait_until"] is None
+
+    # 4. refresh_models() failure preserves current_activity
+    coord._set_activity("Preserved before model error")
+    agy.fail_models = True
+    await coord.refresh_models()
+    assert coord.current_activity == "Preserved before model error"
+    agy.fail_models = False
+
+    # 5. Zero-enabled-repos idle path in _select_next_task() and refresh_now()
+    coord.engine_state = "idle"
+    coord.last_poll_at = None
+    assert await coord._select_next_task() is None
+    assert coord.last_poll_at is not None
+
+    idle_zero = await coord.refresh_now()
+    assert idle_zero["current_activity"] == "Idle — no enabled repositories."
+
+    # 6. refresh_now() preserves activity in weekly_paused and waiting_quota states
+    db.set_setting("runner_enabled", "false")
+    coord.engine_state = "weekly_paused"
+    coord._set_activity("Weekly quota floor reached.")
+    wp_snap = await coord.refresh_now()
+    assert wp_snap["current_activity"] == "Weekly quota floor reached."
+
+    db.set_setting("runner_enabled", "true")
+    coord.engine_state = "waiting_quota"
+    coord._set_activity("5h quota low; waiting.")
+    wq_snap = await coord.refresh_now()
+    assert wq_snap["current_activity"] == "5h quota low; waiting."
+
+    # 7. refresh_now() with enabled repo in idle state -> "Idle — waiting for next poll."
+    repo = db.add_repo("omega", str(repo_dir))
+    coord.engine_state = "idle"
+    idle_with_repo = await coord.refresh_now()
+    assert idle_with_repo["current_activity"] == "Idle — waiting for next poll."
+
+    # 8. refresh_now() when poll raises & active task is running preserves active step activity
+    provider.fail_poll = True
+    coord.active_task_id = 999
+    coord._set_activity("Step 3: tool (pytest) [RUNNING]")
+    coord.last_poll_at = None
+    err_snap = await coord.refresh_now()
+    assert err_snap["current_activity"] == "Step 3: tool (pytest) [RUNNING]"
+    assert err_snap["last_poll_at"] is not None
+    assert any(
+        "Poll failed for omega" in ev["message"] and ev.get("is_current") is False
+        for ev in coord.bus.history()
+    )
+    coord.active_task_id = None
+    provider.fail_poll = False
+
+    # 9. _ensure_quota_ready() paths clearing next_poll_at
+    async def instant_sleep(_seconds: float) -> None:
+        return None
+
+    coord._sleep_wakeable = instant_sleep  # type: ignore[method-assign]
+
+    coord.next_poll_at = "2026-12-17T22:00:00Z"
+    agy.fail_quota = True
+    assert await coord._ensure_quota_ready("agy") is False
+    assert coord.engine_state == "waiting_quota"
+    assert coord.next_poll_at is None
+    agy.fail_quota = False
+
+    coord.next_poll_at = "2026-12-17T22:00:00Z"
+    agy.quota = make_quota(five_h=0.9, weekly=0.05)
+    assert await coord._ensure_quota_ready("agy") is False
+    assert coord.engine_state == "weekly_paused"
+    assert coord.next_poll_at is None
+
+    db.set_setting("runner_enabled", "true")
+    coord.next_poll_at = "2026-12-17T22:00:00Z"
+    agy.quota = make_quota(five_h=0.05, weekly=0.9)
+    assert await coord._ensure_quota_ready("agy") is False
+    assert coord.engine_state == "waiting_quota"
+    assert coord.next_poll_at is None
+    assert coord.quota_wait_until is None
+
+    # Restore healthy quota and test _run_loop() zero-repo idle, task execution, and loop error
+    agy.quota = make_quota(five_h=0.9, weekly=0.9)
+    db.update_repo(repo["id"], enabled=False)
+
+    coord2 = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+    sleep_calls = 0
+
+    async def waking_sleep(_seconds: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 3:
+            coord2._stop_requested = True
+
+    coord2._sleep_wakeable = waking_sleep  # type: ignore[method-assign]
+
+    orig_select = coord2._select_next_task
+    loop_step = 0
+
+    async def scripted_select() -> dict | None:
+        nonlocal loop_step
+        loop_step += 1
+        if loop_step == 1:
+            # First pass: zero enabled repos -> idle message "Idle — no enabled repositories."
+            return await orig_select()
+        if loop_step == 2:
+            # Second pass: raise loop error to exercise exception branch + next_poll_at recovery
+            raise RuntimeError("boom")
+        if loop_step == 3:
+            # Third pass: return a task to execute
+            db.update_repo(repo["id"], enabled=True)
+            provider.queued = [
+                WorkItem(id="77", title="Loop task", url="https://github.com/o/r/issues/77")
+            ]
+            return await orig_select()
+        provider.queued = []
+        coord2._stop_requested = True
+        return None
+
+    agy.turns = [
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="w-77",
+            structured_output={
+                "status": "done",
+                "pr_number": 770,
+                "pr_url": "https://github.com/o/r/pull/770",
+                "branch": "feat/77",
+                "worktree_dir": str(wt_dir),
+                "summary": "Done",
+            },
+            response_text="",
+            usage=TokenUsage(20, 10, 0, 0, 30),
+            duration_seconds=1.0,
+            num_turns=1,
+        ),
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="r-77",
+            structured_output={
+                "verdict": "APPROVE",
+                "blocking_issues": [],
+                "triaged_issue_urls": [],
+                "summary": "Clean",
+            },
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.5,
+            num_turns=1,
+        ),
+    ]
+    coord2._select_next_task = scripted_select  # type: ignore[method-assign]
+    await coord2._run_loop()
+
+    assert any("Coordinator loop error: boom" in ev["message"] for ev in coord2.bus.history())
+    assert coord2.next_poll_at is None
+    finished_77 = [t for t in db.list_tasks() if t["issue_number"] == 77]
+    assert len(finished_77) == 1
+    assert finished_77[0]["status"] == "approved"
