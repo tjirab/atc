@@ -460,9 +460,19 @@ class Coordinator:
         self.last_poll_at = _utc_iso()
         return serialized
 
+    def _idle_activity_message(self) -> str:
+        enabled_repos = [r for r in self.db.list_repos() if r["enabled"]]
+        return (
+            "Idle — waiting for next poll."
+            if enabled_repos
+            else "Idle — no enabled repositories."
+        )
+
     async def refresh_now(self) -> dict[str, Any]:
         """Refresh models, quota, and poll all enabled repositories immediately."""
         was_idle = self.active_task_id is None
+        prev_activity = self.current_activity
+        prev_activity_at = self.current_activity_at
         if was_idle:
             self._set_activity("Refreshing quota and repositories...")
             self._broadcast_state()
@@ -474,13 +484,19 @@ class Coordinator:
             try:
                 await self.poll_repo(repo)
             except Exception as exc:
-                self._record_log(f"Poll failed for {repo['name']}: {exc}")
+                self._record_log(
+                    f"Poll failed for {repo['name']}: {exc}",
+                    update_activity=False,
+                )
         self.last_poll_at = _utc_iso()
         if was_idle and self.active_task_id is None:
             if not self._is_enabled() and self.engine_state != "weekly_paused":
                 self._set_activity("Coordinator paused.")
             elif self.engine_state == "idle":
-                self._set_activity("Idle — waiting for next poll.")
+                self._set_activity(self._idle_activity_message())
+            else:
+                self.current_activity = prev_activity
+                self.current_activity_at = prev_activity_at
         self._wake_event.set()
         self._broadcast_state()
         return self.snapshot()
@@ -560,13 +576,7 @@ class Coordinator:
                     self.next_poll_at = (
                         datetime.now(UTC) + timedelta(seconds=poll_sec)
                     ).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    enabled_repos = [r for r in self.db.list_repos() if r["enabled"]]
-                    idle_msg = (
-                        "Idle — waiting for next poll."
-                        if enabled_repos
-                        else "Idle — no enabled repositories."
-                    )
-                    self._set_activity(idle_msg)
+                    self._set_activity(self._idle_activity_message())
                     self._broadcast_state()
                     await self._sleep_wakeable(float(poll_sec))
                     self.next_poll_at = None

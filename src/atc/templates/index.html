@@ -616,11 +616,11 @@
       if (STATE.next_poll_at) {
         nextEl.textContent = `${fmtCountdown(STATE.next_poll_at, now)} (${fmtClockTime(STATE.next_poll_at)})`;
         nextEl.title = STATE.next_poll_at;
-      } else if (STATE.active_task) {
-        nextEl.textContent = 'after active task';
-        nextEl.title = '';
       } else if (STATE.engine_state === 'draining') {
         nextEl.textContent = 'pausing after turn';
+        nextEl.title = '';
+      } else if (STATE.active_task) {
+        nextEl.textContent = 'after active task';
         nextEl.title = '';
       } else if (STATE.engine_state === 'waiting_quota') {
         nextEl.textContent = STATE.quota_wait_until

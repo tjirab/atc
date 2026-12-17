@@ -104,6 +104,10 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
         assert "renderPollClocks" in r_home.text
         assert 'id="activity-log"' not in r_home.text
         assert "renderActivityLog" not in r_home.text
+        poll_fn_start = r_home.text.index("function renderPollClocks()")
+        draining_idx = r_home.text.index("STATE.engine_state === 'draining'", poll_fn_start)
+        active_idx = r_home.text.index("STATE.active_task", poll_fn_start)
+        assert draining_idx < active_idx
 
         r_logo = client.get("/assets/atc.svg")
         assert r_logo.status_code == 200
