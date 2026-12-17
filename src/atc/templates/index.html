@@ -140,15 +140,24 @@
   </div>
 </div>
 
-<!-- Active Task & Live Stream -->
+<!-- Active Execution & Poll Clocks -->
 <div class="card">
   <div class="row-flex" style="margin-bottom: 10px;">
     <h2 class="card-title" style="margin:0;">Active Execution &amp; Live Activity</h2>
     <div class="spacer"></div>
+    <div id="poll-clocks" class="poll-clocks">
+      <span class="clock-pill">
+        <span class="clock-label">Last poll</span>
+        <span id="clock-last-poll">—</span>
+      </span>
+      <span class="clock-pill">
+        <span class="clock-label">Next poll</span>
+        <span id="clock-next-poll">—</span>
+      </span>
+    </div>
     <button id="cancel-task-btn" class="btn-danger btn-sm hidden" onclick="cancelActiveTask()">Cancel Active Turn</button>
   </div>
-  <div id="active-task-box" style="margin-bottom: 12px;"></div>
-  <div id="activity-log" class="log-box"></div>
+  <div id="active-task-box"></div>
 </div>
 
 <!-- Repositories -->
@@ -546,40 +555,132 @@
       </div>`;
   }
 
+  function fmtClockTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function fmtRelativePast(iso, nowMs) {
+    if (!iso) return '';
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) return '';
+    const sec = Math.max(0, Math.round((nowMs - ms) / 1000));
+    if (sec < 5) return 'just now';
+    if (sec < 60) return `${sec}s ago`;
+    const m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) return `${m}m ${s}s ago`;
+    const h = Math.floor(m / 60), remM = m % 60;
+    return `${h}h ${remM}m ago`;
+  }
+
+  function fmtCountdown(iso, nowMs) {
+    if (!iso) return '';
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) return '';
+    const sec = Math.round((ms - nowMs) / 1000);
+    if (sec <= 0) return 'due now';
+    if (sec < 60) return `in ${sec}s`;
+    const m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) return `in ${m}m ${s}s`;
+    const h = Math.floor(m / 60), remM = m % 60;
+    return `in ${h}h ${remM}m`;
+  }
+
+  function defaultActivityForState(engineState) {
+    switch (engineState) {
+      case 'paused': return 'Coordinator paused.';
+      case 'weekly_paused': return 'Paused — weekly quota floor reached.';
+      case 'waiting_quota': return 'Waiting for quota recovery...';
+      case 'draining': return 'Pausing after current turn finishes...';
+      case 'running': return 'Executing active task...';
+      default: return 'Idle — waiting for next poll.';
+    }
+  }
+
+  function renderPollClocks() {
+    const now = Date.now();
+    const lastEl = document.getElementById('clock-last-poll');
+    const nextEl = document.getElementById('clock-next-poll');
+    if (lastEl) {
+      if (STATE.last_poll_at) {
+        lastEl.textContent = `${fmtRelativePast(STATE.last_poll_at, now)} (${fmtClockTime(STATE.last_poll_at)})`;
+        lastEl.title = STATE.last_poll_at;
+      } else {
+        lastEl.textContent = 'Never';
+        lastEl.title = '';
+      }
+    }
+    if (nextEl) {
+      if (STATE.next_poll_at) {
+        nextEl.textContent = `${fmtCountdown(STATE.next_poll_at, now)} (${fmtClockTime(STATE.next_poll_at)})`;
+        nextEl.title = STATE.next_poll_at;
+      } else if (STATE.active_task) {
+        nextEl.textContent = 'after active task';
+        nextEl.title = '';
+      } else if (STATE.engine_state === 'draining') {
+        nextEl.textContent = 'pausing after turn';
+        nextEl.title = '';
+      } else if (STATE.engine_state === 'waiting_quota') {
+        nextEl.textContent = STATE.quota_wait_until
+          ? `quota ${fmtCountdown(STATE.quota_wait_until, now)}`
+          : 'waiting on quota';
+        nextEl.title = STATE.quota_wait_until || '';
+      } else if (STATE.engine_state === 'paused' || STATE.engine_state === 'weekly_paused') {
+        nextEl.textContent = 'paused';
+        nextEl.title = '';
+      } else {
+        nextEl.textContent = 'polling now';
+        nextEl.title = '';
+      }
+    }
+    const updatedEl = document.getElementById('activity-updated-at');
+    if (updatedEl && STATE.current_activity_at) {
+      updatedEl.textContent = fmtRelativePast(STATE.current_activity_at, now);
+      updatedEl.title = STATE.current_activity_at;
+    }
+  }
+
   function renderActiveTask() {
     const box = document.getElementById('active-task-box');
     const cancelBtn = document.getElementById('cancel-task-btn');
     const t = STATE.active_task;
+    const engineState = STATE.engine_state || 'paused';
+    const activity = STATE.current_activity || defaultActivityForState(engineState);
+    const updatedAt = STATE.current_activity_at
+      ? fmtRelativePast(STATE.current_activity_at, Date.now())
+      : '';
+
     if (!t) {
-      box.innerHTML = '<div class="muted">No active task running right now.</div>';
       cancelBtn.classList.add('hidden');
+      box.innerHTML = `
+        <div class="activity-now">
+          <span class="activity-dot activity-dot-${escHtml(engineState)}"></span>
+          <span class="badge badge-${escHtml(engineState)}">${escHtml(engineState)}</span>
+          <span class="activity-text" title="${escHtml(activity)}">${escHtml(activity)}</span>
+          <span id="activity-updated-at" class="muted mono" title="${escHtml(STATE.current_activity_at || '')}">${escHtml(updatedAt)}</span>
+        </div>`;
       return;
     }
+
     cancelBtn.classList.remove('hidden');
     const live = STATE.active_turn_tokens || {};
     box.innerHTML = `
-      <div class="row-flex">
-        <span class="badge badge-${t.status}">${t.status}</span>
-        <strong>${t.repo_name}#${t.issue_number}</strong>
-        <span>${t.issue_title || ''}</span>
+      <div class="row-flex" style="margin-bottom: 10px;">
+        <span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span>
+        <strong>${escHtml(t.repo_name)}#${escHtml(t.issue_number)}</strong>
+        <span>${escHtml(t.issue_title || '')}</span>
         <span class="spacer"></span>
-        <span class="mono">phase=${t.phase} round=${t.round}/${t.max_rounds}</span>
+        <span class="mono">phase=${escHtml(t.phase)} round=${escHtml(t.round)}/${escHtml(t.max_rounds)}</span>
         <span class="mono">live turn: ${fmtNum(live.total_tokens)} tok</span>
         <a class="btn btn-sm" href="/tasks/${t.id}">Inspect</a>
+      </div>
+      <div class="activity-now">
+        <span class="activity-dot activity-dot-${escHtml(engineState)}"></span>
+        <span class="activity-text" title="${escHtml(activity)}">${escHtml(activity)}</span>
+        <span id="activity-updated-at" class="muted mono" title="${escHtml(STATE.current_activity_at || '')}">${escHtml(updatedAt)}</span>
       </div>`;
-  }
-
-  function renderActivityLog() {
-    const box = document.getElementById('activity-log');
-    const events = STATE.events || [];
-    if (!events.length) {
-      box.innerHTML = '<div class="muted">Waiting for coordinator activity...</div>';
-      return;
-    }
-    box.innerHTML = events.slice(-60).map(ev =>
-      `<div class="log-line"><span class="muted">${(ev.ts || '').slice(11,19)}</span> ${ev.message || ''}</div>`
-    ).join('');
-    box.scrollTop = box.scrollHeight;
   }
 
   function renderRepos() {
@@ -805,13 +906,14 @@
     renderPlugins();
     renderQuota();
     renderKpis();
+    renderPollClocks();
     renderActiveTask();
-    renderActivityLog();
     renderRepos();
     renderTasks();
   }
 
   applyState(STATE);
+  setInterval(renderPollClocks, 1000);
 
   const es = new EventSource('/events');
   es.onmessage = (msg) => {
@@ -821,9 +923,11 @@
         applyState(ev.snapshot);
       } else if (ev.type === 'activity') {
         if (ev.tokens) STATE.active_turn_tokens = ev.tokens;
-        STATE.events = [...(STATE.events || []).slice(-99), ev];
+        if (ev.is_current !== false && ev.message) {
+          STATE.current_activity = ev.message;
+          STATE.current_activity_at = ev.ts || new Date().toISOString();
+        }
         renderActiveTask();
-        renderActivityLog();
       }
     } catch (_) {}
   };

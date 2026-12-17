@@ -490,3 +490,181 @@ async def test_multi_provider_and_per_repo_model_quota_inference(tmp_path: Path)
     assert "Gemini Models" in seen_quota_groups
     assert local_provider.ready_reviews == ["200"]
     assert gh_provider.ready_reviews == []
+
+
+async def test_poll_clocks_and_live_activity_tracking(tmp_path: Path) -> None:
+    """Verify last_poll_at, next_poll_at, and current_activity across coordinator states."""
+    import asyncio
+    import contextlib
+
+    repo_dir = tmp_path / "gamma"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("poll_interval_sec", "45")
+    repo = db.add_repo("gamma", str(repo_dir))
+
+    provider = FakeTaskProvider(queued=[])
+    agy = FakeAgentProvider("agy", make_quota(), [])
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    # Initial paused state and DB fallback for last_poll_at
+    snap0 = coord.snapshot()
+    assert snap0["current_activity"] == "Coordinator paused."
+    assert snap0["last_poll_at"] is None
+    assert snap0["next_poll_at"] is None
+
+    db.update_repo_poll_stats(repo["id"], 1, 2)
+    snap_db = coord.snapshot()
+    assert snap_db["last_poll_at"] is not None
+
+    # Side-channel logs (trigger_issue / retry_task / update_activity=False) do not clobber activity
+    triggered = await coord.trigger_issue(repo["id"], 12)
+    assert coord.current_activity == "Coordinator paused."
+    db.update_task(triggered["id"], status="failed")
+    await coord.retry_task(triggered["id"])
+    assert coord.current_activity == "Coordinator paused."
+
+    # Mark task approved so loop goes idle and sets next_poll_at
+    db.update_task(triggered["id"], status="approved")
+
+    # refresh_now updates last_poll_at and restores paused activity
+    refreshed = await coord.refresh_now()
+    assert refreshed["last_poll_at"] is not None
+    assert refreshed["current_activity"] == "Coordinator paused."
+
+    # Run loop briefly while enabled: polls repo, goes idle, sets next_poll_at
+    db.set_setting("runner_enabled", "true")
+    await coord.start()
+    try:
+        for _ in range(40):
+            if coord.next_poll_at is not None and coord.engine_state == "idle":
+                break
+            await asyncio.sleep(0.02)
+        assert coord.engine_state == "idle"
+        assert coord.last_poll_at is not None
+        assert coord.next_poll_at is not None
+        assert coord.current_activity == "Idle — waiting for next poll."
+
+        # Pausing clears next_poll_at and updates current_activity
+        paused_snap = await coord.set_runner_enabled(False)
+        assert paused_snap["engine_state"] == "paused"
+        assert paused_snap["next_poll_at"] is None
+        assert paused_snap["current_activity"] == "Coordinator paused."
+    finally:
+        with contextlib.suppress(Exception):
+            await coord.stop()
+
+
+async def test_live_activity_updates_from_turn_events(tmp_path: Path) -> None:
+    """Turn init and step_update events update current_activity and publish is_current."""
+    repo_dir = tmp_path / "delta"
+    wt_dir = tmp_path / "wt-9"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.add_repo("delta", str(repo_dir), max_rounds=1)
+
+    class EventEmittingAgent(FakeAgentProvider):
+        async def run_turn(
+            self,
+            request: AgentTurnRequest,
+            on_event: EventCallback | None = None,
+        ) -> AgentTurnResult:
+            if on_event:
+                await on_event({"event": "init", "conversation_id": "abcd1234efgh"})
+                assert coord.current_activity == "Session initialized (abcd1234)"
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 1,
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "state": "RUNNING",
+                            "tool_info": {"parameters": {"CommandLine": "pytest"}},
+                        },
+                    }
+                )
+                assert "Step 1: tool (run_command) [RUNNING]" in coord.current_activity
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 1,
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "state": "DONE",
+                            "duration_seconds": 1.2,
+                            "tool_info": {"parameters": {"CommandLine": "pytest"}},
+                        },
+                    }
+                )
+                assert "Step 1: tool (run_command) [DONE · 1.2s] pytest" in coord.current_activity
+            return await super().run_turn(request, on_event=on_event)
+
+    provider = FakeTaskProvider(
+        queued=[WorkItem(id="9", title="Live check", url="https://github.com/o/r/issues/9")]
+    )
+    agy = EventEmittingAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="abcd1234efgh",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 90,
+                    "pr_url": "https://github.com/o/r/pull/90",
+                    "branch": "feat/9",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Done",
+                },
+                response_text="",
+                usage=TokenUsage(50, 10, 0, 0, 60),
+                duration_seconds=1.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-9",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "triaged_issue_urls": [],
+                    "summary": "Approved",
+                },
+                response_text="",
+                usage=TokenUsage(30, 5, 0, 0, 35),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    sub = coord.bus.subscribe()
+    try:
+        task = await coord._select_next_task()
+        assert task is not None
+        await coord._execute_task(task)
+        assert coord.current_activity_at is not None
+
+        seen_events = []
+        while not sub.empty():
+            seen_events.append(sub.get_nowait())
+        running_ev = [
+            e
+            for e in seen_events
+            if e.get("type") == "activity" and "[RUNNING]" in e.get("message", "")
+        ]
+        assert len(running_ev) == 2
+        assert all(e["is_current"] is True for e in running_ev)
+    finally:
+        coord.bus.unsubscribe(sub)

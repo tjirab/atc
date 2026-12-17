@@ -97,6 +97,13 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
         r_home = client.get("/")
         assert r_home.status_code == 200
         assert "Agent Task Coordinator" in r_home.text
+        assert 'id="poll-clocks"' in r_home.text
+        assert 'id="clock-last-poll"' in r_home.text
+        assert 'id="clock-next-poll"' in r_home.text
+        assert 'id="active-task-box"' in r_home.text
+        assert "renderPollClocks" in r_home.text
+        assert 'id="activity-log"' not in r_home.text
+        assert "renderActivityLog" not in r_home.text
 
         r_logo = client.get("/assets/atc.svg")
         assert r_logo.status_code == 200
@@ -106,11 +113,15 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
         assert r_fav.status_code == 200
         assert "<svg" in r_fav.text
 
-        # State JSON includes available plugins and models
+        # State JSON includes available plugins, models, live activity, and poll clocks
         r_state = client.get("/api/state")
         assert r_state.status_code == 200
         body = r_state.json()
         assert body["runner_enabled"] is False
+        assert body["current_activity"] == "Coordinator paused."
+        assert "current_activity_at" in body
+        assert "last_poll_at" in body
+        assert "next_poll_at" in body
         assert body["available_agents"][0]["name"] == "agy"
         assert body["available_agents"][0]["available"] is True
         assert body["available_agents"][0]["models"][0]["id"] == "gemini-4-neon-high"
@@ -171,9 +182,16 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
         assert r_detail.status_code == 200
         assert "alpha#15" in r_detail.text
 
-        # Init labels
+        # Init labels should not overwrite current_activity
+        prev_activity = coord.current_activity
         r_labels = client.post(f"/api/repos/{repo_id}/init-labels")
         assert r_labels.status_code == 200
+        assert coord.current_activity == prev_activity
+
+        # Refresh updates last_poll_at in returned snapshot
+        r_refresh = client.post("/api/runner/refresh")
+        assert r_refresh.status_code == 200
+        assert r_refresh.json()["last_poll_at"] is not None
 
         # Delete repo
         r_del = client.delete(f"/api/repos/{repo_id}")
