@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import math
+import os
+import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -184,6 +188,34 @@ def seconds_until_reset(reset_time: str | None, *, now: datetime | None = None) 
     target = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
     delta = int((target - current).total_seconds())
     return max(0, delta)
+
+
+def subprocess_session_kwargs() -> dict[str, Any]:
+    """Return platform-safe kwargs for isolating child process groups on POSIX."""
+    return {"start_new_session": True} if os.name != "nt" else {}
+
+
+async def terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Terminate an agent subprocess (and its POSIX process group) gracefully."""
+    if proc.returncode is not None:
+        return
+    if os.name != "nt" and hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+    except TimeoutError:
+        if os.name != "nt" and hasattr(os, "killpg"):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
 
 
 @runtime_checkable

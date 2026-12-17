@@ -155,8 +155,8 @@ class StepEmittingAgent:
 
 def test_record_turn_step_idempotent_and_analytics_rollups(tmp_path: Path) -> None:
     db = Database(tmp_path / "atc.db")
-    r1 = db.add_repo("tff", "/tmp/tff")
-    r2 = db.add_repo("dpf", "/tmp/dpf")
+    r1 = db.add_repo("alpha", str(tmp_path / "alpha"))
+    r2 = db.add_repo("beta", str(tmp_path / "beta"))
 
     t1 = db.create_task(r1["id"], 11, issue_title="Fast task", status="approved")
     t2 = db.create_task(r2["id"], 22, issue_title="Heavy task", status="approved")
@@ -238,9 +238,9 @@ def test_record_turn_step_idempotent_and_analytics_rollups(tmp_path: Path) -> No
     assert all_stats["slowest_steps"][0]["duration_seconds"] == 25.0
 
     # Filter by repo_id
-    tff_stats = db.get_analytics(repo_id=r1["id"], days=None)
-    assert tff_stats["summary"]["total_tasks"] == 1
-    assert tff_stats["summary"]["total_tokens"] == 1000
+    alpha_stats = db.get_analytics(repo_id=r1["id"], days=None)
+    assert alpha_stats["summary"]["total_tasks"] == 1
+    assert alpha_stats["summary"]["total_tokens"] == 1000
 
     # Filter by model
     claude_stats = db.get_analytics(model="claude-opus-5-5-high", days=None)
@@ -255,14 +255,14 @@ def test_record_turn_step_idempotent_and_analytics_rollups(tmp_path: Path) -> No
 
 
 async def test_coordinator_persists_step_telemetry_and_sums_live_tokens(tmp_path: Path) -> None:
-    repo_dir = tmp_path / "tff"
+    repo_dir = tmp_path / "alpha"
     wt_dir = tmp_path / "wt-1"
     repo_dir.mkdir()
     wt_dir.mkdir()
 
     db = Database(tmp_path / "atc.db")
     db.set_setting("runner_enabled", "true")
-    repo = db.add_repo("tff", str(repo_dir), worker_model="gemini-4-neon-high")
+    repo = db.add_repo("alpha", str(repo_dir), worker_model="gemini-4-neon-high")
     task = db.create_task(
         repo["id"], 10, status="reviewing", phase="review", round_num=1, max_rounds=2
     )
@@ -293,10 +293,10 @@ async def test_coordinator_persists_step_telemetry_and_sums_live_tokens(tmp_path
 
 
 def test_analytics_and_export_web_routes(tmp_path: Path) -> None:
-    repo_dir = tmp_path / "tff"
+    repo_dir = tmp_path / "alpha"
     repo_dir.mkdir()
     db = Database(tmp_path / "atc.db")
-    repo = db.add_repo("tff", str(repo_dir))
+    repo = db.add_repo("alpha", str(repo_dir))
     task = db.create_task(repo["id"], 7, issue_title="Slow query", status="approved")
     turn_id = db.create_turn(task["id"], kind="implement", round_num=1, model="gemini-4-neon-high")
     db.record_turn_step(

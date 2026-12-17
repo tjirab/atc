@@ -128,7 +128,7 @@ def make_registries(
 
 async def test_happy_path_cross_agent_review(tmp_path: Path) -> None:
     """Worker uses 'worker-agent', reviewer uses distinct 'reviewer-agent' (quota=None)."""
-    repo_dir = tmp_path / "tff"
+    repo_dir = tmp_path / "alpha"
     wt_dir = tmp_path / "wt-42"
     repo_dir.mkdir()
     wt_dir.mkdir()
@@ -136,7 +136,7 @@ async def test_happy_path_cross_agent_review(tmp_path: Path) -> None:
     db = Database(tmp_path / "atc.db")
     db.set_setting("runner_enabled", "true")
     db.add_repo(
-        "tff",
+        "alpha",
         str(repo_dir),
         task_provider="github",
         agent_provider="worker-agent",
@@ -252,14 +252,14 @@ async def test_happy_path_cross_agent_review(tmp_path: Path) -> None:
 
 
 async def test_max_rounds_exceeded_escalates_needs_human(tmp_path: Path) -> None:
-    repo_dir = tmp_path / "dpf"
+    repo_dir = tmp_path / "beta"
     wt_dir = tmp_path / "wt-7"
     repo_dir.mkdir()
     wt_dir.mkdir()
 
     db = Database(tmp_path / "atc.db")
     db.set_setting("runner_enabled", "true")
-    db.add_repo("dpf", str(repo_dir), max_rounds=1)
+    db.add_repo("beta", str(repo_dir), max_rounds=1)
 
     provider = FakeTaskProvider(
         queued=[WorkItem(id="7", title="Bug", url="https://github.com/o/r/issues/7")]
@@ -332,14 +332,14 @@ async def test_weekly_quota_floor_pauses_cleanly(tmp_path: Path) -> None:
 
 
 async def test_draining_pause_and_trigger_retry(tmp_path: Path) -> None:
-    repo_dir = tmp_path / "tff"
+    repo_dir = tmp_path / "alpha"
     wt_dir = tmp_path / "wt-5"
     repo_dir.mkdir()
     wt_dir.mkdir()
 
     db = Database(tmp_path / "atc.db")
     db.set_setting("runner_enabled", "true")
-    repo = db.add_repo("tff", str(repo_dir), max_rounds=3)
+    repo = db.add_repo("alpha", str(repo_dir), max_rounds=3)
 
     provider = FakeTaskProvider(
         queued=[WorkItem(id="5", title="Task", url="https://github.com/o/r/issues/5")]
@@ -401,7 +401,7 @@ async def test_draining_pause_and_trigger_retry(tmp_path: Path) -> None:
 
 async def test_multi_provider_and_per_repo_model_quota_inference(tmp_path: Path) -> None:
     """Repo with ['github', 'local'] picks items from both and infers quota group."""
-    repo_dir = tmp_path / "dpf"
+    repo_dir = tmp_path / "beta"
     wt_dir = tmp_path / "wt-101"
     repo_dir.mkdir()
     wt_dir.mkdir()
@@ -409,7 +409,7 @@ async def test_multi_provider_and_per_repo_model_quota_inference(tmp_path: Path)
     db = Database(tmp_path / "atc.db")
     db.set_setting("runner_enabled", "true")
     db.add_repo(
-        "dpf",
+        "beta",
         str(repo_dir),
         task_providers=["github", "local"],
         agent_provider="agy",
