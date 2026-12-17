@@ -195,3 +195,78 @@ def test_legacy_db_migration(tmp_path: Path) -> None:
 
     turns = db.list_turns(1)
     assert turns[0]["agent_provider"] == "agy"
+
+
+def test_turn_steps_start_offset_migration(tmp_path: Path) -> None:
+    """Upgrading an existing DB with turn_steps lacking start_offset_seconds preserves rows."""
+    db_path = tmp_path / "older_steps.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE repos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+            issue_number INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            round INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL
+        );
+        CREATE TABLE turn_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            step_index INTEGER NOT NULL,
+            step_type TEXT NOT NULL,
+            tool_name TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'DONE',
+            duration_seconds REAL NOT NULL DEFAULT 0.0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            thinking_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            recorded_at TEXT NOT NULL,
+            UNIQUE(turn_id, step_index)
+        );
+        INSERT INTO repos (name, path, created_at)
+            VALUES ('alpha', '/tmp/alpha', '2026-12-17T00:00:00Z');
+        INSERT INTO tasks (repo_id, issue_number, status, phase, started_at, updated_at)
+            VALUES (1, 1, 'approved', 'done', '2026-12-17T00:00:00Z', '2026-12-17T00:02:00Z');
+        INSERT INTO turns (task_id, kind, round, status, started_at)
+            VALUES (1, 'implement', 1, 'success', '2026-12-17T00:00:00Z');
+        INSERT INTO turn_steps (
+            turn_id, task_id, step_index, step_type, tool_name, label,
+            duration_seconds, recorded_at
+        ) VALUES (1, 1, 1, 'tool', 'run_command', 'pytest', 4.2, '2026-12-17T00:00:10Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_path)
+    with db.connect() as c:
+        cols = {row["name"] for row in c.execute("PRAGMA table_info(turn_steps)").fetchall()}
+    assert "start_offset_seconds" in cols
+
+    steps = db.list_turn_steps(1)
+    assert len(steps) == 1
+    assert steps[0]["label"] == "pytest"
+    assert steps[0]["start_offset_seconds"] is None

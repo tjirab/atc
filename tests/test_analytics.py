@@ -348,3 +348,340 @@ def test_analytics_and_export_web_routes(tmp_path: Path) -> None:
         turns_export = json.loads(r_json.text)
         assert len(turns_export) == 1
         assert turns_export[0]["total_tokens"] == 1500
+
+
+def test_waterfall_modes_parallelism_and_task_diagnostics(tmp_path: Path) -> None:
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    task = db.create_task(repo["id"], 99, issue_title="Bottleneck audit", status="approved")
+    db.update_task(task["id"], round=2)
+
+    # Turn 1: Exact mode with parallel tool batch, duplicate call, and input spike.
+    t1 = db.create_turn(task["id"], kind="implement", round_num=1, model="gemini-4-neon-high")
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=1,
+        step_type="agent_response",
+        label="agent_response",
+        duration_seconds=5.0,
+        start_offset_seconds=0.0,
+        input_tokens=2000,
+        output_tokens=500,
+        thinking_tokens=300,
+        cache_read_tokens=0,
+        total_tokens=2500,
+    )
+    # Parallel batch starting at +5.0s
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=2,
+        step_type="tool",
+        tool_name="run_command",
+        label="gh pr view 545",
+        duration_seconds=10.0,
+        start_offset_seconds=5.0,
+    )
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=3,
+        step_type="tool",
+        tool_name="read_file",
+        label="/repo/src/big_file.py",
+        duration_seconds=9.5,
+        start_offset_seconds=5.2,
+    )
+    # Duplicate call in same turn
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=4,
+        step_type="tool",
+        tool_name="run_command",
+        label="gh pr view 545",
+        duration_seconds=8.0,
+        start_offset_seconds=15.0,
+    )
+    # Large input spike after preceding tools
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=5,
+        step_type="agent_response",
+        label="agent_response",
+        duration_seconds=6.0,
+        start_offset_seconds=23.0,
+        input_tokens=16500,
+        output_tokens=400,
+        thinking_tokens=2000,
+        cache_read_tokens=2000,
+        total_tokens=16900,
+    )
+    db.finish_turn(
+        t1,
+        status="success",
+        input_tokens=18500,
+        output_tokens=900,
+        thinking_tokens=2300,
+        cache_read_tokens=2000,
+        total_tokens=19400,
+        duration_seconds=30.0,
+    )
+
+    # Turn 2: Reconstructed mode via recorded_at timestamps spread from turn.started_at
+    t2 = db.create_turn(task["id"], kind="fix", round_num=1, model="gemini-4-neon-high")
+    db.record_turn_step(
+        t2,
+        task["id"],
+        step_index=1,
+        step_type="tool",
+        tool_name="run_command",
+        label="uv run pytest -v",
+        duration_seconds=35.0,
+    )
+    db.record_turn_step(
+        t2,
+        task["id"],
+        step_index=2,
+        step_type="tool",
+        tool_name="edit_file",
+        label="/repo/src/app.py",
+        duration_seconds=4.0,
+    )
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE turns SET started_at = '2026-12-17T10:00:00Z', "
+            "finished_at = '2026-12-17T10:00:40Z' WHERE id = ?",
+            (t2,),
+        )
+        conn.execute(
+            "UPDATE turn_steps SET recorded_at = '2026-12-17T10:00:36Z' "
+            "WHERE turn_id = ? AND step_index = 1",
+            (t2,),
+        )
+        conn.execute(
+            "UPDATE turn_steps SET recorded_at = '2026-12-17T10:00:36Z' "
+            "WHERE turn_id = ? AND step_index = 2",
+            (t2,),
+        )
+    db.finish_turn(
+        t2,
+        status="success",
+        input_tokens=8000,
+        output_tokens=1000,
+        thinking_tokens=1500,
+        cache_read_tokens=1000,
+        total_tokens=9000,
+        duration_seconds=40.0,
+    )
+    # Restore realistic timestamps on t2 after finish_turn overwrote finished_at
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE turns SET started_at = '2026-12-17T10:00:00Z', "
+            "finished_at = '2026-12-17T10:00:40Z' WHERE id = ?",
+            (t2,),
+        )
+
+    # Turn 3: Estimated fallback mode (no start_offset_seconds and no recorded_at spread)
+    t3 = db.create_turn(task["id"], kind="review", round_num=2, model="gemini-4-neon-high")
+    db.record_turn_step(
+        t3,
+        task["id"],
+        step_index=1,
+        step_type="agent_response",
+        label="agent_response",
+        duration_seconds=3.0,
+        input_tokens=1000,
+        output_tokens=300,
+        total_tokens=1300,
+    )
+    db.record_turn_step(
+        t3,
+        task["id"],
+        step_index=2,
+        step_type="tool",
+        tool_name="read_file",
+        label="/repo/README.md",
+        duration_seconds=2.0,
+    )
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE turns SET started_at = '2026-12-17T10:01:00Z', "
+            "finished_at = '2026-12-17T10:01:05Z' WHERE id = ?",
+            (t3,),
+        )
+        conn.execute(
+            "UPDATE turn_steps SET recorded_at = '2026-12-17T10:01:00Z' WHERE turn_id = ?",
+            (t3,),
+        )
+    db.finish_turn(
+        t3,
+        status="success",
+        input_tokens=1000,
+        output_tokens=300,
+        total_tokens=1300,
+        duration_seconds=5.0,
+    )
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE turns SET started_at = '2026-12-17T10:01:00Z', "
+            "finished_at = '2026-12-17T10:01:05Z' WHERE id = ?",
+            (t3,),
+        )
+
+    audit = db.get_task_audit(task["id"])
+    assert audit is not None
+
+    turn1_audit, turn2_audit, turn3_audit = audit["turns"]
+    assert turn1_audit["waterfall_timing_mode"] == "exact"
+    assert turn1_audit["parallelism_ratio"] > 1.0
+    assert turn1_audit["steps"][1]["category"] == "command"
+    assert turn1_audit["steps"][2]["category"] == "read"
+    assert turn1_audit["steps"][3]["is_duplicate"] is True
+    assert turn1_audit["steps"][1]["is_bottleneck"] is True
+
+    assert turn2_audit["waterfall_timing_mode"] == "reconstructed"
+    assert turn2_audit["steps"][1]["category"] == "edit"
+    assert turn2_audit["steps"][0]["is_bottleneck"] is True
+
+    assert turn3_audit["waterfall_timing_mode"] == "estimated"
+    assert turn3_audit["steps"][0]["start_offset_seconds"] == 0.0
+    assert turn3_audit["steps"][1]["start_offset_seconds"] == 3.0
+
+    wf = audit["task_waterfall"]
+    assert len(wf["turns"]) == 3
+    assert wf["active_duration_seconds"] == 75.0
+    assert wf["total_span_seconds"] >= 75.0
+
+    diag = audit["diagnostics"]
+    assert diag["rework"]["first_pass_tokens"] == 19400
+    assert diag["rework"]["rework_tokens"] == 10300
+    assert diag["rework"]["rework_pct"] > 30.0
+    assert len(diag["duplicate_tool_calls"]) == 1
+    assert diag["duplicate_tool_calls"][0]["label"] == "gh pr view 545"
+    assert diag["duplicate_tool_calls"][0]["wasted_duration_seconds"] == 8.0
+    assert len(diag["input_spikes"]) == 1
+    assert diag["input_spikes"][0]["input_tokens"] == 16500
+    assert len(diag["input_spikes"][0]["preceding_tools"]) == 3
+    assert diag["bottlenecks"]["slowest_turn"]["id"] == t2
+    assert any("duplicate tool call" in rec for rec in diag["recommendations"])
+    assert any("Rework tax" in rec for rec in diag["recommendations"])
+    assert any("input spike" in rec for rec in diag["recommendations"])
+    assert any("Slow tool step" in rec for rec in diag["recommendations"])
+
+
+def test_analytics_token_io_slowest_tasks_and_optimization_report(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir))
+
+    # Fast but high-token task
+    t_tok = db.create_task(repo["id"], 1, issue_title="Token heavy", status="approved")
+    turn_a = db.create_turn(t_tok["id"], kind="implement", round_num=1, model="gemini-4-neon-high")
+    db.record_turn_step(
+        turn_a,
+        t_tok["id"],
+        step_index=1,
+        step_type="tool",
+        tool_name="run_command",
+        label="gh pr diff 1",
+        duration_seconds=3.0,
+        start_offset_seconds=0.0,
+    )
+    db.record_turn_step(
+        turn_a,
+        t_tok["id"],
+        step_index=2,
+        step_type="tool",
+        tool_name="run_command",
+        label="gh pr diff 1",
+        duration_seconds=4.5,
+        start_offset_seconds=3.0,
+    )
+    db.finish_turn(
+        turn_a,
+        status="success",
+        input_tokens=10000,
+        output_tokens=1000,
+        thinking_tokens=2000,
+        cache_read_tokens=5000,
+        total_tokens=11000,
+        duration_seconds=10.0,
+    )
+
+    # Slow but low-token task with round 2 rework
+    t_slow = db.create_task(repo["id"], 2, issue_title="Duration heavy", status="approved")
+    db.update_task(t_slow["id"], round=2)
+    turn_b = db.create_turn(t_slow["id"], kind="fix", round_num=1, model="gemini-4-neon-high")
+    db.finish_turn(
+        turn_b,
+        status="success",
+        input_tokens=2000,
+        output_tokens=500,
+        thinking_tokens=500,
+        cache_read_tokens=1000,
+        total_tokens=2500,
+        duration_seconds=95.0,
+    )
+
+    # Task with 0 turns to ensure task_detail renders cleanly when empty
+    t_empty = db.create_task(repo["id"], 3, issue_title="Queued only", status="queued")
+
+    analytics = db.get_analytics(days=None)
+    assert analytics["heaviest_tasks"][0]["task_id"] == t_tok["id"]
+    assert analytics["slowest_tasks"][0]["task_id"] == t_slow["id"]
+    tio = analytics["token_io"]
+    assert tio["duplicate_tool_call_count"] == 1
+    assert tio["duplicate_tool_wasted_seconds"] == 4.5
+    assert tio["top_repeated_tools"][0]["label"] == "gh pr diff 1"
+    assert tio["first_pass_approval_rate_pct"] == 50.0
+    assert tio["rework_tokens"] == 2500
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StepEmittingAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        r_md = client.get(f"/api/audit/optimization-report?task_id={t_tok['id']}")
+        assert r_md.status_code == 200
+        assert "text/markdown" in r_md.headers["content-type"]
+        assert "ATC Task Optimization Brief" in r_md.text
+        assert "gh pr diff 1" in r_md.text
+
+        r_json = client.get("/api/audit/optimization-report?days=0&format=json")
+        assert r_json.status_code == 200
+        payload = r_json.json()
+        assert payload["scope"] == "analytics"
+        assert "ATC Token I/O & Bottleneck Optimization Brief" in payload["markdown"]
+        assert payload["data"]["slowest_tasks"][0]["task_id"] == t_slow["id"]
+
+        assert client.get("/api/audit/optimization-report?task_id=999999").status_code == 404
+        assert client.get("/api/audit/optimization-report?format=xml").status_code == 400
+
+        r_detail = client.get(f"/tasks/{t_tok['id']}")
+        assert r_detail.status_code == 200
+        assert "Task Execution Waterfall" in r_detail.text
+        assert "Bottlenecks &amp; Token I/O Diagnostics" in r_detail.text
+        assert "Copy Optimization Brief" in r_detail.text
+        assert "Tokens (% share)" in r_detail.text
+        assert "Duration (% share)" in r_detail.text
+        assert "wf-bar-" in r_detail.text
+        assert "Step Timeline" in r_detail.text
+
+        r_empty = client.get(f"/tasks/{t_empty['id']}")
+        assert r_empty.status_code == 200
+        assert "No turns executed yet." in r_empty.text
+
+        r_analytics = client.get("/analytics")
+        assert r_analytics.status_code == 200
+        assert "Token I/O Health &amp; Optimization Opportunities" in r_analytics.text
+        assert "Heaviest &amp; Slowest Tasks" in r_analytics.text
+        assert "Copy Optimization Brief" in r_analytics.text
+        assert "Tokens (% share)" in r_analytics.text
+        assert "Duration (% share)" in r_analytics.text

@@ -12,6 +12,7 @@
     </div>
   </div>
   <div class="actions">
+    <button class="btn-sm" onclick="copyOptimizationBrief('/api/audit/optimization-report?' + currentFilterParams().toString())">Copy Optimization Brief</button>
     <a id="export-steps-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps">Export CSV (Steps)</a>
     <a id="export-turns-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=turns">Export CSV (Turns)</a>
     <a id="export-steps-json" class="btn btn-sm" href="/api/audit/export?format=json&amp;scope=steps">Export JSON</a>
@@ -67,14 +68,61 @@
   <div id="over-time-chart" style="width:100%; overflow-x:auto;"></div>
 </div>
 
+<!-- Token I/O Health & Optimization Opportunities -->
+<div class="card">
+  <div class="row-flex" style="margin-bottom:10px;">
+    <h2 class="card-title" style="margin:0;">Token I/O Health &amp; Optimization Opportunities</h2>
+    <div class="spacer"></div>
+    <div class="legend">
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Uncached Input</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>Cache Read</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--lilac);"></span>Output</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Thinking</span>
+    </div>
+  </div>
+  <div id="token-io-bar" style="margin-bottom:12px;"></div>
+  <div class="grid-4" id="token-io-kpis" style="margin-bottom:14px;"></div>
+  <div style="border-top:1px solid var(--border); padding-top:10px;">
+    <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Repeated Tool Calls (Same Turn)</div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Tool</th>
+            <th>Command / Target</th>
+            <th>Extra Calls</th>
+            <th>Affected Turns</th>
+            <th>Wasted Time</th>
+          </tr>
+        </thead>
+        <tbody id="repeated-tools-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
 <!-- Phase & Step Type Breakdown -->
 <div class="grid-2">
   <div class="card">
-    <h2 class="card-title">By Task Phase</h2>
+    <div class="row-flex" style="margin-bottom:12px;">
+      <h2 class="card-title" style="margin:0;">By Task Phase</h2>
+      <div class="spacer"></div>
+      <div class="legend">
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Tokens (% share)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Duration (% share)</span>
+      </div>
+    </div>
     <div id="by-phase-box"></div>
   </div>
   <div class="card">
-    <h2 class="card-title">By Execution Step / Tool</h2>
+    <div class="row-flex" style="margin-bottom:12px;">
+      <h2 class="card-title" style="margin:0;">By Execution Step / Tool</h2>
+      <div class="spacer"></div>
+      <div class="legend">
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Tokens (LLM steps)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Duration (% share)</span>
+      </div>
+    </div>
     <div id="by-step-box"></div>
   </div>
 </div>
@@ -119,10 +167,15 @@
   </div>
 </div>
 
-<!-- Heaviest Tasks & Slowest Steps -->
+<!-- Heaviest / Slowest Tasks & Slowest Steps -->
 <div class="grid-2">
   <div class="card">
-    <h2 class="card-title">Heaviest Tasks (Top Spend)</h2>
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Heaviest &amp; Slowest Tasks</h2>
+      <div class="spacer"></div>
+      <button id="tasks-mode-tokens" class="btn-sm btn-primary" onclick="setTasksMode('tokens')">Top Spend</button>
+      <button id="tasks-mode-duration" class="btn-sm" onclick="setTasksMode('duration')">Slowest</button>
+    </div>
     <div style="overflow-x:auto;">
       <table>
         <thead>
@@ -162,6 +215,7 @@
 <script>
   let ANALYTICS = {{ initial_analytics | tojson }};
   let CHART_METRIC = 'tokens';
+  let TASKS_MODE = 'tokens';
 
   function currentFilterParams() {
     const repo_id = document.getElementById('filter-repo').value;
@@ -201,6 +255,13 @@
     document.getElementById('metric-tokens-btn').className = metric === 'tokens' ? 'btn-sm btn-primary' : 'btn-sm';
     document.getElementById('metric-dur-btn').className = metric === 'duration' ? 'btn-sm btn-primary' : 'btn-sm';
     renderOverTime();
+  }
+
+  function setTasksMode(mode) {
+    TASKS_MODE = mode;
+    document.getElementById('tasks-mode-tokens').className = mode === 'tokens' ? 'btn-sm btn-primary' : 'btn-sm';
+    document.getElementById('tasks-mode-duration').className = mode === 'duration' ? 'btn-sm btn-primary' : 'btn-sm';
+    renderTasksTable();
   }
 
   function renderModelFilter() {
@@ -276,25 +337,117 @@
       </svg>`;
   }
 
-  function renderBarBreakdown(containerId, items, keyField, emptyMsg) {
+  function renderBarBreakdown(containerId, items, keyField, emptyMsg, isStep = false) {
     const el = document.getElementById(containerId);
     if (!items || !items.length) {
       el.innerHTML = `<div class="muted">${emptyMsg}</div>`;
       return;
     }
-    el.innerHTML = items.map(item => `
+    el.innerHTML = items.map(item => {
+      const avgMax = isStep && item.avg_duration_seconds !== undefined
+        ? `<span class="muted mono" style="font-size:11px;">avg ${Number(item.avg_duration_seconds).toFixed(2)}s · max ${Number(item.max_duration_seconds).toFixed(2)}s</span>`
+        : '';
+      const tokBar = (!isStep || Number(item.total_tokens || 0) > 0)
+        ? `<div class="progress-track"><div class="progress-fill" style="width:${item.pct_tokens}%; background:var(--sky);"></div></div>`
+        : '<span class="metric-bar-na">n/a (tool step)</span>';
+      return `
       <div style="margin-bottom:12px;">
         <div class="row-flex" style="font-size:12px;">
-          <strong class="mono">${item[keyField]}</strong>
+          <strong class="mono">${escHtml(item[keyField])}</strong>
           <span class="muted">${item.turn_count ?? item.step_count}×</span>
+          ${avgMax}
           <span class="spacer"></span>
           <span class="mono">${fmtNum(item.total_tokens)} tok (${item.pct_tokens}%) · ${fmtDur(item.total_duration_seconds)} (${item.pct_duration}%)</span>
         </div>
-        <div class="grid-2" style="gap:8px; margin-top:4px;">
-          <div class="progress-track" title="Token share"><div class="progress-fill" style="width:${item.pct_tokens}%; background:var(--sky);"></div></div>
-          <div class="progress-track" title="Duration share"><div class="progress-fill" style="width:${item.pct_duration}%; background:var(--apricot);"></div></div>
+        <div class="metric-bars">
+          <div class="metric-bar-row" title="Token share: ${item.pct_tokens}%">
+            <span class="metric-bar-label">TOK</span>
+            ${tokBar}
+          </div>
+          <div class="metric-bar-row" title="Duration share: ${item.pct_duration}%">
+            <span class="metric-bar-label">TIME</span>
+            <div class="progress-track"><div class="progress-fill" style="width:${item.pct_duration}%; background:var(--apricot);"></div></div>
+          </div>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
+  }
+
+  function renderTokenIO() {
+    const io = ANALYTICS.token_io || {};
+    const barEl = document.getElementById('token-io-bar');
+    const kpiEl = document.getElementById('token-io-kpis');
+    const tbody = document.getElementById('repeated-tools-tbody');
+
+    const pctIn = Number(io.pct_input || 0);
+    const pctCache = Number(io.pct_cache_read || 0);
+    const pctOut = Number(io.pct_output || 0);
+    const pctThink = Number(io.pct_thinking || 0);
+
+    barEl.innerHTML = `
+      <div class="stacked-bar" title="Uncached Input ${pctIn}% · Cache Read ${pctCache}% · Output ${pctOut}% · Thinking ${pctThink}%">
+        <div class="stacked-seg" style="width:${pctIn}%; background:var(--sky);"></div>
+        <div class="stacked-seg" style="width:${pctCache}%; background:var(--sage);"></div>
+        <div class="stacked-seg" style="width:${pctOut}%; background:var(--lilac);"></div>
+        <div class="stacked-seg" style="width:${pctThink}%; background:var(--apricot);"></div>
+      </div>
+      <div class="muted mono" style="font-size:11px; margin-top:5px;">
+        Uncached In ${pctIn}% · Cache Read ${pctCache}% · Output ${pctOut}% · Thinking ${pctThink}%
+      </div>`;
+
+    kpiEl.innerHTML = `
+      <div>
+        <div class="kpi-value" style="color:var(--sage)">${io.first_pass_approval_rate_pct || 0}%</div>
+        <div class="kpi-sub">First-Pass Approval (Round 1)</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--apricot)">${io.rework_pct || 0}%</div>
+        <div class="kpi-sub">Rework Tax (${fmtNum(io.rework_tokens)} tok)</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:${io.duplicate_tool_call_count ? 'var(--danger)' : 'var(--text)'}">${fmtNum(io.duplicate_tool_call_count)}</div>
+        <div class="kpi-sub">Duplicate Tool Calls (${fmtDur(io.duplicate_tool_wasted_seconds)} wasted)</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--sky)">${io.thinking_share_of_output_pct || 0}%</div>
+        <div class="kpi-sub">Thinking Share of Output</div>
+      </div>`;
+
+    const repeated = io.top_repeated_tools || [];
+    tbody.innerHTML = repeated.length
+      ? repeated.map(rt => `
+          <tr>
+            <td class="mono"><span class="badge badge-provider">${escHtml(rt.tool_name)}</span></td>
+            <td class="mono muted" style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(rt.label)}">${escHtml(rt.label)}</td>
+            <td class="mono">${rt.extra_calls}</td>
+            <td class="mono">${rt.affected_turns}</td>
+            <td class="mono" style="color:var(--danger);">${Number(rt.wasted_duration_seconds).toFixed(2)}s</td>
+          </tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No same-turn duplicate tool calls detected in this window.</td></tr>';
+  }
+
+  function renderTasksTable() {
+    const tasks = (TASKS_MODE === 'duration' ? ANALYTICS.slowest_tasks : ANALYTICS.heaviest_tasks) || [];
+    const maxVal = Math.max(1, ...tasks.map(t => TASKS_MODE === 'duration' ? Number(t.total_duration_seconds || 0) : Number(t.total_tokens || 0)));
+    document.getElementById('heaviest-tasks-tbody').innerHTML = tasks.length
+      ? tasks.map(t => {
+          const val = TASKS_MODE === 'duration' ? Number(t.total_duration_seconds || 0) : Number(t.total_tokens || 0);
+          const pct = Math.round((val / maxVal) * 100);
+          const fill = TASKS_MODE === 'duration' ? 'var(--apricot)' : 'var(--sky)';
+          return `
+          <tr>
+            <td>
+              <a href="/tasks/${t.task_id}" class="mono"><strong>${escHtml(t.repo_name)}#${t.issue_number}</strong></a>
+              <div class="muted" style="font-size:11px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(t.issue_title || '')}</div>
+              <div class="progress-track" style="height:5px; margin-top:4px;"><div class="progress-fill" style="width:${pct}%; background:${fill};"></div></div>
+            </td>
+            <td><span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span></td>
+            <td class="mono">${t.round}</td>
+            <td class="mono">${fmtNum(t.total_tokens)}</td>
+            <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
+          </tr>`;
+        }).join('')
+      : '<tr><td colspan="5" class="muted">No tasks recorded.</td></tr>';
   }
 
   function renderTables() {
@@ -302,7 +455,7 @@
     document.getElementById('by-repo-tbody').innerHTML = repos.length
       ? repos.map(r => `
           <tr>
-            <td class="mono"><strong>${r.repo_name}</strong></td>
+            <td class="mono"><strong>${escHtml(r.repo_name)}</strong></td>
             <td class="mono">${r.task_count} (${r.approved_count} ok)</td>
             <td class="mono">${r.turn_count}</td>
             <td class="mono">${fmtNum(r.total_tokens)}</td>
@@ -315,7 +468,7 @@
     document.getElementById('by-model-tbody').innerHTML = models.length
       ? models.map(m => `
           <tr>
-            <td class="mono"><strong>${m.model}</strong></td>
+            <td class="mono"><strong>${escHtml(m.model)}</strong></td>
             <td class="mono">${m.turn_count}</td>
             <td class="mono">${fmtNum(m.total_tokens)}</td>
             <td class="mono">${m.cache_hit_pct}%</td>
@@ -324,28 +477,15 @@
           </tr>`).join('')
       : '<tr><td colspan="6" class="muted">No model telemetry recorded.</td></tr>';
 
-    const tasks = ANALYTICS.heaviest_tasks || [];
-    document.getElementById('heaviest-tasks-tbody').innerHTML = tasks.length
-      ? tasks.map(t => `
-          <tr>
-            <td>
-              <a href="/tasks/${t.task_id}" class="mono"><strong>${t.repo_name}#${t.issue_number}</strong></a>
-              <div class="muted" style="font-size:11px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${t.issue_title || ''}</div>
-            </td>
-            <td><span class="badge badge-${t.status}">${t.status}</span></td>
-            <td class="mono">${t.round}</td>
-            <td class="mono">${fmtNum(t.total_tokens)}</td>
-            <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
-          </tr>`).join('')
-      : '<tr><td colspan="5" class="muted">No tasks recorded.</td></tr>';
+    renderTasksTable();
 
     const steps = ANALYTICS.slowest_steps || [];
     document.getElementById('slowest-steps-tbody').innerHTML = steps.length
       ? steps.map(s => `
           <tr>
-            <td class="mono"><a href="/tasks/${s.task_id}">${s.repo_name}#${s.issue_number}</a> <span class="muted">${s.turn_kind} r${s.round}</span></td>
-            <td class="mono"><span class="badge badge-provider">${s.tool_name || s.step_type}</span></td>
-            <td class="mono muted" style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${s.label}">${s.label}</td>
+            <td class="mono"><a href="/tasks/${s.task_id}">${escHtml(s.repo_name)}#${s.issue_number}</a> <span class="muted">${escHtml(s.turn_kind)} r${s.round}</span></td>
+            <td class="mono"><span class="badge badge-provider">${escHtml(s.tool_name || s.step_type)}</span></td>
+            <td class="mono muted" style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(s.label)}">${escHtml(s.label)}</td>
             <td class="mono"><strong>${fmtDur(s.duration_seconds)}</strong></td>
             <td class="mono">${fmtNum(s.total_tokens)}</td>
           </tr>`).join('')
@@ -356,8 +496,9 @@
     renderModelFilter();
     renderSummary();
     renderOverTime();
-    renderBarBreakdown('by-phase-box', ANALYTICS.by_phase, 'kind', 'No turn phases recorded.');
-    renderBarBreakdown('by-step-box', ANALYTICS.by_step_type, 'step_key', 'No step telemetry recorded yet.');
+    renderTokenIO();
+    renderBarBreakdown('by-phase-box', ANALYTICS.by_phase, 'kind', 'No turn phases recorded.', false);
+    renderBarBreakdown('by-step-box', ANALYTICS.by_step_type, 'step_key', 'No step telemetry recorded yet.', true);
     renderTables();
   }
 

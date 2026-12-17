@@ -139,6 +139,62 @@
       border: 1px solid var(--apricot); color: var(--text); padding: 10px 14px; border-radius: 8px;
       font-family: var(--mono); font-size: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.45); z-index: 99;
     }
+    .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+    .metric-bars { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 5px; }
+    .metric-bar-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .metric-bar-label { font-family: var(--mono); font-size: 10px; color: var(--muted); width: 30px; flex-shrink: 0; text-transform: uppercase; }
+    .metric-bar-row .progress-track { flex: 1; margin-top: 0; }
+    .metric-bar-na { font-family: var(--mono); font-size: 10px; color: var(--muted); opacity: 0.7; }
+    .stacked-bar {
+      display: flex; height: 12px; width: 100%; background: var(--bg);
+      border: 1px solid var(--border); border-radius: 999px; overflow: hidden;
+    }
+    .stacked-seg { height: 100%; transition: width 0.3s ease; }
+    .wf-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
+    .wf-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+    .wf-axis {
+      display: grid; grid-template-columns: 290px 1fr 96px; gap: 10px; align-items: center;
+      font-family: var(--mono); font-size: 10px; color: var(--muted); padding-bottom: 4px;
+      border-bottom: 1px solid var(--border); margin-bottom: 4px;
+    }
+    .wf-axis-ticks { display: flex; justify-content: space-between; }
+    .wf-row {
+      display: grid; grid-template-columns: 290px 1fr 96px; gap: 10px; align-items: center;
+      padding: 4px 4px; border-radius: 4px; font-size: 12px;
+    }
+    .wf-row:hover { background: rgba(255,255,255,0.03); }
+    .wf-row-bottleneck { background: rgba(252,208,161,0.07); }
+    .wf-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .wf-detail {
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+    }
+    .wf-track {
+      position: relative; height: 14px; background: var(--bg);
+      border: 1px solid rgba(94,75,86,0.6); border-radius: 4px; overflow: hidden;
+    }
+    .wf-bar { position: absolute; top: 1px; bottom: 1px; border-radius: 3px; min-width: 3px; opacity: 0.9; }
+    .wf-bar-llm, .wf-bar-implement { background: var(--sky); }
+    .wf-bar-command, .wf-bar-fix { background: var(--apricot); }
+    .wf-bar-read, .wf-bar-review { background: var(--sage); }
+    .wf-bar-edit { background: var(--lilac); }
+    .wf-bar-error { background: var(--danger); }
+    .wf-bar-other { background: var(--plum); }
+    .wf-val { font-family: var(--mono); font-size: 11px; text-align: right; white-space: nowrap; }
+    .badge-slow {
+      background: rgba(252,208,161,0.16); color: var(--apricot);
+      border-color: rgba(252,208,161,0.5); padding: 1px 6px; font-size: 10px;
+    }
+    .badge-dup {
+      background: rgba(240,138,138,0.16); color: var(--danger);
+      border-color: rgba(240,138,138,0.5); padding: 1px 6px; font-size: 10px;
+    }
+    @media (max-width: 780px) {
+      .wf-axis, .wf-row { grid-template-columns: 1fr; gap: 4px; }
+      .wf-val { text-align: left; }
+    }
   </style>
 </head>
 <body>
@@ -154,6 +210,29 @@
       el.style.borderColor = isError ? 'var(--danger)' : 'var(--apricot)';
       el.classList.remove('hidden');
       setTimeout(() => el.classList.add('hidden'), 4000);
+    }
+    function escHtml(val) {
+      return String(val ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+    async function copyOptimizationBrief(url) {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(res.statusText);
+        const md = await res.text();
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(md);
+          showToast('Copied optimization brief (Markdown) to clipboard');
+        } else {
+          showToast('Clipboard unavailable — open brief API URL directly', true);
+        }
+      } catch (err) {
+        showToast(err.message || 'Failed to copy optimization brief', true);
+      }
     }
     function fmtNum(n) {
       return Number(n || 0).toLocaleString();
