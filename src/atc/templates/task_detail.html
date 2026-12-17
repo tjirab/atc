@@ -11,6 +11,7 @@
     <span class="badge badge-{{ task.status }}">{{ task.status }}</span>
   </div>
   <div class="actions">
+    <button class="btn-sm" onclick="copyOptimizationBrief('/api/audit/optimization-report?task_id={{ task.id }}')">Copy Optimization Brief</button>
     <a class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps&amp;task_id={{ task.id }}">Export Steps CSV</a>
     <a class="btn btn-sm" href="/api/tasks/{{ task.id }}/audit">Audit JSON</a>
     {% if task.status in ['needs_human', 'failed', 'cancelled'] %}
@@ -74,18 +75,31 @@
 {% if audit and (audit.by_phase or audit.by_step_type) %}
 <div class="grid-2">
   <div class="card">
-    <h2 class="card-title">Phase Breakdown</h2>
+    <div class="row-flex" style="margin-bottom:12px;">
+      <h2 class="card-title" style="margin:0;">Phase Breakdown</h2>
+      <div class="spacer"></div>
+      <div class="legend">
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Tokens (% share)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Duration (% share)</span>
+      </div>
+    </div>
     {% for p in audit.by_phase %}
-      <div style="margin-bottom:10px;">
+      <div style="margin-bottom:12px;">
         <div class="row-flex" style="font-size:12px;">
           <strong class="mono">{{ p.kind }}</strong>
           <span class="muted">{{ p.turn_count }} turn(s)</span>
           <span class="spacer"></span>
           <span class="mono">{{ "{:,}".format(p.total_tokens) }} tok ({{ p.pct_tokens }}%) · {{ "%.1fs"|format(p.total_duration_seconds) }} ({{ p.pct_duration }}%)</span>
         </div>
-        <div class="grid-2" style="gap:8px; margin-top:4px;">
-          <div class="progress-track"><div class="progress-fill" style="width:{{ p.pct_tokens }}%; background:var(--sky);"></div></div>
-          <div class="progress-track"><div class="progress-fill" style="width:{{ p.pct_duration }}%; background:var(--apricot);"></div></div>
+        <div class="metric-bars">
+          <div class="metric-bar-row" title="Token share: {{ p.pct_tokens }}% ({{ '{:,}'.format(p.total_tokens) }} tok)">
+            <span class="metric-bar-label">TOK</span>
+            <div class="progress-track"><div class="progress-fill" style="width:{{ p.pct_tokens }}%; background:var(--sky);"></div></div>
+          </div>
+          <div class="metric-bar-row" title="Duration share: {{ p.pct_duration }}% ({{ '%.1fs'|format(p.total_duration_seconds) }})">
+            <span class="metric-bar-label">TIME</span>
+            <div class="progress-track"><div class="progress-fill" style="width:{{ p.pct_duration }}%; background:var(--apricot);"></div></div>
+          </div>
         </div>
       </div>
     {% else %}
@@ -94,24 +108,210 @@
   </div>
 
   <div class="card">
-    <h2 class="card-title">Step / Tool Breakdown</h2>
+    <div class="row-flex" style="margin-bottom:12px;">
+      <h2 class="card-title" style="margin:0;">Step / Tool Breakdown</h2>
+      <div class="spacer"></div>
+      <div class="legend">
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Tokens (LLM steps)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Duration (% share)</span>
+      </div>
+    </div>
     {% for s in audit.by_step_type %}
-      <div style="margin-bottom:10px;">
+      <div style="margin-bottom:12px;">
         <div class="row-flex" style="font-size:12px;">
           <strong class="mono">{{ s.step_key }}</strong>
           <span class="muted">{{ s.step_count }}&times;</span>
+          <span class="muted mono" style="font-size:11px;">avg {{ "%.2fs"|format(s.avg_duration_seconds) }} · max {{ "%.2fs"|format(s.max_duration_seconds) }}</span>
           <span class="spacer"></span>
           <span class="mono">{{ "{:,}".format(s.total_tokens) }} tok ({{ s.pct_tokens }}%) · {{ "%.2fs"|format(s.total_duration_seconds) }} ({{ s.pct_duration }}%)</span>
         </div>
-        <div class="grid-2" style="gap:8px; margin-top:4px;">
-          <div class="progress-track"><div class="progress-fill" style="width:{{ s.pct_tokens }}%; background:var(--sky);"></div></div>
-          <div class="progress-track"><div class="progress-fill" style="width:{{ s.pct_duration }}%; background:var(--apricot);"></div></div>
+        <div class="metric-bars">
+          <div class="metric-bar-row" title="Token share: {{ s.pct_tokens }}%">
+            <span class="metric-bar-label">TOK</span>
+            {% if s.total_tokens > 0 %}
+              <div class="progress-track"><div class="progress-fill" style="width:{{ s.pct_tokens }}%; background:var(--sky);"></div></div>
+            {% else %}
+              <span class="metric-bar-na">n/a (tool step)</span>
+            {% endif %}
+          </div>
+          <div class="metric-bar-row" title="Duration share: {{ s.pct_duration }}%">
+            <span class="metric-bar-label">TIME</span>
+            <div class="progress-track"><div class="progress-fill" style="width:{{ s.pct_duration }}%; background:var(--apricot);"></div></div>
+          </div>
         </div>
       </div>
     {% else %}
       <div class="muted">No step-level telemetry recorded for this task.</div>
     {% endfor %}
   </div>
+</div>
+{% endif %}
+
+{% if audit and audit.task_waterfall and audit.task_waterfall.turns %}
+<div class="card">
+  <div class="row-flex" style="margin-bottom:10px;">
+    <h2 class="card-title" style="margin:0;">Task Execution Waterfall</h2>
+    <span class="muted mono" style="font-size:11px;">
+      Wall {{ "%.1fs"|format(audit.task_waterfall.total_span_seconds) }} ·
+      Active {{ "%.1fs"|format(audit.task_waterfall.active_duration_seconds) }} ·
+      Overhead {{ "%.1fs"|format(audit.task_waterfall.overhead_seconds) }}
+    </span>
+    <div class="spacer"></div>
+    <div class="legend">
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>implement</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>review</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>fix</span>
+    </div>
+  </div>
+  <div class="wf-wrap">
+    {% set tw = audit.task_waterfall %}
+    <div class="wf-axis">
+      <span>Turn / Phase</span>
+      <div class="wf-axis-ticks">
+        <span>0s</span>
+        <span>{{ "%.1fs"|format(tw.total_span_seconds * 0.25) }}</span>
+        <span>{{ "%.1fs"|format(tw.total_span_seconds * 0.5) }}</span>
+        <span>{{ "%.1fs"|format(tw.total_span_seconds * 0.75) }}</span>
+        <span>{{ "%.1fs"|format(tw.total_span_seconds) }}</span>
+      </div>
+      <span style="text-align:right;">Duration / Tok</span>
+    </div>
+    {% for wt in tw.turns %}
+    <div class="wf-row" title="Turn #{{ wt.id }} ({{ wt.kind }} r{{ wt.round }}): +{{ wt.start_offset_seconds }}s → +{{ wt.end_offset_seconds }}s ({{ wt.duration_seconds }}s), {{ '{:,}'.format(wt.total_tokens) }} tok">
+      <div class="wf-meta">
+        <span class="mono">#{{ wt.id }}</span>
+        <span class="badge badge-provider">{{ wt.kind }} r{{ wt.round }}</span>
+        <span class="wf-detail">{{ wt.model_label }}</span>
+      </div>
+      <div class="wf-track">
+        <div class="wf-bar wf-bar-{{ wt.kind }}" style="left:{{ wt.pct_start }}%; width:{{ wt.pct_width }}%;"></div>
+      </div>
+      <div class="wf-val">{{ "%.1fs"|format(wt.duration_seconds) }} <span class="muted">· {{ "{:,}".format(wt.total_tokens) }}</span></div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+{% if audit and audit.diagnostics and turns %}
+{% set diag = audit.diagnostics %}
+{% set io = diag.io_breakdown %}
+{% set rw = diag.rework %}
+{% set bn = diag.bottlenecks %}
+<div class="card">
+  <h2 class="card-title">Bottlenecks &amp; Token I/O Diagnostics</h2>
+  <div class="grid-2">
+    <div>
+      <div class="muted mono" style="font-size:11px; margin-bottom:6px; text-transform:uppercase;">Execution Bottlenecks</div>
+      <div style="font-size:13px; margin-bottom:8px;">
+        Wall-clock <strong class="mono">{{ "%.1fs"|format(bn.wall_clock_seconds) }}</strong> ·
+        Active turns <strong class="mono">{{ "%.1fs"|format(bn.active_duration_seconds) }}</strong> ·
+        Gaps/overhead <strong class="mono">{{ "%.1fs"|format(bn.overhead_seconds) }}</strong>
+      </div>
+      {% if bn.slowest_turn %}
+        <div style="font-size:12px; margin-bottom:8px;">
+          Slowest turn: <span class="badge badge-provider">#{{ bn.slowest_turn.id }} {{ bn.slowest_turn.kind }} r{{ bn.slowest_turn.round }}</span>
+          <strong class="mono">{{ "%.1fs"|format(bn.slowest_turn.duration_seconds) }}</strong>
+          <span class="muted mono">({{ bn.slowest_turn.pct_duration }}% · {{ "{:,}".format(bn.slowest_turn.total_tokens) }} tok)</span>
+        </div>
+      {% endif %}
+      {% if bn.slowest_steps %}
+        <div class="muted" style="font-size:11px; margin-bottom:4px;">Top slowest steps:</div>
+        <ul style="margin:0; padding-left:18px; font-size:12px;">
+          {% for ss in bn.slowest_steps[:5] %}
+            <li style="margin-bottom:3px;">
+              <strong class="mono">{{ "%.2fs"|format(ss.duration_seconds) }}</strong>
+              <span class="badge badge-provider">{{ ss.tool_name or ss.step_type }}</span>
+              <span class="mono muted" title="{{ ss.label }}">{{ ss.label[:56] }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </div>
+
+    <div>
+      <div class="row-flex" style="margin-bottom:6px;">
+        <span class="muted mono" style="font-size:11px; text-transform:uppercase;">Token I/O Composition</span>
+        <div class="spacer"></div>
+        <span class="mono muted" style="font-size:11px;">Cache Hit {{ io.cache_hit_pct }}%</span>
+      </div>
+      <div class="stacked-bar" title="Input {{ io.pct_input }}% · Cache Read {{ io.pct_cache_read }}% · Output {{ io.pct_output }}% · Thinking {{ io.pct_thinking }}%">
+        <div class="stacked-seg" style="width:{{ io.pct_input }}%; background:var(--sky);"></div>
+        <div class="stacked-seg" style="width:{{ io.pct_cache_read }}%; background:var(--sage);"></div>
+        <div class="stacked-seg" style="width:{{ io.pct_output }}%; background:var(--lilac);"></div>
+        <div class="stacked-seg" style="width:{{ io.pct_thinking }}%; background:var(--apricot);"></div>
+      </div>
+      <div class="legend" style="margin-top:6px;">
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Uncached In {{ io.pct_input }}%</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>Cache Read {{ io.pct_cache_read }}%</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--lilac);"></span>Output {{ io.pct_output }}%</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Thinking {{ io.pct_thinking }}%</span>
+      </div>
+      <div class="grid-4" style="margin-top:12px;">
+        <div><div class="mono" style="font-size:16px; font-weight:700; color:var(--sage);">{{ io.cache_hit_pct }}%</div><div class="kpi-sub">Cache Hit</div></div>
+        <div><div class="mono" style="font-size:16px; font-weight:700; color:var(--apricot);">{{ rw.rework_pct }}%</div><div class="kpi-sub">Rework Tax ({{ "{:,}".format(rw.rework_tokens) }})</div></div>
+        <div><div class="mono" style="font-size:16px; font-weight:700; color:{% if diag.duplicate_tool_calls %}var(--danger){% else %}var(--text){% endif %};">{{ diag.duplicate_tool_calls | length }}</div><div class="kpi-sub">Duplicate Groups</div></div>
+        <div><div class="mono" style="font-size:16px; font-weight:700; color:var(--sky);">{{ io.thinking_share_of_output_pct }}%</div><div class="kpi-sub">Thinking / Output</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div style="margin-top:14px; border-top:1px solid var(--border); padding-top:10px;">
+    <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Optimization Findings</div>
+    {% if diag.recommendations %}
+      <ul style="margin:0; padding-left:18px; font-size:13px;">
+        {% for rec in diag.recommendations %}
+          <li style="margin-bottom:4px;">{{ rec }}</li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="muted" style="font-size:13px;">No major bottlenecks or token waste detected for this task.</div>
+    {% endif %}
+  </div>
+
+  {% if diag.duplicate_tool_calls or diag.input_spikes %}
+  <div class="grid-2" style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px;">
+    {% if diag.duplicate_tool_calls %}
+    <div>
+      <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Duplicate Tool Calls (Same Turn)</div>
+      <table style="font-size:12px;">
+        <thead><tr><th>Turn</th><th>Tool</th><th>Target / Command</th><th>Count</th><th>Wasted</th></tr></thead>
+        <tbody>
+          {% for d in diag.duplicate_tool_calls %}
+          <tr>
+            <td class="mono">#{{ d.turn_id }} {{ d.turn_kind }}</td>
+            <td class="mono"><span class="badge badge-provider">{{ d.tool_name }}</span></td>
+            <td class="mono muted" style="max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="{{ d.label }}">{{ d.label }}</td>
+            <td class="mono">{{ d.count }}&times;</td>
+            <td class="mono" style="color:var(--danger);">{{ "%.2fs"|format(d.wasted_duration_seconds) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% if diag.input_spikes %}
+    <div>
+      <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Large Input Spikes (Tool Context Growth)</div>
+      <table style="font-size:12px;">
+        <thead><tr><th>Turn / Step</th><th>Uncached In</th><th>Cache Read</th><th>Preceding Tools</th></tr></thead>
+        <tbody>
+          {% for sp in diag.input_spikes %}
+          <tr>
+            <td class="mono">#{{ sp.turn_id }} s{{ sp.step_index }}</td>
+            <td class="mono" style="color:var(--sky);">{{ "{:,}".format(sp.input_tokens) }}</td>
+            <td class="mono muted">{{ "{:,}".format(sp.cache_read_tokens) }}</td>
+            <td class="mono muted" style="max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+              {% for pt in sp.preceding_tools %}{{ pt.tool_name }}({{ pt.label[:28] }}){% if not loop.last %}, {% endif %}{% endfor %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
 </div>
 {% endif %}
 
@@ -174,38 +374,96 @@
               <summary class="mono muted" style="cursor:pointer; font-size:12px;">
                 Step Timeline ({{ turn.steps | length }} step{{ 's' if turn.steps | length != 1 else '' }})
               </summary>
-              <table style="margin-top:8px; font-size:12px;">
-                <thead>
-                  <tr>
-                    <th>Step</th>
-                    <th>Type / Tool</th>
-                    <th>Detail</th>
-                    <th>State</th>
-                    <th>Duration</th>
-                    <th>Input</th>
-                    <th>Output</th>
-                    <th>Thinking</th>
-                    <th>Cache</th>
-                    <th>Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {% for st in turn.steps %}
-                  <tr>
-                    <td class="mono">{{ st.step_index }}</td>
-                    <td class="mono"><span class="badge badge-provider">{{ st.tool_name or st.step_type }}</span></td>
-                    <td class="mono muted" style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="{{ st.label }}">{{ st.label }}</td>
-                    <td class="mono">{{ st.state }}</td>
-                    <td class="mono">{{ "%.2fs"|format(st.duration_seconds) }} <span class="muted">({{ st.pct_turn_duration }}%)</span></td>
-                    <td class="mono">{{ "{:,}".format(st.input_tokens) }}</td>
-                    <td class="mono">{{ "{:,}".format(st.output_tokens) }}</td>
-                    <td class="mono">{{ "{:,}".format(st.thinking_tokens) }}</td>
-                    <td class="mono">{{ "{:,}".format(st.cache_read_tokens) }}</td>
-                    <td class="mono"><strong>{{ "{:,}".format(st.total_tokens) }}</strong></td>
-                  </tr>
-                  {% endfor %}
-                </tbody>
-              </table>
+              <div class="wf-toolbar">
+                <div class="row-flex" style="gap:4px;">
+                  <button type="button" class="btn-sm btn-primary" data-wf-btn="{{ turn.id }}-both" onclick="setTurnView({{ turn.id }}, 'both')">Both</button>
+                  <button type="button" class="btn-sm" data-wf-btn="{{ turn.id }}-wf" onclick="setTurnView({{ turn.id }}, 'wf')">Waterfall</button>
+                  <button type="button" class="btn-sm" data-wf-btn="{{ turn.id }}-tbl" onclick="setTurnView({{ turn.id }}, 'tbl')">Table</button>
+                </div>
+                <label class="row-flex mono muted" style="gap:5px; font-size:11px; cursor:pointer;">
+                  <input type="checkbox" onchange="toggleSlowFilter({{ turn.id }}, this.checked)">
+                  Slow only (&ge;2s)
+                </label>
+                <span class="badge badge-provider" title="Waterfall timing source: exact=live stream offsets, reconstructed=recorded_at spread, estimated=sequential">{{ turn.waterfall_timing_mode }}</span>
+                {% if turn.parallelism_ratio > 1.1 %}
+                  <span class="badge badge-approved">{{ turn.parallelism_ratio }}&times; parallel</span>
+                {% endif %}
+                <div class="spacer"></div>
+                <div class="legend">
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>LLM</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Command</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>Read/Search</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--lilac);"></span>Edit</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:var(--danger);"></span>Error</span>
+                </div>
+              </div>
+
+              <div id="wf-panel-{{ turn.id }}" class="wf-wrap">
+                <div class="wf-axis">
+                  <span>Step / Tool</span>
+                  <div class="wf-axis-ticks">
+                    <span>0s</span>
+                    <span>{{ "%.1fs"|format(turn.waterfall_span_seconds * 0.25) }}</span>
+                    <span>{{ "%.1fs"|format(turn.waterfall_span_seconds * 0.5) }}</span>
+                    <span>{{ "%.1fs"|format(turn.waterfall_span_seconds * 0.75) }}</span>
+                    <span>{{ "%.1fs"|format(turn.waterfall_span_seconds) }}</span>
+                  </div>
+                  <span style="text-align:right;">Duration</span>
+                </div>
+                {% for st in turn.steps %}
+                <div class="wf-row {% if st.is_bottleneck %}wf-row-bottleneck{% endif %}" data-step-row="{{ turn.id }}" data-dur="{{ st.duration_seconds }}" title="Step {{ st.step_index }} ({{ st.tool_name or st.step_type }}): +{{ st.start_offset_seconds }}s → +{{ st.end_offset_seconds }}s ({{ st.duration_seconds }}s){% if st.total_tokens %} · {{ '{:,}'.format(st.total_tokens) }} tok{% endif %} — {{ st.label }}">
+                  <div class="wf-meta">
+                    <span class="mono muted" style="min-width:22px;">#{{ st.step_index }}</span>
+                    <span class="badge badge-provider">{{ st.tool_name or st.step_type }}</span>
+                    <span class="wf-detail">{{ st.label }}</span>
+                    {% if st.is_bottleneck %}<span class="badge badge-slow">SLOW</span>{% endif %}
+                    {% if st.is_duplicate %}<span class="badge badge-dup">DUP</span>{% endif %}
+                  </div>
+                  <div class="wf-track">
+                    <div class="wf-bar wf-bar-{{ st.category }}" style="left:{{ st.pct_start }}%; width:{{ st.pct_width }}%;"></div>
+                  </div>
+                  <div class="wf-val">
+                    {{ "%.2fs"|format(st.duration_seconds) }}
+                    {% if st.total_tokens > 0 %}<span class="muted">· {{ "{:,}".format(st.total_tokens) }}</span>{% endif %}
+                  </div>
+                </div>
+                {% endfor %}
+              </div>
+
+              <div id="tbl-panel-{{ turn.id }}" style="overflow-x:auto;">
+                <table style="margin-top:8px; font-size:12px;">
+                  <thead>
+                    <tr>
+                      <th>Step</th>
+                      <th>Type / Tool</th>
+                      <th>Detail</th>
+                      <th>State</th>
+                      <th>Duration</th>
+                      <th>Input</th>
+                      <th>Output</th>
+                      <th>Thinking</th>
+                      <th>Cache</th>
+                      <th>Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {% for st in turn.steps %}
+                    <tr data-step-row="{{ turn.id }}" data-dur="{{ st.duration_seconds }}">
+                      <td class="mono">{{ st.step_index }}</td>
+                      <td class="mono"><span class="badge badge-provider">{{ st.tool_name or st.step_type }}</span></td>
+                      <td class="mono muted" style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="{{ st.label }}">{{ st.label }}</td>
+                      <td class="mono">{{ st.state }}</td>
+                      <td class="mono">{{ "%.2fs"|format(st.duration_seconds) }} <span class="muted">({{ st.pct_turn_duration }}%)</span></td>
+                      <td class="mono">{{ "{:,}".format(st.input_tokens) }}</td>
+                      <td class="mono">{{ "{:,}".format(st.output_tokens) }}</td>
+                      <td class="mono">{{ "{:,}".format(st.thinking_tokens) }}</td>
+                      <td class="mono">{{ "{:,}".format(st.cache_read_tokens) }}</td>
+                      <td class="mono"><strong>{{ "{:,}".format(st.total_tokens) }}</strong></td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
             </details>
           </td>
         </tr>
@@ -235,6 +493,22 @@
     } catch (err) {
       showToast(err.message, true);
     }
+  }
+  function setTurnView(turnId, mode) {
+    const wf = document.getElementById(`wf-panel-${turnId}`);
+    const tbl = document.getElementById(`tbl-panel-${turnId}`);
+    if (wf) wf.classList.toggle('hidden', mode === 'tbl');
+    if (tbl) tbl.classList.toggle('hidden', mode === 'wf');
+    for (const m of ['both', 'wf', 'tbl']) {
+      const btn = document.querySelector(`[data-wf-btn="${turnId}-${m}"]`);
+      if (btn) btn.className = m === mode ? 'btn-sm btn-primary' : 'btn-sm';
+    }
+  }
+  function toggleSlowFilter(turnId, onlySlow) {
+    document.querySelectorAll(`[data-step-row="${turnId}"]`).forEach(el => {
+      const dur = Number(el.getAttribute('data-dur') || '0');
+      el.style.display = (onlySlow && dur < 2.0) ? 'none' : '';
+    });
   }
 </script>
 {% endblock %}

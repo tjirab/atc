@@ -41,6 +41,7 @@ STEP_EXPORT_FIELDS = [
     "label",
     "state",
     "duration_seconds",
+    "start_offset_seconds",
     "input_tokens",
     "output_tokens",
     "thinking_tokens",
@@ -269,6 +270,49 @@ def create_app(
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="atc-audit-{scope}.csv"'},
         )
+
+    @app.get("/api/audit/optimization-report")
+    async def get_optimization_report(
+        repo_id: str | None = None,
+        model: str | None = None,
+        days: str | None = "30",
+        task_id: str | None = None,
+        format: str = "markdown",
+    ) -> Response:
+        if format not in ("markdown", "json"):
+            raise HTTPException(status_code=400, detail="format must be 'markdown' or 'json'")
+
+        parsed_repo = _opt_int(repo_id)
+        parsed_days = _opt_int(days)
+        if parsed_days == 0:
+            parsed_days = None
+        parsed_task = _opt_int(task_id)
+        clean_model = model.strip() if model and model.strip() else None
+
+        report = db.build_optimization_report(
+            repo_id=parsed_repo,
+            model=clean_model,
+            days=parsed_days,
+            task_id=parsed_task,
+        )
+        if report is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+
+        if format == "json":
+            data = (
+                db.get_task_audit(parsed_task)
+                if parsed_task is not None
+                else db.get_analytics(repo_id=parsed_repo, model=clean_model, days=parsed_days)
+            )
+            return JSONResponse(
+                {
+                    "scope": "task" if parsed_task is not None else "analytics",
+                    "markdown": report,
+                    "data": data,
+                }
+            )
+
+        return Response(content=report, media_type="text/markdown; charset=utf-8")
 
     @app.get("/events")
     async def sse_events(request: Request) -> StreamingResponse:

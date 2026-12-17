@@ -144,6 +144,7 @@ class Database:
                     label TEXT NOT NULL DEFAULT '',
                     state TEXT NOT NULL DEFAULT 'DONE',
                     duration_seconds REAL NOT NULL DEFAULT 0.0,
+                    start_offset_seconds REAL,
                     input_tokens INTEGER NOT NULL DEFAULT 0,
                     output_tokens INTEGER NOT NULL DEFAULT 0,
                     thinking_tokens INTEGER NOT NULL DEFAULT 0,
@@ -184,6 +185,9 @@ class Database:
             ],
             "turns": [
                 ("agent_provider", "TEXT NOT NULL DEFAULT 'agy'"),
+            ],
+            "turn_steps": [
+                ("start_offset_seconds", "REAL"),
             ],
         }
         for table, cols in migrations.items():
@@ -716,6 +720,7 @@ class Database:
         label: str = "",
         state: str = "DONE",
         duration_seconds: float = 0.0,
+        start_offset_seconds: float | None = None,
         input_tokens: int = 0,
         output_tokens: int = 0,
         thinking_tokens: int = 0,
@@ -728,15 +733,18 @@ class Database:
                 """
                 INSERT INTO turn_steps (
                     turn_id, task_id, step_index, step_type, tool_name, label, state,
-                    duration_seconds, input_tokens, output_tokens, thinking_tokens,
-                    cache_read_tokens, total_tokens, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    duration_seconds, start_offset_seconds, input_tokens, output_tokens,
+                    thinking_tokens, cache_read_tokens, total_tokens, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(turn_id, step_index) DO UPDATE SET
                     step_type = excluded.step_type,
                     tool_name = excluded.tool_name,
                     label = excluded.label,
                     state = excluded.state,
                     duration_seconds = excluded.duration_seconds,
+                    start_offset_seconds = COALESCE(
+                        excluded.start_offset_seconds, turn_steps.start_offset_seconds
+                    ),
                     input_tokens = excluded.input_tokens,
                     output_tokens = excluded.output_tokens,
                     thinking_tokens = excluded.thinking_tokens,
@@ -753,6 +761,7 @@ class Database:
                     label,
                     state,
                     duration_seconds,
+                    start_offset_seconds,
                     input_tokens,
                     output_tokens,
                     thinking_tokens,
@@ -782,6 +791,518 @@ class Database:
     @staticmethod
     def _pct(part: float, total: float) -> float:
         return round((part / total) * 100.0, 1) if total > 0 else 0.0
+
+    @staticmethod
+    def _parse_iso_ts(ts: str | None) -> datetime | None:
+        if not ts:
+            return None
+        raw = str(ts).strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    @staticmethod
+    def _classify_step_category(step_type: str, tool_name: str, state: str) -> str:
+        if state.upper() in ("ERROR", "FAILED", "CANCELLED"):
+            return "error"
+        if step_type == "agent_response":
+            return "llm"
+        tl = tool_name.lower()
+        if tl in ("run_command", "bash", "shell", "execute"):
+            return "command"
+        read_keys = ("read", "view", "grep", "find", "list", "search", "glob", "outline")
+        if any(k in tl for k in read_keys):
+            return "read"
+        if any(k in tl for k in ("edit", "write", "replace", "patch", "create")):
+            return "edit"
+        return "other"
+
+    @classmethod
+    def _build_io_breakdown(
+        cls,
+        inp: int,
+        cache_read: int,
+        out: int,
+        thinking: int,
+        total_tokens: int,
+    ) -> dict[str, Any]:
+        context_total = inp + cache_read
+        io_volume = inp + cache_read + out + thinking
+        out_total = out + thinking
+        return {
+            "input_tokens": inp,
+            "cache_read_tokens": cache_read,
+            "output_tokens": out,
+            "thinking_tokens": thinking,
+            "total_tokens": total_tokens,
+            "total_context_tokens": context_total,
+            "cache_hit_pct": cls._pct(float(cache_read), float(context_total)),
+            "uncached_input_pct": cls._pct(float(inp), float(context_total)),
+            "thinking_share_of_output_pct": cls._pct(float(thinking), float(out_total)),
+            "pct_input": cls._pct(float(inp), float(io_volume)),
+            "pct_cache_read": cls._pct(float(cache_read), float(io_volume)),
+            "pct_output": cls._pct(float(out), float(io_volume)),
+            "pct_thinking": cls._pct(float(thinking), float(io_volume)),
+        }
+
+    def _build_turn_step_waterfall(
+        self, turn: dict[str, Any], steps: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Compute per-step waterfall offsets, categories, and bottleneck flags for a turn."""
+        turn_dur = float(turn.get("duration_seconds") or 0.0)
+        if not steps:
+            return [], {
+                "waterfall_span_seconds": round(turn_dur, 2),
+                "waterfall_timing_mode": "estimated",
+                "sum_step_duration_seconds": 0.0,
+                "parallelism_ratio": 1.0,
+            }
+
+        has_exact = any(
+            float(st.get("duration_seconds") or 0.0) > 0
+            and st.get("start_offset_seconds") is not None
+            for st in steps
+        )
+        turn_start_dt = self._parse_iso_ts(turn.get("started_at"))
+        rec_deltas: list[float | None] = []
+        for st in steps:
+            rec_dt = self._parse_iso_ts(st.get("recorded_at"))
+            if turn_start_dt and rec_dt:
+                rec_deltas.append(max(0.0, (rec_dt - turn_start_dt).total_seconds()))
+            else:
+                rec_deltas.append(None)
+
+        pos_deltas = [d for d in rec_deltas if d is not None and d > 0]
+        if has_exact:
+            timing_mode = "exact"
+        elif turn_dur > 0 and pos_deltas and max(pos_deltas) >= 1.5:
+            timing_mode = "reconstructed"
+        else:
+            timing_mode = "estimated"
+
+        offsets: list[tuple[float, float]] = []
+        cursor = 0.0
+        for idx, st in enumerate(steps):
+            dur = max(0.0, float(st.get("duration_seconds") or 0.0))
+            if timing_mode == "exact" and st.get("start_offset_seconds") is not None:
+                start_off = max(0.0, float(st["start_offset_seconds"]))
+                end_off = start_off + dur
+            elif timing_mode == "reconstructed" and rec_deltas[idx] is not None:
+                end_off = max(dur, float(rec_deltas[idx]))
+                start_off = max(0.0, end_off - dur)
+            else:
+                start_off = cursor
+                end_off = start_off + dur
+            cursor = max(cursor, end_off)
+            offsets.append((round(start_off, 3), round(end_off, 3)))
+
+        max_end = max((end for _, end in offsets), default=0.0)
+        span_seconds = max(turn_dur, max_end)
+        sum_step_dur = sum(max(0.0, float(st.get("duration_seconds") or 0.0)) for st in steps)
+        parallelism = round(sum_step_dur / span_seconds, 2) if span_seconds > 0 else 1.0
+
+        # Flag up to top 3 bottleneck steps per turn.
+        ranked = sorted(
+            range(len(steps)),
+            key=lambda i: float(steps[i].get("duration_seconds") or 0.0),
+            reverse=True,
+        )
+        bottleneck_indices: set[int] = set()
+        for idx in ranked[:3]:
+            dur = float(steps[idx].get("duration_seconds") or 0.0)
+            pct_turn = float(steps[idx].get("pct_turn_duration") or 0.0)
+            if dur >= 3.0 and (pct_turn >= 12.0 or dur >= 5.0):
+                bottleneck_indices.add(idx)
+
+        enriched_steps: list[dict[str, Any]] = []
+        for idx, st in enumerate(steps):
+            dur = max(0.0, float(st.get("duration_seconds") or 0.0))
+            start_off, end_off = offsets[idx]
+            if span_seconds > 0:
+                pct_start = round((start_off / span_seconds) * 100.0, 2)
+                pct_width = round((dur / span_seconds) * 100.0, 2)
+                if pct_start + pct_width > 100.0:
+                    pct_width = round(max(0.0, 100.0 - pct_start), 2)
+            else:
+                pct_start = 0.0
+                pct_width = 0.0
+            enriched_steps.append(
+                {
+                    **st,
+                    "start_offset_seconds": round(start_off, 2),
+                    "end_offset_seconds": round(end_off, 2),
+                    "pct_start": pct_start,
+                    "pct_width": pct_width,
+                    "category": self._classify_step_category(
+                        str(st.get("step_type") or ""),
+                        str(st.get("tool_name") or ""),
+                        str(st.get("state") or ""),
+                    ),
+                    "is_bottleneck": idx in bottleneck_indices,
+                    "is_duplicate": False,
+                }
+            )
+
+        return enriched_steps, {
+            "waterfall_span_seconds": round(span_seconds, 2),
+            "waterfall_timing_mode": timing_mode,
+            "sum_step_duration_seconds": round(sum_step_dur, 2),
+            "parallelism_ratio": parallelism,
+        }
+
+    def _build_task_waterfall(
+        self, task: dict[str, Any], enriched_turns: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Compute turn-level Gantt offsets across a task's full lifecycle."""
+        if not enriched_turns:
+            return {
+                "total_span_seconds": 0.0,
+                "active_duration_seconds": 0.0,
+                "overhead_seconds": 0.0,
+                "turns": [],
+            }
+
+        t0 = self._parse_iso_ts(task.get("started_at")) or self._parse_iso_ts(
+            enriched_turns[0].get("started_at")
+        )
+        start_dts = [self._parse_iso_ts(t.get("started_at")) for t in enriched_turns]
+        valid_starts = [dt for dt in start_dts if dt is not None]
+        spread = (
+            (max(valid_starts) - min(valid_starts)).total_seconds()
+            if len(valid_starts) >= 2
+            else 0.0
+        )
+        active_duration = sum(
+            max(0.0, float(t.get("duration_seconds") or 0.0)) for t in enriched_turns
+        )
+        use_timestamps = (
+            t0 is not None and len(valid_starts) == len(enriched_turns) and spread >= 1.0
+        )
+
+        raw_turns: list[tuple[float, float]] = []
+        cursor = 0.0
+        for idx, turn in enumerate(enriched_turns):
+            dur = max(0.0, float(turn.get("duration_seconds") or 0.0))
+            if use_timestamps and t0 is not None and start_dts[idx] is not None:
+                start_off = max(0.0, (start_dts[idx] - t0).total_seconds())
+                fin_dt = self._parse_iso_ts(turn.get("finished_at"))
+                wall_dur = (
+                    max(dur, (fin_dt - start_dts[idx]).total_seconds())
+                    if fin_dt is not None
+                    else dur
+                )
+                end_off = start_off + wall_dur
+            else:
+                start_off = cursor
+                end_off = start_off + dur
+            cursor = max(cursor, end_off)
+            raw_turns.append((round(start_off, 2), round(end_off, 2)))
+
+        total_span = max(active_duration, max((e for _, e in raw_turns), default=0.0))
+        wf_turns: list[dict[str, Any]] = []
+        for idx, turn in enumerate(enriched_turns):
+            start_off, end_off = raw_turns[idx]
+            span_dur = max(0.0, end_off - start_off)
+            if total_span > 0:
+                pct_start = round((start_off / total_span) * 100.0, 2)
+                pct_width = round((span_dur / total_span) * 100.0, 2)
+                if pct_start + pct_width > 100.0:
+                    pct_width = round(max(0.0, 100.0 - pct_start), 2)
+            else:
+                pct_start = 0.0
+                pct_width = 0.0
+            wf_turns.append(
+                {
+                    "id": int(turn["id"]),
+                    "kind": str(turn.get("kind") or "other"),
+                    "round": int(turn.get("round") or 1),
+                    "model_label": str(turn.get("model_label") or ""),
+                    "status": str(turn.get("status") or ""),
+                    "duration_seconds": round(float(turn.get("duration_seconds") or 0.0), 2),
+                    "total_tokens": int(turn.get("total_tokens") or 0),
+                    "start_offset_seconds": start_off,
+                    "end_offset_seconds": end_off,
+                    "pct_start": pct_start,
+                    "pct_width": pct_width,
+                }
+            )
+
+        return {
+            "total_span_seconds": round(total_span, 2),
+            "active_duration_seconds": round(active_duration, 2),
+            "overhead_seconds": round(max(0.0, total_span - active_duration), 2),
+            "turns": wf_turns,
+        }
+
+    def _build_task_diagnostics(
+        self,
+        task: dict[str, Any],
+        enriched_turns: list[dict[str, Any]],
+        task_waterfall: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Compute token I/O health, rework tax, duplicate calls, input spikes, and findings."""
+        inp = int(task.get("input_tokens") or 0)
+        out = int(task.get("output_tokens") or 0)
+        thinking = int(task.get("thinking_tokens") or 0)
+        cache_read = int(task.get("cache_read_tokens") or 0)
+        total_tokens = int(task.get("total_tokens") or 0)
+        io_breakdown = self._build_io_breakdown(inp, cache_read, out, thinking, total_tokens)
+
+        first_pass_tokens = sum(
+            int(t.get("total_tokens") or 0)
+            for t in enriched_turns
+            if t.get("kind") == "implement"
+            or (t.get("kind") == "review" and int(t.get("round") or 1) == 1)
+        )
+        rework_tokens = sum(
+            int(t.get("total_tokens") or 0)
+            for t in enriched_turns
+            if t.get("kind") == "fix"
+            or (t.get("kind") == "review" and int(t.get("round") or 1) > 1)
+        )
+        rework = {
+            "first_pass_tokens": first_pass_tokens,
+            "rework_tokens": rework_tokens,
+            "rework_pct": self._pct(float(rework_tokens), float(first_pass_tokens + rework_tokens)),
+            "rounds_used": int(task.get("round") or 1),
+        }
+
+        duplicate_tool_calls: list[dict[str, Any]] = []
+        input_spikes_all: list[dict[str, Any]] = []
+        all_steps: list[dict[str, Any]] = []
+
+        for turn in enriched_turns:
+            tid = int(turn["id"])
+            tkind = str(turn.get("kind") or "")
+            tround = int(turn.get("round") or 1)
+            tsteps = turn.get("steps") or []
+
+            # Duplicate tool-call detection within the same turn.
+            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for st in tsteps:
+                tname = str(st.get("tool_name") or "")
+                lbl = str(st.get("label") or "")
+                if tname and lbl:
+                    groups.setdefault((tname, lbl), []).append(st)
+            for (tname, lbl), grp in groups.items():
+                if len(grp) >= 2:
+                    for dup_step in grp[1:]:
+                        dup_step["is_duplicate"] = True
+                    wasted = round(
+                        sum(float(s.get("duration_seconds") or 0.0) for s in grp[1:]), 2
+                    )
+                    duplicate_tool_calls.append(
+                        {
+                            "turn_id": tid,
+                            "turn_kind": tkind,
+                            "round": tround,
+                            "tool_name": tname,
+                            "label": lbl,
+                            "count": len(grp),
+                            "wasted_duration_seconds": wasted,
+                        }
+                    )
+
+            # Input-spike attribution: map each subsequent LLM turn back to preceding tools.
+            preceding_tools: list[dict[str, Any]] = []
+            llm_seen = 0
+            for st in tsteps:
+                all_steps.append(
+                    {
+                        "turn_id": tid,
+                        "turn_kind": tkind,
+                        "round": tround,
+                        "step_index": int(st.get("step_index") or 0),
+                        "step_type": str(st.get("step_type") or ""),
+                        "tool_name": str(st.get("tool_name") or ""),
+                        "label": str(st.get("label") or ""),
+                        "duration_seconds": round(float(st.get("duration_seconds") or 0.0), 2),
+                        "total_tokens": int(st.get("total_tokens") or 0),
+                    }
+                )
+                if st.get("step_type") == "agent_response":
+                    llm_seen += 1
+                    st_inp = int(st.get("input_tokens") or 0)
+                    if llm_seen > 1 and preceding_tools and st_inp > 0:
+                        input_spikes_all.append(
+                            {
+                                "turn_id": tid,
+                                "turn_kind": tkind,
+                                "round": tround,
+                                "step_index": int(st.get("step_index") or 0),
+                                "input_tokens": st_inp,
+                                "cache_read_tokens": int(st.get("cache_read_tokens") or 0),
+                                "preceding_tools": list(preceding_tools),
+                            }
+                        )
+                    preceding_tools = []
+                elif st.get("tool_name"):
+                    preceding_tools.append(
+                        {
+                            "step_index": int(st.get("step_index") or 0),
+                            "tool_name": str(st.get("tool_name") or ""),
+                            "label": str(st.get("label") or ""),
+                            "duration_seconds": round(float(st.get("duration_seconds") or 0.0), 2),
+                        }
+                    )
+
+        duplicate_tool_calls.sort(
+            key=lambda d: (d["wasted_duration_seconds"], d["count"]), reverse=True
+        )
+        large_spikes = [s for s in input_spikes_all if s["input_tokens"] >= 3000]
+        spikes_selected = large_spikes if large_spikes else input_spikes_all
+        spikes_selected.sort(key=lambda s: s["input_tokens"], reverse=True)
+        input_spikes = spikes_selected[:8]
+
+        slowest_turn = None
+        if enriched_turns:
+            top_t = max(enriched_turns, key=lambda t: float(t.get("duration_seconds") or 0.0))
+            slowest_turn = {
+                "id": int(top_t["id"]),
+                "kind": str(top_t.get("kind") or ""),
+                "round": int(top_t.get("round") or 1),
+                "duration_seconds": round(float(top_t.get("duration_seconds") or 0.0), 2),
+                "pct_duration": float(top_t.get("pct_duration") or 0.0),
+                "total_tokens": int(top_t.get("total_tokens") or 0),
+            }
+
+        slowest_steps = sorted(
+            all_steps,
+            key=lambda s: (s["duration_seconds"], s["total_tokens"]),
+            reverse=True,
+        )[:5]
+
+        bottlenecks = {
+            "slowest_turn": slowest_turn,
+            "slowest_steps": slowest_steps,
+            "wall_clock_seconds": task_waterfall["total_span_seconds"],
+            "active_duration_seconds": task_waterfall["active_duration_seconds"],
+            "overhead_seconds": task_waterfall["overhead_seconds"],
+        }
+
+        recommendations: list[str] = []
+        if duplicate_tool_calls:
+            extra_calls = sum(d["count"] - 1 for d in duplicate_tool_calls)
+            wasted_s = round(sum(d["wasted_duration_seconds"] for d in duplicate_tool_calls), 1)
+            top_dup = duplicate_tool_calls[0]
+            recommendations.append(
+                f"Eliminate {extra_calls} duplicate tool call(s) within turns "
+                f"(e.g. {top_dup['tool_name']} `{top_dup['label'][:60]}`), "
+                f"saving ~{wasted_s}s and avoiding redundant context re-ingestion."
+            )
+        if rework["rework_pct"] >= 25.0:
+            recommendations.append(
+                f"Rework tax is {rework['rework_pct']}% ({rework['rework_tokens']:,} tokens in "
+                "fix / multi-round review turns). Tighten worker pre-PR checks so PRs pass round 1."
+            )
+        if total_tokens >= 10000 and io_breakdown["cache_hit_pct"] < 40.0:
+            recommendations.append(
+                f"Cache hit rate is {io_breakdown['cache_hit_pct']}%. Keep system/skill prompts "
+                "stable and avoid mid-turn context resets."
+            )
+        if thinking >= 2000 and io_breakdown["thinking_share_of_output_pct"] >= 60.0:
+            recommendations.append(
+                f"Thinking accounts for {io_breakdown['thinking_share_of_output_pct']}% of "
+                f"generated output ({thinking:,} tok). Consider lowering effort on routine tasks."
+            )
+        if input_spikes and input_spikes[0]["input_tokens"] >= 10000:
+            top_sp = input_spikes[0]
+            tools_str = ", ".join(
+                f"{t['tool_name']}({t['label'][:36]})" for t in top_sp["preceding_tools"][:3]
+            )
+            recommendations.append(
+                f"Large uncached input spike ({top_sp['input_tokens']:,} tok at step "
+                f"{top_sp['step_index']}) after {tools_str}. Bound command output or read "
+                "targeted line ranges."
+            )
+        slow_tools = [
+            s
+            for s in slowest_steps
+            if s["step_type"] != "agent_response" and s["duration_seconds"] >= 30.0
+        ]
+        if slow_tools:
+            st0 = slow_tools[0]
+            recommendations.append(
+                f"Slow tool step ({st0['tool_name']}: {st0['duration_seconds']:.1f}s on "
+                f"`{st0['label'][:60]}`). Run targeted checks while iterating and full suite once."
+            )
+
+        return {
+            "io_breakdown": io_breakdown,
+            "rework": rework,
+            "duplicate_tool_calls": duplicate_tool_calls,
+            "input_spikes": input_spikes,
+            "bottlenecks": bottlenecks,
+            "recommendations": recommendations,
+        }
+
+    @staticmethod
+    def _aggregate_duplicate_tool_rows(
+        rows: list[sqlite3.Row],
+    ) -> tuple[int, float, list[dict[str, Any]]]:
+        """Aggregate same-turn repeated `(tool_name, label)` rows across analytics turns."""
+        by_turn_key: dict[tuple[int, str, str], list[float]] = {}
+        for r in rows:
+            key = (int(r["turn_id"]), str(r["tool_name"]), str(r["label"]))
+            by_turn_key.setdefault(key, []).append(float(r["duration_seconds"] or 0.0))
+
+        extra_total = 0
+        wasted_total = 0.0
+        agg: dict[tuple[str, str], dict[str, Any]] = {}
+        for (_turn_id, tname, lbl), durs in by_turn_key.items():
+            if len(durs) < 2:
+                continue
+            extra = len(durs) - 1
+            wasted = sum(durs[1:])
+            extra_total += extra
+            wasted_total += wasted
+            entry = agg.setdefault(
+                (tname, lbl),
+                {
+                    "tool_name": tname,
+                    "label": lbl,
+                    "extra_calls": 0,
+                    "affected_turns": 0,
+                    "wasted_duration_seconds": 0.0,
+                },
+            )
+            entry["extra_calls"] += extra
+            entry["affected_turns"] += 1
+            entry["wasted_duration_seconds"] += wasted
+
+        top = sorted(
+            [
+                {
+                    **item,
+                    "wasted_duration_seconds": round(item["wasted_duration_seconds"], 2),
+                }
+                for item in agg.values()
+            ],
+            key=lambda x: (x["wasted_duration_seconds"], x["extra_calls"]),
+            reverse=True,
+        )[:8]
+        return extra_total, round(wasted_total, 2), top
+
+    @staticmethod
+    def _serialize_task_summary_row(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "task_id": int(r["task_id"]),
+            "repo_name": str(r["repo_name"]),
+            "issue_number": int(r["issue_number"]),
+            "issue_title": str(r["issue_title"]),
+            "status": str(r["status"]),
+            "round": int(r["round"]),
+            "started_at": str(r["started_at"]),
+            "total_tokens": int(r["total_tokens"]),
+            "thinking_tokens": int(r["thinking_tokens"]),
+            "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
+        }
 
     def _analytics_where(
         self,
@@ -836,12 +1357,14 @@ class Database:
                 st["pct_turn_tokens"] = self._pct(float(st.get("total_tokens") or 0), float(t_tok))
                 st["pct_turn_duration"] = self._pct(float(st.get("duration_seconds") or 0), t_dur)
 
+            wf_steps, wf_meta = self._build_turn_step_waterfall(turn, t_steps)
             enriched = {
                 **turn,
                 "model_label": model_label,
-                "steps": t_steps,
+                "steps": wf_steps,
                 "pct_tokens": self._pct(float(t_tok), float(total_tokens)),
                 "pct_duration": self._pct(t_dur, total_duration),
+                **wf_meta,
             }
             enriched_turns.append(enriched)
 
@@ -883,6 +1406,7 @@ class Database:
         for st in steps:
             stype = str(st.get("step_type") or "")
             tname = str(st.get("tool_name") or "")
+            dur = float(st.get("duration_seconds") or 0.0)
             key = (stype, tname)
             sb = step_acc.setdefault(
                 key,
@@ -894,18 +1418,26 @@ class Database:
                     "total_tokens": 0,
                     "thinking_tokens": 0,
                     "total_duration_seconds": 0.0,
+                    "max_duration_seconds": 0.0,
                 },
             )
             sb["step_count"] += 1
             sb["total_tokens"] += int(st.get("total_tokens") or 0)
             sb["thinking_tokens"] += int(st.get("thinking_tokens") or 0)
-            sb["total_duration_seconds"] += float(st.get("duration_seconds") or 0.0)
+            sb["total_duration_seconds"] += dur
+            sb["max_duration_seconds"] = max(sb["max_duration_seconds"], dur)
 
         by_step_type = sorted(
             [
                 {
                     **sb,
                     "total_duration_seconds": round(sb["total_duration_seconds"], 2),
+                    "avg_duration_seconds": round(
+                        sb["total_duration_seconds"] / sb["step_count"], 2
+                    )
+                    if sb["step_count"] > 0
+                    else 0.0,
+                    "max_duration_seconds": round(sb["max_duration_seconds"], 2),
                     "pct_tokens": self._pct(float(sb["total_tokens"]), float(step_total_tok)),
                     "pct_duration": self._pct(sb["total_duration_seconds"], step_total_dur),
                 }
@@ -915,11 +1447,16 @@ class Database:
             reverse=True,
         )
 
+        task_waterfall = self._build_task_waterfall(task, enriched_turns)
+        diagnostics = self._build_task_diagnostics(task, enriched_turns, task_waterfall)
+
         return {
             "task": task,
             "turns": enriched_turns,
             "by_phase": by_phase,
             "by_step_type": by_step_type,
+            "task_waterfall": task_waterfall,
+            "diagnostics": diagnostics,
         }
 
     def get_analytics(
@@ -947,12 +1484,31 @@ class Database:
                 SELECT
                     COUNT(DISTINCT t.id) AS total_tasks,
                     COUNT(DISTINCT CASE WHEN t.status = 'approved' THEN t.id END) AS approved_count,
+                    COUNT(
+                        DISTINCT CASE WHEN t.status = 'approved' AND t.round = 1 THEN t.id END
+                    ) AS first_pass_approved_count,
                     COUNT(tu.id) AS total_turns,
                     COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
                     COALESCE(SUM(tu.output_tokens), 0) AS output_tokens,
                     COALESCE(SUM(tu.thinking_tokens), 0) AS thinking_tokens,
                     COALESCE(SUM(tu.cache_read_tokens), 0) AS cache_read_tokens,
                     COALESCE(SUM(tu.total_tokens), 0) AS total_tokens,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN tu.kind = 'implement'
+                                OR (tu.kind = 'review' AND tu.round = 1)
+                            THEN tu.total_tokens ELSE 0 END
+                        ),
+                        0
+                    ) AS first_pass_tokens,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN tu.kind = 'fix'
+                                OR (tu.kind = 'review' AND tu.round > 1)
+                            THEN tu.total_tokens ELSE 0 END
+                        ),
+                        0
+                    ) AS rework_tokens,
                     COALESCE(SUM(tu.duration_seconds), 0.0) AS total_duration_seconds
                 FROM turns tu
                 JOIN tasks t ON t.id = tu.task_id
@@ -1102,6 +1658,51 @@ class Database:
                 params,
             ).fetchall()
 
+            slowest_task_rows = conn.execute(
+                f"""
+                SELECT
+                    t.id AS task_id,
+                    r.name AS repo_name,
+                    t.issue_number AS issue_number,
+                    t.issue_title AS issue_title,
+                    t.status AS status,
+                    t.round AS round,
+                    t.started_at AS started_at,
+                    COALESCE(SUM(tu.total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(tu.thinking_tokens), 0) AS thinking_tokens,
+                    COALESCE(SUM(tu.duration_seconds), 0.0) AS total_duration_seconds
+                FROM turns tu
+                JOIN tasks t ON t.id = tu.task_id
+                JOIN repos r ON r.id = t.repo_id
+                {where_sql}
+                GROUP BY t.id
+                ORDER BY total_duration_seconds DESC, total_tokens DESC
+                LIMIT 15
+                """,
+                params,
+            ).fetchall()
+
+            tool_step_where = (
+                f"{where_sql} AND ts.tool_name != '' AND ts.label != ''"
+                if where_sql
+                else "WHERE ts.tool_name != '' AND ts.label != ''"
+            )
+            tool_step_rows = conn.execute(
+                f"""
+                SELECT
+                    ts.turn_id AS turn_id,
+                    ts.tool_name AS tool_name,
+                    ts.label AS label,
+                    ts.duration_seconds AS duration_seconds
+                FROM turn_steps ts
+                JOIN turns tu ON tu.id = ts.turn_id
+                JOIN tasks t ON t.id = ts.task_id
+                {tool_step_where}
+                ORDER BY ts.turn_id ASC, ts.step_index ASC
+                """,
+                params,
+            ).fetchall()
+
             slowest_step_rows = conn.execute(
                 f"""
                 SELECT
@@ -1132,11 +1733,21 @@ class Database:
             ).fetchall()
 
         total_tasks = int(summary_row["total_tasks"] or 0)
+        approved_count = int(summary_row["approved_count"] or 0)
+        first_pass_approved = int(summary_row["first_pass_approved_count"] or 0)
         total_tokens = int(summary_row["total_tokens"] or 0)
         total_duration = float(summary_row["total_duration_seconds"] or 0.0)
         inp = int(summary_row["input_tokens"] or 0)
+        out = int(summary_row["output_tokens"] or 0)
+        thinking = int(summary_row["thinking_tokens"] or 0)
         cache_read = int(summary_row["cache_read_tokens"] or 0)
-        cache_denom = inp + cache_read
+        first_pass_tokens = int(summary_row["first_pass_tokens"] or 0)
+        rework_tokens = int(summary_row["rework_tokens"] or 0)
+
+        io_breakdown = self._build_io_breakdown(inp, cache_read, out, thinking, total_tokens)
+        dup_count, dup_wasted, top_repeated_tools = self._aggregate_duplicate_tool_rows(
+            tool_step_rows
+        )
 
         step_sum_tok = sum(int(r["total_tokens"] or 0) for r in step_type_rows)
         step_sum_dur = sum(float(r["total_duration_seconds"] or 0.0) for r in step_type_rows)
@@ -1146,22 +1757,38 @@ class Database:
             "available_models": [str(r["model_label"]) for r in model_rows],
             "summary": {
                 "total_tasks": total_tasks,
-                "approved_count": int(summary_row["approved_count"] or 0),
+                "approved_count": approved_count,
                 "total_turns": int(summary_row["total_turns"] or 0),
                 "total_steps": int(step_count_row["total_steps"] or 0),
                 "input_tokens": inp,
-                "output_tokens": int(summary_row["output_tokens"] or 0),
-                "thinking_tokens": int(summary_row["thinking_tokens"] or 0),
+                "output_tokens": out,
+                "thinking_tokens": thinking,
                 "cache_read_tokens": cache_read,
                 "total_tokens": total_tokens,
-                "cache_hit_pct": round((cache_read / cache_denom) * 100.0, 1)
-                if cache_denom > 0
-                else 0.0,
+                "cache_hit_pct": io_breakdown["cache_hit_pct"],
                 "total_duration_seconds": round(total_duration, 1),
                 "avg_task_tokens": round(total_tokens / total_tasks) if total_tasks > 0 else 0,
                 "avg_task_duration_seconds": round(total_duration / total_tasks, 1)
                 if total_tasks > 0
                 else 0.0,
+            },
+            "token_io": {
+                "pct_input": io_breakdown["pct_input"],
+                "pct_cache_read": io_breakdown["pct_cache_read"],
+                "pct_output": io_breakdown["pct_output"],
+                "pct_thinking": io_breakdown["pct_thinking"],
+                "thinking_share_of_output_pct": io_breakdown["thinking_share_of_output_pct"],
+                "first_pass_tokens": first_pass_tokens,
+                "rework_tokens": rework_tokens,
+                "rework_pct": self._pct(
+                    float(rework_tokens), float(first_pass_tokens + rework_tokens)
+                ),
+                "first_pass_approval_rate_pct": self._pct(
+                    float(first_pass_approved), float(approved_count)
+                ),
+                "duplicate_tool_call_count": dup_count,
+                "duplicate_tool_wasted_seconds": dup_wasted,
+                "top_repeated_tools": top_repeated_tools,
             },
             "by_phase": [
                 {
@@ -1271,19 +1898,10 @@ class Database:
                 for r in over_time_rows
             ],
             "heaviest_tasks": [
-                {
-                    "task_id": int(r["task_id"]),
-                    "repo_name": str(r["repo_name"]),
-                    "issue_number": int(r["issue_number"]),
-                    "issue_title": str(r["issue_title"]),
-                    "status": str(r["status"]),
-                    "round": int(r["round"]),
-                    "started_at": str(r["started_at"]),
-                    "total_tokens": int(r["total_tokens"]),
-                    "thinking_tokens": int(r["thinking_tokens"]),
-                    "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
-                }
-                for r in heaviest_task_rows
+                self._serialize_task_summary_row(r) for r in heaviest_task_rows
+            ],
+            "slowest_tasks": [
+                self._serialize_task_summary_row(r) for r in slowest_task_rows
             ],
             "slowest_steps": [
                 {
@@ -1375,6 +1993,7 @@ class Database:
                     ts.label AS label,
                     ts.state AS state,
                     ts.duration_seconds AS duration_seconds,
+                    ts.start_offset_seconds AS start_offset_seconds,
                     ts.input_tokens AS input_tokens,
                     ts.output_tokens AS output_tokens,
                     ts.thinking_tokens AS thinking_tokens,
@@ -1391,6 +2010,157 @@ class Database:
                 params,
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def build_optimization_report(
+        self,
+        *,
+        repo_id: int | None = None,
+        model: str | None = None,
+        days: int | None = 30,
+        task_id: int | None = None,
+    ) -> str | None:
+        """Render a concise Markdown optimization brief for a single task or analytics window."""
+        if task_id is not None:
+            audit = self.get_task_audit(task_id)
+            if not audit:
+                return None
+            return self._format_task_optimization_report(audit)
+        analytics = self.get_analytics(repo_id=repo_id, model=model, days=days)
+        return self._format_analytics_optimization_report(analytics)
+
+    @staticmethod
+    def _format_task_optimization_report(audit: dict[str, Any]) -> str:
+        task = audit["task"]
+        diag = audit["diagnostics"]
+        io = diag["io_breakdown"]
+        rework = diag["rework"]
+        bn = diag["bottlenecks"]
+
+        lines: list[str] = [
+            f"# ATC Task Optimization Brief — Task #{task['id']} "
+            f"({task['repo_name']}#{task['issue_number']})",
+            f"- **Title**: {task.get('issue_title') or '-'}",
+            f"- **Status**: `{task['status']}` · **Rounds**: {rework['rounds_used']} / "
+            f"{task.get('max_rounds', 3)} · **Model**: "
+            f"{audit['turns'][0]['model_label'] if audit['turns'] else 'n/a'}",
+            "",
+            "## Token I/O & Rework",
+            f"- **Total Tokens**: {io['total_tokens']:,} "
+            f"(Input {io['input_tokens']:,} · Output {io['output_tokens']:,} · "
+            f"Thinking {io['thinking_tokens']:,} · Cache Read {io['cache_read_tokens']:,})",
+            f"- **Cache Hit %**: {io['cache_hit_pct']}% · "
+            f"**Thinking Share of Output**: {io['thinking_share_of_output_pct']}%",
+            f"- **Rework Tax**: {rework['rework_pct']}% ({rework['rework_tokens']:,} tokens in "
+            f"fix / extra-review turns vs {rework['first_pass_tokens']:,} first-pass)",
+            "",
+            "## Execution Bottlenecks",
+            f"- **Wall-Clock Span**: {bn['wall_clock_seconds']:.1f}s "
+            f"(Active turns: {bn['active_duration_seconds']:.1f}s · "
+            f"Overhead/gaps: {bn['overhead_seconds']:.1f}s)",
+        ]
+        if bn.get("slowest_turn"):
+            st = bn["slowest_turn"]
+            lines.append(
+                f"- **Slowest Turn**: #{st['id']} `{st['kind']}` r{st['round']} — "
+                f"{st['duration_seconds']:.1f}s ({st['pct_duration']}% of task), "
+                f"{st['total_tokens']:,} tok"
+            )
+        if bn.get("slowest_steps"):
+            lines.append("- **Slowest Steps**:")
+            for s in bn["slowest_steps"]:
+                kind = s["tool_name"] or s["step_type"]
+                lines.append(
+                    f"  - Turn #{s['turn_id']} (`{s['turn_kind']}` r{s['round']}) "
+                    f"step {s['step_index']} `{kind}`: {s['duration_seconds']:.2f}s "
+                    f"({s['total_tokens']:,} tok) — `{s['label'][:90]}`"
+                )
+        if diag["duplicate_tool_calls"]:
+            lines.extend(["", "## Duplicate Tool Calls (Same Turn)"])
+            for d in diag["duplicate_tool_calls"][:10]:
+                lines.append(
+                    f"- Turn #{d['turn_id']} (`{d['turn_kind']}` r{d['round']}): "
+                    f"`{d['tool_name']}` ×{d['count']} (~{d['wasted_duration_seconds']:.2f}s "
+                    f"wasted) — `{d['label'][:80]}`"
+                )
+        if diag["input_spikes"]:
+            lines.extend(["", "## Large Input Spikes"])
+            for sp in diag["input_spikes"][:6]:
+                tools = ", ".join(
+                    f"{t['tool_name']}({t['label'][:35]})" for t in sp["preceding_tools"][:4]
+                )
+                lines.append(
+                    f"- Turn #{sp['turn_id']} step {sp['step_index']}: "
+                    f"{sp['input_tokens']:,} uncached input tok "
+                    f"(cache read {sp['cache_read_tokens']:,}) after: {tools}"
+                )
+        if diag["recommendations"]:
+            lines.extend(["", "## Findings & Next Actions"])
+            for rec in diag["recommendations"]:
+                lines.append(f"- {rec}")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _format_analytics_optimization_report(analytics: dict[str, Any]) -> str:
+        f = analytics["filters"]
+        s = analytics["summary"]
+        io = analytics["token_io"]
+        days_label = f"last {f['days']}d" if f["days"] else "all time"
+        lines: list[str] = [
+            f"# ATC Token I/O & Bottleneck Optimization Brief ({days_label})",
+            f"- **Filters**: repo_id={f['repo_id'] or 'all'}, model={f['model'] or 'all'}",
+            f"- **Tasks**: {s['total_tasks']} ({s['approved_count']} approved · "
+            f"{io['first_pass_approval_rate_pct']}% first-pass approval) · "
+            f"{s['total_turns']} turns · {s['total_steps']} steps",
+            f"- **Spend & Time**: {s['total_tokens']:,} total tok "
+            f"(avg {s['avg_task_tokens']:,}/task) · {s['total_duration_seconds']:.1f}s "
+            f"(avg {s['avg_task_duration_seconds']:.1f}s/task)",
+            "",
+            "## Token I/O Health",
+            f"- **Composition**: Input {io['pct_input']}% ({s['input_tokens']:,}) · "
+            f"Cache Read {io['pct_cache_read']}% ({s['cache_read_tokens']:,}) · "
+            f"Output {io['pct_output']}% ({s['output_tokens']:,}) · "
+            f"Thinking {io['pct_thinking']}% ({s['thinking_tokens']:,})",
+            f"- **Cache Hit %**: {s['cache_hit_pct']}% · "
+            f"**Thinking Share of Output**: {io['thinking_share_of_output_pct']}%",
+            f"- **Rework Tax**: {io['rework_pct']}% ({io['rework_tokens']:,} rework tok vs "
+            f"{io['first_pass_tokens']:,} first-pass tok)",
+            f"- **Same-Turn Duplicate Tool Calls**: {io['duplicate_tool_call_count']} extra "
+            f"call(s) (~{io['duplicate_tool_wasted_seconds']:.1f}s wasted)",
+        ]
+        if analytics.get("by_phase"):
+            lines.extend(["", "## By Phase"])
+            for p in analytics["by_phase"]:
+                lines.append(
+                    f"- `{p['kind']}` ({p['turn_count']} turns): {p['total_tokens']:,} tok "
+                    f"({p['pct_tokens']}%) · {p['total_duration_seconds']:.1f}s "
+                    f"({p['pct_duration']}%)"
+                )
+        if analytics.get("slowest_tasks"):
+            lines.extend(["", "## Slowest Tasks"])
+            for t in analytics["slowest_tasks"][:5]:
+                lines.append(
+                    f"- Task #{t['task_id']} ({t['repo_name']}#{t['issue_number']}, "
+                    f"`{t['status']}`, r{t['round']}): {t['total_duration_seconds']:.1f}s · "
+                    f"{t['total_tokens']:,} tok"
+                )
+        if analytics.get("slowest_steps"):
+            lines.extend(["", "## Slowest Individual Steps"])
+            for st in analytics["slowest_steps"][:8]:
+                kind = st["tool_name"] or st["step_type"]
+                lines.append(
+                    f"- {st['repo_name']}#{st['issue_number']} `{st['turn_kind']}` r{st['round']} "
+                    f"`{kind}`: {st['duration_seconds']:.2f}s ({st['total_tokens']:,} tok) — "
+                    f"`{st['label'][:80]}`"
+                )
+        if io.get("top_repeated_tools"):
+            lines.extend(["", "## Top Repeated Tool Calls (Same Turn)"])
+            for rt in io["top_repeated_tools"][:8]:
+                lines.append(
+                    f"- `{rt['tool_name']}`: {rt['extra_calls']} extra call(s) across "
+                    f"{rt['affected_turns']} turn(s) (~{rt['wasted_duration_seconds']:.1f}s) — "
+                    f"`{rt['label'][:80]}`"
+                )
+        return "\n".join(lines) + "\n"
 
     # --- KPI & Aggregates ---
 

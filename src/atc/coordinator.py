@@ -1016,12 +1016,16 @@ class Coordinator:
             )
 
             step_usages: dict[int, TokenUsage] = {}
+            turn_mono_start = asyncio.get_running_loop().time()
+            step_first_seen: dict[int, float] = {}
 
             async def on_event(
                 ev: dict[str, Any],
                 *,
                 _turn_id: int = turn_id,
                 _step_usages: dict[int, TokenUsage] = step_usages,
+                _turn_mono_start: float = turn_mono_start,
+                _step_first_seen: dict[int, float] = step_first_seen,
             ) -> None:
                 ev_type = ev.get("event")
                 if ev_type == "init":
@@ -1038,6 +1042,8 @@ class Coordinator:
                     state = str(step.get("state") or "")
                     tool = str(step.get("tool_name") or step.get("tool") or "")
                     duration = float(step.get("duration_seconds") or 0.0)
+                    now_offset = max(0.0, asyncio.get_running_loop().time() - _turn_mono_start)
+                    _step_first_seen.setdefault(step_index, now_offset)
                     step_usage = TokenUsage()
                     if isinstance(step.get("usage"), dict):
                         step_usage = TokenUsage.from_dict(step["usage"])
@@ -1057,6 +1063,18 @@ class Coordinator:
                     step_label = _extract_step_label(step)
                     terminal = state in ("DONE", "ERROR", "FAILED", "CANCELLED")
                     if terminal:
+                        raw_start_offset = step.get("start_offset_seconds")
+                        if raw_start_offset is not None:
+                            start_offset: float | None = max(0.0, float(raw_start_offset))
+                        elif duration > 0:
+                            start_offset = (
+                                round(max(0.0, now_offset - duration), 3)
+                                if now_offset >= duration * 0.5
+                                else None
+                            )
+                        else:
+                            start_offset = round(_step_first_seen.get(step_index, now_offset), 3)
+
                         self.db.record_turn_step(
                             _turn_id,
                             task_id,
@@ -1066,6 +1084,7 @@ class Coordinator:
                             label=step_label,
                             state=state,
                             duration_seconds=duration,
+                            start_offset_seconds=start_offset,
                             input_tokens=step_usage.input_tokens,
                             output_tokens=step_usage.output_tokens,
                             thinking_tokens=step_usage.thinking_tokens,
