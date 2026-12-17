@@ -38,7 +38,10 @@ uv run atc list-providers
 ```
 
 Built-in plugins:
-- **Agent Providers (`atc.agents`)**: `agy` (Antigravity CLI + live `agy models` & quota), `claude` (Claude Code CLI), `codex` (OpenAI Codex CLI).
+- **Agent Providers (`atc.agents`)**:
+  - `agy` — Antigravity CLI with live `agy models` discovery & 5h/weekly quota gating (**primary / battle-tested**).
+  - `claude` *(experimental)* — Claude Code CLI (`claude -p`), best-effort wrapper without live quota APIs.
+  - `codex` *(experimental)* — OpenAI Codex CLI (`codex exec --json`), best-effort wrapper without live quota APIs.
 - **Task Providers (`atc.task_providers`)**: `github` (GitHub Issues & PRs), `local` (`.atc/tasks.json` file queue).
 
 Every registered repository can also be edited live in the dashboard (**Edit** on any repository card) to enable/disable multiple task providers, switch worker/review agents, or set per-repo model, effort, and quota-group overrides.
@@ -53,6 +56,23 @@ State is stored in SQLite (WAL mode) at:
 - macOS / Linux: `${XDG_STATE_HOME:-~/.local/state}/atc/atc.db`
 - Windows: `%LOCALAPPDATA%\atc\atc.db`
 - Override anywhere via `--db` or `ATC_DB`.
+
+---
+
+## Built-in Workflows & Skills
+
+`atc` bundles generalized [`process-task`](src/atc/skills/process-task/SKILL.md) and [`review`](src/atc/skills/review/SKILL.md) workflows inside the package:
+
+- **Zero-setup unattended defaults**: When `worker_command` and `review_command` are left empty (the default), `atc` embeds the built-in `process-task` and `review` instructions directly into each worker/review prompt alongside mandatory draft-PR and non-edit guardrails.
+- **Optional custom slash commands**: Set `worker_command` (e.g., `/process-task`) or `review_command` (e.g., `/review`) in the dashboard Settings to delegate to your own local slash commands/skills instead.
+- **Install skills for interactive use**: Export the bundled `SKILL.md` files to your local agent skill directory or project:
+  ```bash
+  uv run atc install-skills                 # installs to ~/.gemini/config/skills (agy)
+  uv run atc install-skills --agent claude  # installs to ~/.claude/skills
+  uv run atc install-skills --agent project # installs to ./.agents/skills
+  uv run atc install-skills --target /path/to/skills --force
+  ```
+  Existing files are skipped by default unless `--force` is passed.
 
 ---
 
@@ -86,3 +106,9 @@ Each repository can specify multiple `task_providers`, its worker `agent_provide
 ```bash
 make check   # runs uv run ruff check . and uv run pytest -v
 ```
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 Bart Schuijt

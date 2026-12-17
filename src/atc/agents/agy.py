@@ -122,6 +122,7 @@ class AgyAgentProvider:
 
     name = "agy"
     display_name = "Antigravity CLI (agy)"
+    experimental: bool = False
 
     def is_available(self) -> bool:
         return shutil.which("agy") is not None

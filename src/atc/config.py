@@ -7,6 +7,7 @@ from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = PACKAGE_DIR / "assets"
+SKILLS_DIR = PACKAGE_DIR / "skills"
 WORKER_SCHEMA_PATH = PACKAGE_DIR / "schemas" / "worker.schema.json"
 REVIEW_SCHEMA_PATH = PACKAGE_DIR / "schemas" / "review.schema.json"
 
@@ -28,8 +29,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "default_agent": "agy",
     "default_review_agent": "",
     "default_task_provider": "github",
-    "worker_command": "/process-task",
-    "review_command": "/review",
+    "worker_command": "",
+    "review_command": "",
     "quota_group": "Gemini Models",
     "min_5h_pct": "20",
     "min_weekly_pct": "15",
