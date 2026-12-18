@@ -685,3 +685,190 @@ def test_analytics_token_io_slowest_tasks_and_optimization_report(tmp_path: Path
         assert "Copy Optimization Brief" in r_analytics.text
         assert "Tokens (% share)" in r_analytics.text
         assert "Duration (% share)" in r_analytics.text
+
+
+def test_step_labels_non_duplicate_tools_overlap_and_resume_waterfall_clamp(
+    tmp_path: Path,
+) -> None:
+    """Verify false-positive duplicate filtering, overlap subtraction, and waterfall clamping."""
+    from atc.coordinator import _extract_step_label
+
+    assert (
+        _extract_step_label(
+            {
+                "tool_name": "update_steps",
+                "tool_info": {
+                    "parameters": {
+                        "steps": [
+                            {"title": "A", "status": "done"},
+                            {"title": "B", "status": "in_progress"},
+                        ]
+                    }
+                },
+            }
+        )
+        == "update_steps (1/2 done)"
+    )
+    assert (
+        _extract_step_label(
+            {
+                "tool_name": "read_file",
+                "tool_info": {
+                    "parameters": {"Path": "/repo/app.py", "StartLine": 10, "EndLine": 40}
+                },
+            }
+        )
+        == "/repo/app.py#L10-40"
+    )
+    assert (
+        _extract_step_label(
+            {
+                "tool_name": "read_file",
+                "tool_info": {"parameters": {"Path": "/repo/app.py", "StartLine": 5}},
+            }
+        )
+        == "/repo/app.py#L5"
+    )
+    assert (
+        _extract_step_label(
+            {
+                "tool_name": "read_file",
+                "tool_info": {"parameters": {"Path": "/repo/app.py", "EndLine": 20}},
+            }
+        )
+        == "/repo/app.py#L1-20"
+    )
+
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir))
+    task = db.create_task(repo["id"], 15, issue_title="Diag accuracy", status="approved")
+
+    # Turn 1: update_steps & edit_file repeated should NOT be flagged as duplicates;
+    # parallel tool overlapping agent_response should subtract overlap.
+    t1 = db.create_turn(task["id"], kind="implement", round_num=1, model="gemini-4-neon-high")
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=1,
+        step_type="agent_response",
+        label="agent_response",
+        duration_seconds=10.0,
+        start_offset_seconds=0.0,
+        input_tokens=1000,
+        output_tokens=200,
+        total_tokens=1200,
+    )
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=2,
+        step_type="tool",
+        tool_name="update_steps",
+        label="update_steps",
+        duration_seconds=9.0,
+        start_offset_seconds=1.5,
+    )
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=3,
+        step_type="tool",
+        tool_name="update_steps",
+        label="update_steps",
+        duration_seconds=5.0,
+        start_offset_seconds=11.0,
+    )
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=4,
+        step_type="tool",
+        tool_name="edit_file",
+        label="/repo/app.py",
+        duration_seconds=1.0,
+        start_offset_seconds=16.0,
+    )
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=5,
+        step_type="tool",
+        tool_name="edit_file",
+        label="/repo/app.py",
+        duration_seconds=1.0,
+        start_offset_seconds=17.0,
+    )
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=6,
+        step_type="tool",
+        tool_name="run_command",
+        label="make check",
+        duration_seconds=3.0,
+        start_offset_seconds=18.0,
+    )
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=7,
+        step_type="agent_response",
+        label="agent_response",
+        duration_seconds=8.0,
+        start_offset_seconds=21.0,
+        input_tokens=500,
+        output_tokens=100,
+        total_tokens=600,
+    )
+    # Emitted at 23.0 while agent_response ends at 29.0 -> ends at 30.0 (only 1.0s non-overlapping)
+    db.record_turn_step(
+        t1,
+        task["id"],
+        step_index=8,
+        step_type="tool",
+        tool_name="run_command",
+        label="make check",
+        duration_seconds=7.0,
+        start_offset_seconds=23.0,
+    )
+    db.finish_turn(t1, status="success", total_tokens=1800, duration_seconds=30.0)
+
+    # Turn 2: historical corrupted `--resume` duration (767s vs 10s wall clock) is clamped
+    t2 = db.create_turn(task["id"], kind="fix", round_num=1, model="gemini-4-neon-high")
+    db.finish_turn(t2, status="success", total_tokens=500, duration_seconds=767.0)
+    # Turn 3: running turn with finished_at=None uses duration_seconds directly
+    t3 = db.create_turn(task["id"], kind="review", round_num=2, model="gemini-4-neon-high")
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE turns SET started_at = '2026-12-17T10:00:00Z', "
+            "finished_at = '2026-12-17T10:00:30Z' WHERE id = ?",
+            (t1,),
+        )
+        conn.execute(
+            "UPDATE turns SET started_at = '2026-12-17T10:01:00Z', "
+            "finished_at = '2026-12-17T10:01:10Z' WHERE id = ?",
+            (t2,),
+        )
+        conn.execute(
+            "UPDATE turns SET started_at = '2026-12-17T10:02:00Z', "
+            "finished_at = NULL, duration_seconds = 12.0 WHERE id = ?",
+            (t3,),
+        )
+
+    audit = db.get_task_audit(task["id"])
+    assert audit is not None
+    dups = audit["diagnostics"]["duplicate_tool_calls"]
+    assert len(dups) == 1
+    assert dups[0]["tool_name"] == "run_command"
+    assert dups[0]["wasted_duration_seconds"] == 1.0
+
+    wf_t2 = audit["task_waterfall"]["turns"][1]
+    assert wf_t2["end_offset_seconds"] - wf_t2["start_offset_seconds"] == 10.0
+    wf_t3 = audit["task_waterfall"]["turns"][2]
+    assert wf_t3["end_offset_seconds"] - wf_t3["start_offset_seconds"] == 12.0
+
+    analytics = db.get_analytics(days=None)
+    assert analytics["token_io"]["duplicate_tool_call_count"] == 1
+    assert analytics["token_io"]["top_repeated_tools"][0]["tool_name"] == "run_command"

@@ -82,10 +82,104 @@ class LocalTaskProvider:
                     title=str(entry.get("title") or ""),
                     url=str(entry.get("url") or ""),
                     state=str(entry.get("state") or "OPEN"),
+                    body=str(entry.get("body") or ""),
+                    labels=[str(x) for x in (entry.get("labels") or [])],
                 )
         raise TaskProviderError(
             f"Local task #{item_id} not found in {self._queue_file(workspace)}"
         )
+
+    async def create_draft_review(
+        self,
+        workspace: Path,
+        *,
+        branch: str,
+        base_branch: str,
+        title: str,
+        body: str,
+    ) -> tuple[int, str]:
+        """Record a local draft review entry in `.atc/tasks.json`."""
+        data = self._load(workspace)
+        tasks = data["tasks"]
+        for entry in tasks:
+            if entry.get("branch") == branch and int(entry.get("pr_number") or 0) > 0:
+                return int(entry["pr_number"]), str(entry.get("pr_url") or "")
+        next_num = max((int(entry.get("pr_number") or 0) for entry in tasks), default=0) + 1
+        pr_url = f"local://pr/{next_num}"
+        tasks.append(
+            {
+                "id": f"pr-{next_num}",
+                "pr_number": next_num,
+                "pr_url": pr_url,
+                "branch": branch,
+                "base_branch": base_branch,
+                "title": title,
+                "body": body,
+                "pr_ready": False,
+                "state": "OPEN",
+                "labels": [],
+            }
+        )
+        self._save(workspace, data)
+        return next_num, pr_url
+
+    async def get_review_context(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        max_diff_chars: int = 50_000,
+    ) -> dict[str, Any]:
+        """Return stored local PR metadata for review turns."""
+        data = self._load(workspace)
+        for entry in data["tasks"]:
+            if str(entry.get("pr_number")) == str(review_id) or str(entry.get("id")) == str(
+                review_id
+            ):
+                return {
+                    "number": int(entry.get("pr_number") or 0),
+                    "title": str(entry.get("title") or ""),
+                    "body": str(entry.get("body") or ""),
+                    "head_branch": str(entry.get("branch") or ""),
+                    "base_branch": str(entry.get("base_branch") or "main"),
+                    "url": str(entry.get("pr_url") or ""),
+                    "files": [],
+                    "diff": str(entry.get("diff") or "")[:max_diff_chars],
+                }
+        return {}
+
+    async def create_followup_item(
+        self,
+        workspace: Path,
+        *,
+        title: str,
+        body: str,
+        labels: list[str] | None = None,
+        excluded_labels: set[str] | None = None,
+    ) -> str:
+        """Append a non-blocking follow-up task to `.atc/tasks.json`."""
+        excluded = {lbl.strip().lower() for lbl in (excluded_labels or set()) if lbl.strip()}
+        allowed_labels = [
+            lbl.strip()
+            for lbl in (labels or [])
+            if lbl.strip() and lbl.strip().lower() not in excluded
+        ]
+        data = self._load(workspace)
+        numeric_ids = [int(e["id"]) for e in data["tasks"] if str(e.get("id", "")).isdigit()]
+        next_id = max(numeric_ids, default=0) + 1
+        url = f"local://issue/{next_id}"
+        data["tasks"].append(
+            {
+                "id": str(next_id),
+                "title": title,
+                "body": body,
+                "url": url,
+                "state": "OPEN",
+                "labels": allowed_labels,
+            }
+        )
+        self._save(workspace, data)
+        return url
 
     async def transition_item(
         self,

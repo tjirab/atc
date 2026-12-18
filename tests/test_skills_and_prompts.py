@@ -61,6 +61,69 @@ def test_prompt_builders_embed_builtin_or_delegate_to_custom_command() -> None:
     assert "Four-Pillar Inspection" not in review_custom
 
 
+def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
+    from atc.prompts import build_fix_prompt
+    from atc.providers.base import WorkItem
+    from atc.workflow import CheckResult
+
+    item = WorkItem(
+        id="7",
+        title="Improve live panel",
+        url="https://github.com/o/r/issues/7",
+        body="Details here\n" + ("x" * 12_500),
+        labels=["enhancement"],
+    )
+    worker_auto = build_worker_prompt(
+        7,
+        work_item=item,
+        worktree_dir=tmp_path,
+        branch="feat/7-improve-live-panel",
+        default_branch="main",
+        auto_git=True,
+    )
+    assert "ALREADY provisioned and synced" in worker_auto
+    assert "Do NOT run `gh issue view`" in worker_auto
+    assert "Pre-fetched Issue #7" in worker_auto
+    assert "Details here" in worker_auto
+    assert "issue body truncated" in worker_auto
+
+    worker_auto_cmd = build_worker_prompt(
+        7,
+        command="/process-task",
+        work_item=item,
+        worktree_dir=tmp_path,
+        branch="feat/7-improve-live-panel",
+        auto_git=True,
+    )
+    assert worker_auto_cmd.startswith("/process-task 7\n\n")
+    assert "Do NOT run `gh issue view`" in worker_auto_cmd
+
+    chk = CheckResult(passed=True, commands=["make check"], output="ok", duration_seconds=1.2)
+    rev_pre = build_review_prompt(
+        8,
+        "auto-ready",
+        pr_context={
+            "number": 8,
+            "title": "feat: panel",
+            "head_branch": "feat/7",
+            "base_branch": "main",
+            "files": ["src/atc/web.py"],
+            "body": "Closes #7",
+            "diff": "+pass",
+        },
+        check_result=chk,
+        issue_context=item,
+    )
+    assert "Pre-fetched PR Context" in rev_pre
+    assert "Pre-run Automated Checks" in rev_pre
+    assert "non_blocking_issues" in rev_pre
+
+    fix_auto = build_fix_prompt(
+        8, 1, "Missing test", ["Add test"], worktree_dir=tmp_path, branch="feat/7", auto_git=True
+    )
+    assert "Do NOT run `git commit` or `git push`" in fix_auto
+
+
 def test_cli_list_providers_marks_claude_and_codex_experimental(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

@@ -1,0 +1,480 @@
+"""Pure-Python deterministic workflow helpers for worktree setup, checks, and git push."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+from atc.agents.base import subprocess_session_kwargs, terminate_process_group
+
+_FIX_LABELS = frozenset({"bug", "fix", "bugfix", "defect"})
+_CHORE_LABELS = frozenset({"chore", "docs", "documentation", "maintenance", "ci", "dependencies"})
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_MAKEFILE_CHECK_RE = re.compile(r"^check\s*:", re.MULTILINE)
+_MAX_CMD_OUTPUT_CHARS = 4000
+
+
+@dataclass(slots=True)
+class WorktreeSetup:
+    """Result of provisioning or reusing an isolated git worktree."""
+
+    worktree_dir: Path
+    branch: str
+    default_branch: str
+    synced: bool = False
+    sync_command: str = ""
+    sync_output: str = ""
+
+
+@dataclass(slots=True)
+class CheckResult:
+    """Aggregated outcome of running repository-native verification commands."""
+
+    passed: bool
+    commands: list[str]
+    output: str
+    duration_seconds: float
+    failed_command: str = ""
+
+
+@dataclass(slots=True)
+class CommitPushResult:
+    """Outcome of committing and pushing changes in a task worktree."""
+
+    committed: bool
+    commit_sha: str
+    pushed: bool
+    has_changes_ahead: bool
+    error: str = ""
+
+
+def _tail(text: str, limit: int = _MAX_CMD_OUTPUT_CHARS) -> str:
+    stripped = text.strip()
+    if len(stripped) <= limit:
+        return stripped
+    return f"...(truncated)\n{stripped[-limit:]}"
+
+
+async def _run_cmd(
+    args: list[str],
+    *,
+    cwd: Path,
+    timeout_seconds: float = 120.0,
+) -> tuple[int, str]:
+    """Execute a subprocess without a shell, returning `(returncode, combined_output)`."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        **subprocess_session_kwargs(),
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+    except TimeoutError:
+        await terminate_process_group(proc)
+        return 124, f"Command timed out after {timeout_seconds:.0f}s: {' '.join(args)}"
+    except asyncio.CancelledError:
+        await terminate_process_group(proc)
+        raise
+
+    stdout = stdout_b.decode("utf-8", errors="replace").strip()
+    stderr = stderr_b.decode("utf-8", errors="replace").strip()
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    return int(proc.returncode or 0), combined
+
+
+def is_git_repo(path: Path) -> bool:
+    """Return True if `path` contains a `.git` directory or worktree gitdir file."""
+    return (path / ".git").exists()
+
+
+def derive_branch_name(
+    issue_id: str | int,
+    title: str,
+    labels: list[str] | None = None,
+) -> str:
+    """Derive a conventional `<prefix>/<issue_id>-<slug>` branch name from issue metadata."""
+    lowered_labels = {str(lbl).strip().lower() for lbl in (labels or []) if str(lbl).strip()}
+    if lowered_labels & _FIX_LABELS:
+        prefix = "fix"
+    elif lowered_labels & _CHORE_LABELS:
+        prefix = "chore"
+    else:
+        prefix = "feat"
+
+    slug = _SLUG_RE.sub("-", title.lower()).strip("-")[:40].rstrip("-")
+    if not slug:
+        slug = "task"
+    return f"{prefix}/{issue_id}-{slug}"
+
+
+def compute_worktree_dir(
+    repo_path: Path,
+    branch: str,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Compute the isolated worktree path for `(repo_path, branch)`."""
+    if base_dir is not None:
+        root = base_dir
+    else:
+        env_dir = os.environ.get("AGENT_WORKTREES_DIR", "").strip()
+        root = Path(env_dir).expanduser() if env_dir else (repo_path.parent / "agent-worktrees")
+    branch_slug = branch.replace("/", "-")
+    return (root / f"{repo_path.name}-{branch_slug}").resolve()
+
+
+async def detect_default_branch(repo_path: Path) -> str:
+    """Detect the repository's default remote branch name, falling back to `main`."""
+    rc, out = await _run_cmd(
+        ["git", "-C", str(repo_path), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        cwd=repo_path,
+        timeout_seconds=15.0,
+    )
+    if rc == 0 and out:
+        ref = out.splitlines()[0].strip()
+        if ref.startswith("origin/"):
+            return ref.removeprefix("origin/")
+        return ref
+    return "main"
+
+
+async def _has_origin_remote(repo_path: Path) -> bool:
+    rc, out = await _run_cmd(
+        ["git", "-C", str(repo_path), "remote"],
+        cwd=repo_path,
+        timeout_seconds=10.0,
+    )
+    return rc == 0 and "origin" in {line.strip() for line in out.splitlines()}
+
+
+async def _git_ref_exists(repo_path: Path, ref: str) -> bool:
+    rc, _ = await _run_cmd(
+        ["git", "-C", str(repo_path), "show-ref", "--verify", "--quiet", ref],
+        cwd=repo_path,
+        timeout_seconds=10.0,
+    )
+    return rc == 0
+
+
+async def bootstrap_worktree_deps(
+    worktree_path: Path,
+    *,
+    timeout_seconds: float = 180.0,
+) -> tuple[bool, str, str]:
+    """Install/sync project dependencies inside `worktree_path` for detected toolchains."""
+    cmd: list[str] | None = None
+    pyproject = worktree_path / "pyproject.toml"
+    if (worktree_path / "uv.lock").is_file() or (pyproject.is_file() and shutil.which("uv")):
+        if shutil.which("uv"):
+            text = (
+                pyproject.read_text(encoding="utf-8", errors="replace")
+                if pyproject.is_file()
+                else ""
+            )
+            if "[dependency-groups]" in text and "dev" in text:
+                cmd = ["uv", "sync", "--group", "dev"]
+            else:
+                cmd = ["uv", "sync"]
+    elif (worktree_path / "pnpm-lock.yaml").is_file() and shutil.which("pnpm"):
+        cmd = ["pnpm", "install", "--frozen-lockfile"]
+    elif (worktree_path / "package.json").is_file() and shutil.which("npm"):
+        cmd = ["npm", "install"]
+    elif (worktree_path / "go.mod").is_file() and shutil.which("go"):
+        cmd = ["go", "mod", "download"]
+    elif (worktree_path / "Cargo.toml").is_file() and shutil.which("cargo"):
+        cmd = ["cargo", "fetch"]
+
+    if not cmd:
+        return True, "", ""
+
+    rc, out = await _run_cmd(cmd, cwd=worktree_path, timeout_seconds=timeout_seconds)
+    return rc == 0, " ".join(cmd), _tail(out)
+
+
+async def provision_worktree(
+    repo_path: Path,
+    branch: str,
+    *,
+    base_dir: Path | None = None,
+    sync_deps: bool = True,
+) -> WorktreeSetup:
+    """Provision (or reuse) an isolated git worktree off `origin/<default_branch>`."""
+    default_branch = await detect_default_branch(repo_path)
+    wt_dir = compute_worktree_dir(repo_path, branch, base_dir=base_dir)
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    has_origin = await _has_origin_remote(repo_path)
+    if has_origin:
+        await _run_cmd(
+            ["git", "-C", str(repo_path), "fetch", "origin", default_branch],
+            cwd=repo_path,
+            timeout_seconds=60.0,
+        )
+
+    if not (wt_dir.is_dir() and is_git_repo(wt_dir)):
+        if await _git_ref_exists(repo_path, f"refs/heads/{branch}"):
+            cmd = ["git", "-C", str(repo_path), "worktree", "add", str(wt_dir), branch]
+        else:
+            origin_ref = f"origin/{default_branch}"
+            start_point = (
+                origin_ref
+                if await _git_ref_exists(repo_path, f"refs/remotes/{origin_ref}")
+                else "HEAD"
+            )
+            cmd = [
+                "git",
+                "-C",
+                str(repo_path),
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                str(wt_dir),
+                start_point,
+            ]
+        rc, out = await _run_cmd(cmd, cwd=repo_path, timeout_seconds=60.0)
+        if rc != 0:
+            raise RuntimeError(f"git worktree add failed: {out}")
+
+    synced = False
+    sync_cmd = ""
+    sync_out = ""
+    if sync_deps:
+        synced, sync_cmd, sync_out = await bootstrap_worktree_deps(wt_dir)
+
+    return WorktreeSetup(
+        worktree_dir=wt_dir,
+        branch=branch,
+        default_branch=default_branch,
+        synced=synced,
+        sync_command=sync_cmd,
+        sync_output=sync_out,
+    )
+
+
+def detect_check_commands(worktree_path: Path) -> list[list[str]]:
+    """Detect repository-native lint/test check commands from manifest files."""
+    makefile = worktree_path / "Makefile"
+    if makefile.is_file():
+        mk_text = makefile.read_text(encoding="utf-8", errors="replace")
+        if _MAKEFILE_CHECK_RE.search(mk_text):
+            return [["make", "check"]]
+
+    pyproject = worktree_path / "pyproject.toml"
+    if pyproject.is_file() and shutil.which("uv"):
+        py_text = pyproject.read_text(encoding="utf-8", errors="replace").lower()
+        cmds: list[list[str]] = []
+        if "ruff" in py_text:
+            cmds.append(["uv", "run", "ruff", "check", "."])
+        if "pytest" in py_text:
+            cmds.append(["uv", "run", "pytest", "-v"])
+        if cmds:
+            return cmds
+
+    pkg_json = worktree_path / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pkg_data = {}
+        scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+        if isinstance(scripts, dict):
+            runner = (
+                "pnpm"
+                if (worktree_path / "pnpm-lock.yaml").is_file() and shutil.which("pnpm")
+                else "npm"
+            )
+            if shutil.which(runner):
+                node_cmds: list[list[str]] = []
+                if "lint" in scripts:
+                    node_cmds.append([runner, "run", "lint"])
+                if "test" in scripts:
+                    node_cmds.append([runner, "test"])
+                if node_cmds:
+                    return node_cmds
+
+    if (worktree_path / "go.mod").is_file() and shutil.which("go"):
+        return [["go", "vet", "./..."], ["go", "test", "./..."]]
+
+    if (worktree_path / "Cargo.toml").is_file() and shutil.which("cargo"):
+        return [["cargo", "test"]]
+
+    return []
+
+
+async def run_repo_checks(
+    worktree_path: Path,
+    *,
+    timeout_seconds: float = 300.0,
+) -> CheckResult | None:
+    """Run detected repository checks sequentially and return bounded results."""
+    commands = detect_check_commands(worktree_path)
+    if not commands:
+        return None
+
+    t0 = asyncio.get_running_loop().time()
+    rendered_cmds: list[str] = []
+    outputs: list[str] = []
+    for cmd in commands:
+        cmd_str = " ".join(cmd)
+        rendered_cmds.append(cmd_str)
+        rc, out = await _run_cmd(cmd, cwd=worktree_path, timeout_seconds=timeout_seconds)
+        outputs.append(f"$ {cmd_str}\n{_tail(out)}")
+        if rc != 0:
+            elapsed = round(max(0.0, asyncio.get_running_loop().time() - t0), 2)
+            return CheckResult(
+                passed=False,
+                commands=rendered_cmds,
+                output="\n\n".join(outputs),
+                duration_seconds=elapsed,
+                failed_command=cmd_str,
+            )
+
+    elapsed = round(max(0.0, asyncio.get_running_loop().time() - t0), 2)
+    return CheckResult(
+        passed=True,
+        commands=rendered_cmds,
+        output="\n\n".join(outputs),
+        duration_seconds=elapsed,
+    )
+
+
+async def commit_and_push_worktree(
+    worktree_path: Path,
+    *,
+    branch: str,
+    default_branch: str,
+    commit_message: str,
+    push: bool = True,
+) -> CommitPushResult:
+    """Stage/commit dirty worktree changes and push the feature branch to `origin`."""
+    protected = {default_branch, "main", "master"}
+    if not branch or branch in protected:
+        return CommitPushResult(
+            committed=False,
+            commit_sha="",
+            pushed=False,
+            has_changes_ahead=False,
+            error=f"Refusing to commit/push protected branch '{branch}'",
+        )
+
+    rc_st, st_out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "status", "--porcelain"],
+        cwd=worktree_path,
+        timeout_seconds=20.0,
+    )
+    if rc_st != 0:
+        return CommitPushResult(
+            committed=False,
+            commit_sha="",
+            pushed=False,
+            has_changes_ahead=False,
+            error=f"git status failed: {st_out}",
+        )
+
+    committed = False
+    if st_out.strip():
+        rc_add, add_out = await _run_cmd(
+            ["git", "-C", str(worktree_path), "add", "-A"],
+            cwd=worktree_path,
+            timeout_seconds=20.0,
+        )
+        if rc_add != 0:
+            return CommitPushResult(
+                committed=False,
+                commit_sha="",
+                pushed=False,
+                has_changes_ahead=False,
+                error=f"git add failed: {add_out}",
+            )
+        rc_ci, ci_out = await _run_cmd(
+            ["git", "-C", str(worktree_path), "commit", "-m", commit_message],
+            cwd=worktree_path,
+            timeout_seconds=30.0,
+        )
+        if rc_ci != 0:
+            return CommitPushResult(
+                committed=False,
+                commit_sha="",
+                pushed=False,
+                has_changes_ahead=False,
+                error=f"git commit failed: {ci_out}",
+            )
+        committed = True
+
+    _, sha_out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
+        cwd=worktree_path,
+        timeout_seconds=10.0,
+    )
+    commit_sha = sha_out.splitlines()[0].strip() if sha_out else ""
+
+    has_origin = await _has_origin_remote(worktree_path)
+    remote_ref = f"refs/remotes/origin/{default_branch}"
+    base_ref = (
+        f"origin/{default_branch}"
+        if has_origin and await _git_ref_exists(worktree_path, remote_ref)
+        else default_branch
+    )
+    rc_rev, rev_out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "rev-list", "--count", f"{base_ref}..HEAD"],
+        cwd=worktree_path,
+        timeout_seconds=15.0,
+    )
+    ahead_count = int(rev_out.strip()) if rc_rev == 0 and rev_out.strip().isdigit() else 0
+    has_changes_ahead = ahead_count > 0
+
+    pushed = False
+    if push and has_origin and has_changes_ahead:
+        rc_push, push_out = await _run_cmd(
+            ["git", "-C", str(worktree_path), "push", "-u", "origin", branch],
+            cwd=worktree_path,
+            timeout_seconds=60.0,
+        )
+        if rc_push != 0:
+            return CommitPushResult(
+                committed=committed,
+                commit_sha=commit_sha,
+                pushed=False,
+                has_changes_ahead=has_changes_ahead,
+                error=f"git push failed: {push_out}",
+            )
+        pushed = True
+
+    return CommitPushResult(
+        committed=committed,
+        commit_sha=commit_sha,
+        pushed=pushed,
+        has_changes_ahead=has_changes_ahead,
+    )
+
+
+def format_pr_body(
+    worktree_path: Path,
+    *,
+    issue_id: str | int,
+    summary: str,
+    check_result: CheckResult | None = None,
+) -> str:
+    """Build a concise Pull Request description referencing `issue_id`."""
+    sections: list[str] = [f"## Summary\n\n{summary.strip() or f'Resolve #{issue_id}.'}"]
+    if check_result is not None:
+        status = "PASS" if check_result.passed else "FAIL"
+        cmds = ", ".join(f"`{c}`" for c in check_result.commands)
+        sections.append(f"## Verification\n\n- Automated checks ({status}): {cmds}")
+
+    template_path = worktree_path / ".github" / "pull_request_template.md"
+    if template_path.is_file():
+        tpl = template_path.read_text(encoding="utf-8", errors="replace").strip()
+        if tpl:
+            sections.append(f"## Checklist\n\n{tpl}")
+
+    sections.append(f"Closes #{issue_id}")
+    return "\n\n".join(sections) + "\n"

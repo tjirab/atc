@@ -117,6 +117,17 @@ def is_quota_error_text(text: str) -> bool:
     return bool(text and QUOTA_ERROR_RE.search(text))
 
 
+def _sum_step_usages(step_usages: dict[int, TokenUsage]) -> TokenUsage:
+    """Sum token counts across all distinct step_index entries seen in a turn."""
+    return TokenUsage(
+        input_tokens=sum(u.input_tokens for u in step_usages.values()),
+        output_tokens=sum(u.output_tokens for u in step_usages.values()),
+        thinking_tokens=sum(u.thinking_tokens for u in step_usages.values()),
+        cache_read_tokens=sum(u.cache_read_tokens for u in step_usages.values()),
+        total_tokens=sum(u.total_tokens for u in step_usages.values()),
+    )
+
+
 class AgyAgentProvider:
     """AgentProvider wrapping Antigravity CLI (`agy usage` and `stream-json`)."""
 
@@ -187,9 +198,12 @@ class AgyAgentProvider:
             cmd.extend(["--effort", request.effort])
         if request.resume_conv_id:
             cmd.extend(["--resume", request.resume_conv_id])
+        for extra_dir in request.add_dirs:
+            cmd.extend(["--add-dir", str(extra_dir)])
         if request.skip_permissions:
             cmd.append("--dangerously-skip-permissions")
 
+        mono_start = asyncio.get_running_loop().time()
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(request.workdir),
@@ -202,6 +216,7 @@ class AgyAgentProvider:
         conversation_id = request.resume_conv_id
         result_obj: dict[str, Any] | None = None
         last_step_usage = TokenUsage()
+        step_usages: dict[int, TokenUsage] = {}
         stderr_chunks: list[str] = []
 
         async def drain_stderr() -> None:
@@ -237,6 +252,8 @@ class AgyAgentProvider:
                         conversation_id = str(cid)
                     if isinstance(step.get("usage"), dict):
                         last_step_usage = TokenUsage.from_dict(step["usage"])
+                        step_idx = int(step.get("step_index") or 0)
+                        step_usages[step_idx] = last_step_usage
                     if on_event:
                         await on_event(ev)
                 elif ev_type == "result":
@@ -257,22 +274,37 @@ class AgyAgentProvider:
             raise
 
         stderr_text = "".join(stderr_chunks).strip()
+        wall_duration = round(max(0.0, asyncio.get_running_loop().time() - mono_start), 3)
+        step_total = _sum_step_usages(step_usages)
 
         if result_obj is not None:
             status = str(result_obj.get("status") or ("SUCCESS" if rc == 0 else "ERROR"))
             error = str(result_obj.get("error") or "")
             if not error and status != "SUCCESS":
                 error = stderr_text or f"agy exited with status={status}, rc={rc}"
-            usage = TokenUsage.from_dict(result_obj.get("usage"))
-            if usage.total_tokens == 0 and last_step_usage.total_tokens > 0:
-                usage = last_step_usage
+            raw_duration = float(result_obj.get("duration_seconds") or 0.0)
+            if request.resume_conv_id:
+                # `agy --resume` reports cumulative conversation duration and token totals.
+                usage = (
+                    step_total
+                    if step_total.total_tokens > 0
+                    else TokenUsage.from_dict(result_obj.get("usage"))
+                )
+                duration_seconds = (
+                    raw_duration if (0.0 < raw_duration <= wall_duration + 2.0) else wall_duration
+                )
+            else:
+                usage = TokenUsage.from_dict(result_obj.get("usage"))
+                if usage.total_tokens == 0:
+                    usage = step_total if step_total.total_tokens > 0 else last_step_usage
+                duration_seconds = raw_duration if raw_duration > 0 else wall_duration
             return AgentTurnResult(
                 status=status,
                 conversation_id=conversation_id,
                 structured_output=extract_structured_output(result_obj),
                 response_text=str(result_obj.get("response") or ""),
                 usage=usage,
-                duration_seconds=float(result_obj.get("duration_seconds") or 0.0),
+                duration_seconds=duration_seconds,
                 num_turns=int(result_obj.get("num_turns") or 0),
                 error=error,
                 is_quota_error=is_quota_error_text(f"{error}\n{stderr_text}"),
@@ -285,8 +317,8 @@ class AgyAgentProvider:
             conversation_id=conversation_id,
             structured_output=None,
             response_text="",
-            usage=last_step_usage,
-            duration_seconds=0.0,
+            usage=step_total if step_total.total_tokens > 0 else last_step_usage,
+            duration_seconds=wall_duration,
             num_turns=0,
             error=err,
             is_quota_error=is_quota_error_text(err),
