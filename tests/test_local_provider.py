@@ -63,3 +63,35 @@ async def test_local_task_provider_lifecycle(tmp_path: Path) -> None:
 
     with pytest.raises(TaskProviderError, match="not found"):
         await provider.get_item(ws, "999")
+
+    # Extended methods: create_draft_review, get_review_context, create_followup_item
+    pr_num, pr_url = await provider.create_draft_review(
+        ws,
+        branch="feat/101-widget",
+        base_branch="main",
+        title="feat: widget",
+        body="Closes #101",
+    )
+    assert pr_num == 1
+    assert pr_url == "local://pr/1"
+    # Idempotent reuse by branch
+    assert await provider.create_draft_review(
+        ws, branch="feat/101-widget", base_branch="main", title="x", body="y"
+    ) == (1, "local://pr/1")
+
+    ctx = await provider.get_review_context(ws, "1")
+    assert ctx["number"] == 1
+    assert ctx["head_branch"] == "feat/101-widget"
+    assert await provider.get_review_context(ws, "999") == {}
+
+    fu_url = await provider.create_followup_item(
+        ws,
+        title="chore: clean up",
+        body="Follow-up",
+        labels=["auto-ready", "chore"],
+        excluded_labels={"auto-ready"},
+    )
+    assert fu_url == "local://issue/103"
+    fu_item = await provider.get_item(ws, "103")
+    assert fu_item.body == "Follow-up"
+    assert fu_item.labels == ["chore"]

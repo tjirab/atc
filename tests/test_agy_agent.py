@@ -215,3 +215,115 @@ async def test_run_turn_handles_large_lines_and_events(
     assert res.structured_output == {"ok": True}
     assert res.usage.total_tokens == 250
     assert seen_events == ["init", "step_update", "result"]
+
+
+async def test_run_turn_resume_avoids_cumulative_double_count_and_passes_add_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--add-dir` forwarding and `--resume` per-turn token/duration calculation."""
+    fake_script = tmp_path / "fake_agy_resume.py"
+    events = [
+        {"event": "init", "conversation_id": "conv-1"},
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-1",
+                "step_index": 94,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 30,
+                    "thinking_tokens": 10,
+                    "cache_read_tokens": 500,
+                    "total_tokens": 150,
+                },
+            },
+        },
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-1",
+                "status": "SUCCESS",
+                "response": '{"ok": true}',
+                # Simulated cumulative totals from earlier turns in the same conversation
+                "duration_seconds": 767.0,
+                "num_turns": 2,
+                "usage": {
+                    "input_tokens": 9999,
+                    "output_tokens": 999,
+                    "thinking_tokens": 500,
+                    "cache_read_tokens": 9000,
+                    "total_tokens": 10998,
+                },
+            },
+        },
+    ]
+    fake_script.write_text(
+        "import sys\n"
+        f"lines = {json.dumps([json.dumps(e) for e in events])}\n"
+        "for line in lines:\n"
+        "    print(line, flush=True)\n",
+        encoding="utf-8",
+    )
+
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text('{"type":"object"}', encoding="utf-8")
+    extra_dir = tmp_path / "main-repo"
+    extra_dir.mkdir()
+
+    captured_cmds: list[tuple[str, ...]] = []
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def patched_exec(*args: str, **kwargs):
+        captured_cmds.append(args)
+        return await orig_exec(sys.executable, str(fake_script), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_exec)
+
+    provider = AgyAgentProvider()
+    res = await provider.run_turn(
+        AgentTurnRequest(
+            workdir=tmp_path,
+            prompt="fix",
+            schema_path=schema_file,
+            timeout="5m",
+            mode="accept-edits",
+            resume_conv_id="conv-1",
+            add_dirs=[extra_dir],
+        )
+    )
+    assert "--add-dir" in captured_cmds[0]
+    assert str(extra_dir) in captured_cmds[0]
+    assert "--resume" in captured_cmds[0]
+    assert res.usage.total_tokens == 150
+    assert res.usage.input_tokens == 120
+    assert res.duration_seconds < 10.0
+
+    # Fresh turn with empty result usage falls back to step_total
+    events_fresh = [
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "usage": {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+            },
+        },
+        {
+            "event": "result",
+            "result": {"conversation_id": "conv-fresh", "status": "SUCCESS", "response": "{}"},
+        },
+    ]
+    fake_script.write_text(
+        "import sys\n"
+        f"lines = {json.dumps([json.dumps(e) for e in events_fresh])}\n"
+        "for line in lines:\n"
+        "    print(line, flush=True)\n",
+        encoding="utf-8",
+    )
+    res_fresh = await provider.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="hi", schema_path=schema_file, timeout="1m")
+    )
+    assert res_fresh.usage.total_tokens == 60

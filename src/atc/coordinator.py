@@ -25,7 +25,17 @@ from atc.agents import (
 from atc.config import REVIEW_SCHEMA_PATH, WORKER_SCHEMA_PATH
 from atc.db import Database
 from atc.prompts import build_fix_prompt, build_review_prompt, build_worker_prompt
-from atc.providers import TaskProvider, TaskProviderError, TaskProviderRegistry
+from atc.providers import TaskProvider, TaskProviderError, TaskProviderRegistry, WorkItem
+from atc.workflow import (
+    WorktreeSetup,
+    commit_and_push_worktree,
+    derive_branch_name,
+    detect_default_branch,
+    format_pr_body,
+    is_git_repo,
+    provision_worktree,
+    run_repo_checks,
+)
 
 
 def _utc_iso() -> str:
@@ -34,9 +44,18 @@ def _utc_iso() -> str:
 
 def _extract_step_label(step: dict[str, Any]) -> str:
     """Extract a concise single-line label (command, file path, query) from a step_update."""
+    tool_name = str(step.get("tool_name") or step.get("tool") or "")
     tool_info = step.get("tool_info")
     params = tool_info.get("parameters") if isinstance(tool_info, dict) else None
     raw = ""
+    if (
+        tool_name == "update_steps"
+        and isinstance(params, dict)
+        and isinstance(params.get("steps"), list)
+    ):
+        steps = params["steps"]
+        done = sum(1 for item in steps if isinstance(item, dict) and item.get("status") == "done")
+        return f"update_steps ({done}/{len(steps)} done)"[:160]
     if isinstance(params, dict):
         for key in (
             "CommandLine",
@@ -51,9 +70,18 @@ def _extract_step_label(step: dict[str, Any]) -> str:
             val = params.get(key)
             if isinstance(val, str) and val.strip():
                 raw = val.strip()
+                if key in ("Path", "TargetFile", "AbsolutePath"):
+                    start_line = params.get("StartLine")
+                    end_line = params.get("EndLine")
+                    if start_line is not None and end_line is not None:
+                        raw = f"{raw}#L{start_line}-{end_line}"
+                    elif start_line is not None:
+                        raw = f"{raw}#L{start_line}"
+                    elif end_line is not None:
+                        raw = f"{raw}#L1-{end_line}"
                 break
     if not raw:
-        raw = str(step.get("tool_name") or step.get("tool") or step.get("step_type") or "")
+        raw = str(tool_name or step.get("step_type") or "")
     single_line = " ".join(raw.split())
     return single_line[:160]
 
@@ -814,19 +842,79 @@ class Coordinator:
                 repo_path, str(issue_num), repo["queue_label"], repo["in_progress_label"]
             )
 
-        worker_cmd = self.db.get_settings().get("worker_command", "")
-        prompt = build_worker_prompt(issue_num, command=worker_cmd)
+        settings = self.db.get_settings()
+        worker_cmd = settings.get("worker_command", "")
+        auto_worktree = settings.get("auto_worktree", "true") == "true"
+        repo_is_git = is_git_repo(repo_path)
+
+        work_item: WorkItem | None = None
+        with contextlib.suppress(TaskProviderError):
+            work_item = await provider.get_item(repo_path, str(issue_num))
+
+        issue_title = (
+            work_item.title
+            if work_item and work_item.title
+            else str(task.get("issue_title") or f"Issue {issue_num}")
+        )
+        issue_labels = work_item.labels if work_item else []
+
+        wt_setup: WorktreeSetup | None = None
+        turn_workdir = repo_path
+        turn_add_dirs: list[Path] = []
+        default_branch = "main"
+
+        if auto_worktree and repo_is_git:
+            branch_name = str(task.get("branch") or "") or derive_branch_name(
+                issue_num, issue_title, issue_labels
+            )
+            try:
+                wt_setup = await provision_worktree(repo_path, branch_name)
+            except (RuntimeError, OSError) as exc:
+                await self._escalate_needs_human(
+                    task,
+                    repo,
+                    issue_num,
+                    int(task.get("pr_number") or 0),
+                    f"Failed to provision worktree: {exc}",
+                    status="failed",
+                )
+                return False
+            self.db.update_task(
+                task_id,
+                worktree_dir=str(wt_setup.worktree_dir),
+                branch=wt_setup.branch,
+            )
+            self._record_log(
+                f"Provisioned worktree {wt_setup.worktree_dir.name} on branch {wt_setup.branch}",
+                task_id=task_id,
+            )
+            turn_workdir = wt_setup.worktree_dir
+            turn_add_dirs = [repo_path]
+            default_branch = wt_setup.default_branch
+            prompt = build_worker_prompt(
+                issue_num,
+                command=worker_cmd,
+                work_item=work_item,
+                worktree_dir=wt_setup.worktree_dir,
+                branch=wt_setup.branch,
+                default_branch=default_branch,
+                auto_git=True,
+            )
+        else:
+            prompt = build_worker_prompt(issue_num, command=worker_cmd, work_item=work_item)
+
         result = await self._run_turn_with_retries(
             task_id=task_id,
             repo=repo,
             agent=agent,
             kind="implement",
             round_num=1,
-            workdir=repo_path,
+            workdir=turn_workdir,
             prompt=prompt,
             schema_path=self.worker_schema_path,
             is_review=False,
             resume_conv_id=task.get("worker_conv_id") or "",
+            add_dirs=turn_add_dirs,
         )
         if result is None:
             return False
@@ -847,15 +935,15 @@ class Coordinator:
         w_status = str(out.get("status") or "")
         pr_number = int(out.get("pr_number") or 0)
         pr_url = str(out.get("pr_url") or "")
-        branch = str(out.get("branch") or "")
-        raw_wt = str(out.get("worktree_dir") or "")
+        branch = str(out.get("branch") or (wt_setup.branch if wt_setup else ""))
+        raw_wt = str(out.get("worktree_dir") or (str(wt_setup.worktree_dir) if wt_setup else ""))
         summary = str(out.get("summary") or "")
 
         wt_path = Path(raw_wt)
         if raw_wt and not wt_path.is_absolute():
             wt_path = (repo_path / wt_path).resolve()
 
-        if w_status != "done" or pr_number <= 0 or not raw_wt or not wt_path.is_dir():
+        if w_status != "done" or not raw_wt or not wt_path.is_dir():
             await self._escalate_needs_human(
                 task,
                 repo,
@@ -870,6 +958,86 @@ class Coordinator:
                     "pr_url": pr_url,
                     "branch": branch,
                     "worktree_dir": str(wt_path) if raw_wt else "",
+                    "last_summary": summary,
+                },
+            )
+            return False
+
+        if wt_setup is not None and pr_number <= 0:
+            prefix = branch.split("/", 1)[0] if "/" in branch else "feat"
+            commit_msg = (
+                str(out.get("commit_message") or "").strip()
+                or f"{prefix}: {issue_title} (closes #{issue_num})"
+            )
+            cp_res = await commit_and_push_worktree(
+                wt_path,
+                branch=branch,
+                default_branch=default_branch,
+                commit_message=commit_msg,
+                push=True,
+            )
+            if cp_res.error or not cp_res.has_changes_ahead:
+                reason = cp_res.error or f"No commits ahead of {default_branch} for #{issue_num}."
+                await self._escalate_needs_human(
+                    task,
+                    repo,
+                    issue_num,
+                    0,
+                    f"Auto-commit/push failed: {reason}",
+                    status="needs_human",
+                    extra_fields={
+                        "worker_conv_id": result.conversation_id,
+                        "branch": branch,
+                        "worktree_dir": str(wt_path),
+                        "last_summary": summary,
+                    },
+                )
+                return False
+
+            create_draft = getattr(provider, "create_draft_review", None)
+            if callable(create_draft):
+                pr_title = commit_msg.splitlines()[0][:120]
+                pr_body = format_pr_body(wt_path, issue_id=issue_num, summary=summary)
+                try:
+                    pr_number, pr_url = await create_draft(
+                        repo_path,
+                        branch=branch,
+                        base_branch=default_branch,
+                        title=pr_title,
+                        body=pr_body,
+                    )
+                except TaskProviderError as exc:
+                    await self._escalate_needs_human(
+                        task,
+                        repo,
+                        issue_num,
+                        0,
+                        f"Draft PR creation failed: {exc}",
+                        status="needs_human",
+                        extra_fields={
+                            "worker_conv_id": result.conversation_id,
+                            "branch": branch,
+                            "worktree_dir": str(wt_path),
+                            "last_summary": summary,
+                        },
+                    )
+                    return False
+
+        if pr_number <= 0:
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                pr_number,
+                f"Worker could not complete #{issue_num} (status={w_status}, pr={pr_number}, "
+                f"worktree='{raw_wt}'). Summary: {summary}",
+                status="needs_human",
+                extra_fields={
+                    "worker_conv_id": result.conversation_id,
+                    "pr_number": pr_number,
+                    "pr_url": pr_url,
+                    "branch": branch,
+                    "worktree_dir": str(wt_path),
                     "last_summary": summary,
                 },
             )
@@ -908,8 +1076,67 @@ class Coordinator:
         self.db.update_task(task_id, status="reviewing", phase="review")
         self._broadcast_state()
 
-        review_cmd = self.db.get_settings().get("review_command", "")
-        prompt = build_review_prompt(pr_number, repo["queue_label"], command=review_cmd)
+        settings = self.db.get_settings()
+        review_cmd = settings.get("review_command", "")
+        repo_is_git = is_git_repo(repo_path)
+
+        check_res = await run_repo_checks(worktree_path) if worktree_path.is_dir() else None
+        if check_res is not None and not check_res.passed:
+            summary = f"Pre-review automated checks failed ({check_res.failed_command})."
+            blocking = [f"Automated check `{check_res.failed_command}` failed:\n{check_res.output}"]
+            self._record_log(
+                f"Pre-review checks failed for PR #{pr_number}: {check_res.failed_command}",
+                task_id=task_id,
+            )
+            if round_num >= max_rounds:
+                comment = (
+                    f"Automated checks failed on PR #{pr_number} after {max_rounds} rounds.\n\n"
+                    f"**Summary**: {summary}\n\n"
+                    f"**Blocking Issues**:\n- {blocking[0]}"
+                )
+                await self._escalate_needs_human(
+                    task,
+                    repo,
+                    issue_num,
+                    pr_number,
+                    comment,
+                    status="needs_human",
+                    extra_fields={
+                        "last_verdict": "REQUEST_CHANGES",
+                        "last_summary": summary,
+                        "blocking_issues": blocking,
+                    },
+                )
+                return True
+            self.db.update_task(
+                task_id,
+                status="fixing",
+                phase="fix",
+                last_verdict="REQUEST_CHANGES",
+                last_summary=summary,
+                blocking_issues=blocking,
+            )
+            return False
+
+        pr_context: dict[str, Any] | None = None
+        get_ctx = getattr(provider, "get_review_context", None)
+        if callable(get_ctx):
+            with contextlib.suppress(TaskProviderError):
+                pr_context = await get_ctx(repo_path, str(pr_number))
+
+        issue_context: WorkItem | None = None
+        if pr_context or (settings.get("auto_worktree", "true") == "true" and repo_is_git):
+            with contextlib.suppress(TaskProviderError):
+                issue_context = await provider.get_item(repo_path, str(issue_num))
+
+        prompt = build_review_prompt(
+            pr_number,
+            repo["queue_label"],
+            command=review_cmd,
+            pr_context=pr_context,
+            check_result=check_res,
+            issue_context=issue_context,
+        )
         result = await self._run_turn_with_retries(
             task_id=task_id,
             repo=repo,
@@ -921,6 +1148,7 @@ class Coordinator:
             schema_path=self.review_schema_path,
             is_review=True,
             resume_conv_id="",
+            add_dirs=[repo_path] if repo_is_git else [],
         )
         if result is None:
             return True
@@ -940,6 +1168,42 @@ class Coordinator:
         verdict = str(out.get("verdict") or "")
         blocking = [str(x) for x in (out.get("blocking_issues") or [])]
         summary = str(out.get("summary") or "")
+
+        non_blocking = out.get("non_blocking_issues") or []
+        create_followup = getattr(provider, "create_followup_item", None)
+        if non_blocking and callable(create_followup):
+            excluded = {
+                str(repo.get(k) or "").strip()
+                for k in (
+                    "queue_label",
+                    "in_progress_label",
+                    "pr_open_label",
+                    "needs_human_label",
+                )
+                if str(repo.get(k) or "").strip()
+            }
+            created_urls: list[str] = []
+            for item in non_blocking:
+                if not isinstance(item, dict):
+                    continue
+                nb_title = str(item.get("title") or "").strip()
+                nb_body = str(item.get("body") or "").strip()
+                if not nb_title:
+                    continue
+                with contextlib.suppress(TaskProviderError):
+                    url = await create_followup(
+                        repo_path,
+                        title=nb_title,
+                        body=nb_body or nb_title,
+                        excluded_labels=excluded,
+                    )
+                    if url:
+                        created_urls.append(url)
+            if created_urls:
+                self._record_log(
+                    f"Triaged {len(created_urls)} non-blocking follow-up issue(s).",
+                    task_id=task_id,
+                )
 
         self._record_log(
             f"Review round {round_num}/{max_rounds} ({agent.name}): "
@@ -1016,11 +1280,20 @@ class Coordinator:
         self.db.update_task(task_id, status="fixing", phase="fix")
         self._broadcast_state()
 
+        settings = self.db.get_settings()
+        repo_path = Path(repo["path"])
+        repo_is_git = is_git_repo(repo_path)
+        auto_git = settings.get("auto_worktree", "true") == "true" and repo_is_git
+        branch = str(task.get("branch") or "")
+
         prompt = build_fix_prompt(
             pr_number,
             round_num,
             task.get("last_summary") or "",
             task.get("blocking_issues") or [],
+            worktree_dir=worktree_path if auto_git else None,
+            branch=branch,
+            auto_git=auto_git,
         )
         result = await self._run_turn_with_retries(
             task_id=task_id,
@@ -1033,6 +1306,7 @@ class Coordinator:
             schema_path=self.worker_schema_path,
             is_review=False,
             resume_conv_id=task.get("worker_conv_id") or "",
+            add_dirs=[repo_path] if repo_is_git else [],
         )
         if result is None:
             return False
@@ -1065,6 +1339,31 @@ class Coordinator:
             )
             return False
 
+        if auto_git and worktree_path.is_dir():
+            default_branch = await detect_default_branch(repo_path)
+            commit_msg = (
+                str(out.get("commit_message") or "").strip()
+                or f"fix: address PR #{pr_number} review round {round_num}"
+            )
+            cp_res = await commit_and_push_worktree(
+                worktree_path,
+                branch=branch,
+                default_branch=default_branch,
+                commit_message=commit_msg,
+                push=True,
+            )
+            if cp_res.error:
+                await self._escalate_needs_human(
+                    task,
+                    repo,
+                    issue_num,
+                    pr_number,
+                    f"Failed to commit/push fix round {round_num}: {cp_res.error}",
+                    status="needs_human",
+                    extra_fields={"worker_conv_id": conv_id, "last_summary": fix_summary},
+                )
+                return False
+
         self.db.update_task(
             task_id,
             status="reviewing",
@@ -1075,6 +1374,15 @@ class Coordinator:
             blocking_issues=[],
         )
         return True
+
+    @staticmethod
+    def _resolve_turn_mode(kind: str, settings: dict[str, str]) -> str:
+        """Select per-phase agy execution mode (defaulting review/fix to accept-edits)."""
+        if kind == "review":
+            return settings.get("review_agy_mode") or settings.get("agy_mode") or "accept-edits"
+        if kind == "fix":
+            return settings.get("fix_agy_mode") or settings.get("agy_mode") or "accept-edits"
+        return settings.get("agy_mode") or "auto"
 
     async def _run_turn_with_retries(
         self,
@@ -1089,6 +1397,7 @@ class Coordinator:
         schema_path: Path,
         is_review: bool,
         resume_conv_id: str,
+        add_dirs: list[Path] | None = None,
     ) -> AgentTurnResult | None:
         settings = self.db.get_settings()
         model, effort = self.resolve_turn_model_and_effort(repo, is_review=is_review)
@@ -1099,7 +1408,7 @@ class Coordinator:
         )
         qgroup = self.resolve_quota_group(repo, is_review=is_review)
 
-        mode = settings.get("agy_mode") or "auto"
+        mode = self._resolve_turn_mode(kind, settings)
         skip_perms = settings.get("skip_permissions") == "true"
 
         current_resume = resume_conv_id
@@ -1218,6 +1527,7 @@ class Coordinator:
                 effort=effort,
                 resume_conv_id=current_resume,
                 skip_permissions=skip_perms,
+                add_dirs=list(add_dirs or []),
             )
 
             try:

@@ -19,6 +19,18 @@
     "summary": {
       "type": "string",
       "description": "1-2 sentence technical rationale for the verdict."
+    },
+    "non_blocking_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "required": ["title", "body"]
+      },
+      "description": "Optional non-blocking follow-up issues for atc to triage automatically."
     }
   },
   "required": ["verdict", "blocking_issues", "triaged_issue_urls", "summary"]

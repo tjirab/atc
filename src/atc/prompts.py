@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from atc.config import SKILLS_DIR
 
+if TYPE_CHECKING:
+    from atc.providers.base import WorkItem
+    from atc.workflow import CheckResult
+
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+_MAX_ISSUE_BODY_CHARS = 12_000
 
 
 def load_builtin_skill(name: str) -> str:
@@ -16,9 +23,66 @@ def load_builtin_skill(name: str) -> str:
     return _FRONTMATTER_RE.sub("", raw, count=1).strip()
 
 
-def build_worker_prompt(item_id: str | int, *, command: str = "") -> str:
+def _format_work_item_section(item: WorkItem) -> str:
+    labels_str = ", ".join(item.labels) if item.labels else "(none)"
+    body = (item.body or "").strip()
+    if len(body) > _MAX_ISSUE_BODY_CHARS:
+        body = f"{body[:_MAX_ISSUE_BODY_CHARS]}\n\n... (issue body truncated)"
+    return (
+        f"## Pre-fetched Issue #{item.id}\n"
+        f"- **Title**: {item.title}\n"
+        f"- **URL**: {item.url or '-'}\n"
+        f"- **Labels**: {labels_str}\n\n"
+        f"{body or '(no description)'}\n"
+    )
+
+
+def build_worker_prompt(
+    item_id: str | int,
+    *,
+    command: str = "",
+    work_item: WorkItem | None = None,
+    worktree_dir: Path | None = None,
+    branch: str = "",
+    default_branch: str = "main",
+    auto_git: bool = False,
+) -> str:
     """Build the worker implementation prompt with unattended draft-PR guardrails."""
     prefix = command.strip()
+    issue_block = f"\n{_format_work_item_section(work_item)}" if work_item else ""
+
+    if auto_git and worktree_dir is not None:
+        overrides = (
+            "Unattended runner overrides (mandatory):\n"
+            f"1. Isolated worktree ALREADY provisioned and synced at `{worktree_dir}` "
+            f"on branch `{branch}` (base `origin/{default_branch}`). Your working directory "
+            "is already inside this worktree.\n"
+            "2. Do NOT run `gh issue view`, `git fetch`, `git worktree add`, `uv sync`, "
+            "`git commit`, `git push`, or `gh pr create` — `atc` handles all git and "
+            "GitHub PR lifecycle steps automatically after you finish.\n"
+            "3. Implement focused changes, write tests covering all new/modified lines "
+            "(aim for 100% diff coverage), and run the repository's own lint/test checks "
+            "until they pass.\n"
+            "4. If blocked by missing credentials, ambiguous requirements, or unresolvable "
+            "test failures, set `status` to \"blocked\" and explain why in `summary`.\n"
+            f"5. Return `worktree_dir` (`{worktree_dir}`), `branch` (`{branch}`), "
+            "`pr_number` (`0`), `pr_url` (`\"\"`), `summary`, and optional `commit_message`.\n"
+        )
+        if prefix:
+            return f"{prefix} {item_id}\n\n{overrides}{issue_block}"
+        return (
+            f"Implement task/issue #{item_id} inside the pre-provisioned worktree.\n\n"
+            f"{overrides}\n"
+            "Workflow:\n"
+            "1. Inspect the relevant modules, tests, and check configuration "
+            "(Makefile / pyproject.toml / package.json).\n"
+            "2. Write clean, surgical code changes and comprehensive tests.\n"
+            "3. Run the repository's lint, typecheck, test, and diff-coverage checks.\n"
+            "4. Leave the changes uncommitted (or committed on this feature branch) and "
+            "return the structured JSON summary.\n"
+            f"{issue_block}"
+        )
+
     overrides = (
         "Unattended runner overrides (mandatory):\n"
         "1. Implement the task in an isolated git worktree, running the repository's own "
@@ -32,13 +96,14 @@ def build_worker_prompt(item_id: str | int, *, command: str = "") -> str:
         "JSON response.\n"
     )
     if prefix:
-        return f"{prefix} {item_id}\n\n{overrides}"
+        return f"{prefix} {item_id}\n\n{overrides}{issue_block}"
 
     workflow = load_builtin_skill("process-task")
     return (
         f"Implement task/issue #{item_id} following the workflow below.\n\n"
         f"{overrides}\n"
         f"{workflow}\n"
+        f"{issue_block}"
     )
 
 
@@ -47,22 +112,68 @@ def build_review_prompt(
     queue_label: str,
     *,
     command: str = "",
+    pr_context: dict[str, Any] | None = None,
+    check_result: CheckResult | None = None,
+    issue_context: WorkItem | None = None,
 ) -> str:
     """Build the fresh code-review prompt forbidding code edits and self-feeding labels."""
     prefix = command.strip()
-    overrides = (
-        "Unattended runner overrides (mandatory):\n"
-        "1. Run the repository's own automated checks (inspect Makefile / pyproject.toml / "
-        "package.json if scripts differ from any default template).\n"
-        "2. Do NOT edit code, create commits, push, or merge the PR.\n"
-        "3. For any non-blocking follow-up issues you create, "
-        f"do NOT attach the '{queue_label}' label so the queue does not self-feed.\n"
-        "4. Set `verdict` to \"APPROVE\" ONLY if all blocking checks pass and "
-        "`blocking_issues` is empty; otherwise set \"REQUEST_CHANGES\" with concrete, "
-        "actionable items in `blocking_issues`.\n"
-    )
+    extra_sections: list[str] = []
+    prefetched = bool(pr_context or check_result)
+
+    if pr_context:
+        files_list = "\n".join(f"- `{f}`" for f in (pr_context.get("files") or [])) or "- (none)"
+        extra_sections.append(
+            "## Pre-fetched PR Context\n"
+            f"- **PR**: #{pr_context.get('number', review_id)} — {pr_context.get('title', '')}\n"
+            f"- **Branches**: `{pr_context.get('head_branch', '')}` -> "
+            f"`{pr_context.get('base_branch', 'main')}`\n"
+            f"- **Files**:\n{files_list}\n\n"
+            f"### PR Description\n{pr_context.get('body') or '(empty)'}\n\n"
+            f"### PR Diff\n```diff\n{pr_context.get('diff') or ''}\n```\n"
+        )
+    if issue_context:
+        extra_sections.append(_format_work_item_section(issue_context))
+    if check_result is not None:
+        cmds = ", ".join(f"`{c}`" for c in check_result.commands)
+        extra_sections.append(
+            "## Pre-run Automated Checks\n"
+            f"- **Commands**: {cmds}\n"
+            f"- **Passed**: {check_result.passed} ({check_result.duration_seconds:.2f}s)\n\n"
+            f"```\n{check_result.output}\n```\n"
+        )
+
+    context_block = ("\n" + "\n".join(extra_sections)) if extra_sections else ""
+
+    if prefetched:
+        overrides = (
+            "Unattended runner overrides (mandatory):\n"
+            "1. PR metadata, diff, and repository automated checks have ALREADY been "
+            "fetched/run below — do NOT re-run `gh pr view`, `gh pr diff`, `gh issue view`, "
+            "or `make check` unless inspecting something omitted/truncated.\n"
+            "2. Do NOT edit code, create commits, push, or merge the PR.\n"
+            "3. Do NOT run `gh issue create` directly; return any non-blocking follow-up "
+            "improvements in `non_blocking_issues` (`[{\"title\", \"body\"}]`) and `atc` "
+            f"will create them cleanly without the '{queue_label}' label.\n"
+            "4. Set `verdict` to \"APPROVE\" ONLY if all blocking checks pass and "
+            "`blocking_issues` is empty; otherwise set \"REQUEST_CHANGES\" with concrete, "
+            "actionable items in `blocking_issues`.\n"
+        )
+    else:
+        overrides = (
+            "Unattended runner overrides (mandatory):\n"
+            "1. Run the repository's own automated checks (inspect Makefile / pyproject.toml / "
+            "package.json if scripts differ from any default template).\n"
+            "2. Do NOT edit code, create commits, push, or merge the PR.\n"
+            "3. For any non-blocking follow-up issues you create, "
+            f"do NOT attach the '{queue_label}' label so the queue does not self-feed.\n"
+            "4. Set `verdict` to \"APPROVE\" ONLY if all blocking checks pass and "
+            "`blocking_issues` is empty; otherwise set \"REQUEST_CHANGES\" with concrete, "
+            "actionable items in `blocking_issues`.\n"
+        )
+
     if prefix:
-        return f"{prefix} {review_id}\n\n{overrides}"
+        return f"{prefix} {review_id}\n\n{overrides}{context_block}"
 
     workflow = load_builtin_skill("review")
     return (
@@ -70,6 +181,7 @@ def build_review_prompt(
         "following the workflow below.\n\n"
         f"{overrides}\n"
         f"{workflow}\n"
+        f"{context_block}"
     )
 
 
@@ -78,9 +190,28 @@ def build_fix_prompt(
     round_num: int,
     review_summary: str,
     blocking_issues: list[str],
+    *,
+    worktree_dir: Path | None = None,
+    branch: str = "",
+    auto_git: bool = False,
 ) -> str:
     """Build the resumed-worker fix prompt from reviewer findings."""
     bullets = "\n".join(f"- {item}" for item in blocking_issues)
+    if auto_git and worktree_dir is not None:
+        return (
+            f"Automated review round {round_num} for PR #{review_id} returned REQUEST_CHANGES.\n\n"
+            f"Review summary: {review_summary}\n\n"
+            f"You are working inside `{worktree_dir}` on branch `{branch}`. "
+            "Address ALL of the following blocking issues:\n"
+            f"{bullets}\n\n"
+            "After fixing:\n"
+            "1. Re-run the repository's lint, tests, and diff-coverage checks until all pass.\n"
+            "2. Do NOT run `git commit` or `git push` — `atc` will commit and push "
+            "automatically.\n"
+            "3. Return the updated JSON summary with `status` (\"done\" or \"blocked\"), "
+            "`pr_number`, `pr_url`, `branch`, `worktree_dir`, `summary`, and optional "
+            "`commit_message`.\n"
+        )
     return (
         f"Automated review round {round_num} for PR #{review_id} returned REQUEST_CHANGES.\n\n"
         f"Review summary: {review_summary}\n\n"

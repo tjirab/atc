@@ -14,6 +14,17 @@ from atc.config import DEFAULT_SETTINGS
 
 RESUMABLE_STATUSES = ("implementing", "reviewing", "fixing", "waiting_quota")
 ACTIVE_TASK_STATUSES = ("queued", "implementing", "reviewing", "fixing", "waiting_quota")
+NON_DUPLICATE_TOOLS: frozenset[str] = frozenset(
+    {
+        "update_steps",
+        "manage_task",
+        "edit_file",
+        "write_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "exit_plan_mode",
+    }
+)
 
 
 def utc_now_iso() -> str:
@@ -992,11 +1003,16 @@ class Database:
             if use_timestamps and t0 is not None and start_dts[idx] is not None:
                 start_off = max(0.0, (start_dts[idx] - t0).total_seconds())
                 fin_dt = self._parse_iso_ts(turn.get("finished_at"))
-                wall_dur = (
-                    max(dur, (fin_dt - start_dts[idx]).total_seconds())
-                    if fin_dt is not None
-                    else dur
-                )
+                if fin_dt is not None:
+                    actual_wall = max(0.0, (fin_dt - start_dts[idx]).total_seconds())
+                    # Guard against historical `--resume` rows whose cumulative duration
+                    # spans earlier turns in the same conversation.
+                    if actual_wall >= 1.0 and dur > actual_wall + 5.0:
+                        wall_dur = actual_wall
+                    else:
+                        wall_dur = max(dur, actual_wall)
+                else:
+                    wall_dur = dur
                 end_off = start_off + wall_dur
             else:
                 start_off = cursor
@@ -1084,18 +1100,38 @@ class Database:
             tsteps = turn.get("steps") or []
 
             # Duplicate tool-call detection within the same turn.
-            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            for st in tsteps:
+            prev_llm_end = 0.0
+            effective_durs: dict[int, float] = {}
+            for st_pos, st in enumerate(tsteps):
+                dur = float(st.get("duration_seconds") or 0.0)
+                if st.get("step_type") == "agent_response":
+                    end_off = float(st.get("end_offset_seconds") or 0.0)
+                    if end_off > prev_llm_end:
+                        prev_llm_end = end_off
+                else:
+                    start_off = st.get("start_offset_seconds")
+                    end_off = st.get("end_offset_seconds")
+                    if (
+                        start_off is not None
+                        and end_off is not None
+                        and float(end_off) > float(start_off)
+                        and prev_llm_end > float(start_off)
+                    ):
+                        dur = max(0.0, float(end_off) - prev_llm_end)
+                    effective_durs[st_pos] = dur
+
+            groups: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
+            for st_pos, st in enumerate(tsteps):
                 tname = str(st.get("tool_name") or "")
                 lbl = str(st.get("label") or "")
-                if tname and lbl:
-                    groups.setdefault((tname, lbl), []).append(st)
+                if tname and lbl and tname.lower() not in NON_DUPLICATE_TOOLS:
+                    groups.setdefault((tname, lbl), []).append((st_pos, st))
             for (tname, lbl), grp in groups.items():
                 if len(grp) >= 2:
-                    for dup_step in grp[1:]:
+                    for _, dup_step in grp[1:]:
                         dup_step["is_duplicate"] = True
                     wasted = round(
-                        sum(float(s.get("duration_seconds") or 0.0) for s in grp[1:]), 2
+                        sum(effective_durs.get(pos, 0.0) for pos, _ in grp[1:]), 2
                     )
                     duplicate_tool_calls.append(
                         {
@@ -1249,7 +1285,10 @@ class Database:
         """Aggregate same-turn repeated `(tool_name, label)` rows across analytics turns."""
         by_turn_key: dict[tuple[int, str, str], list[float]] = {}
         for r in rows:
-            key = (int(r["turn_id"]), str(r["tool_name"]), str(r["label"]))
+            tname = str(r["tool_name"])
+            if tname.lower() in NON_DUPLICATE_TOOLS:
+                continue
+            key = (int(r["turn_id"]), tname, str(r["label"]))
             by_turn_key.setdefault(key, []).append(float(r["duration_seconds"] or 0.0))
 
         extra_total = 0

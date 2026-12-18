@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from atc.agents import (
     AgentRegistry,
     AgentTurnRequest,
@@ -16,7 +18,7 @@ from atc.agents import (
 )
 from atc.coordinator import Coordinator
 from atc.db import Database
-from atc.providers import TaskProviderRegistry, WorkItem
+from atc.providers import TaskProviderError, TaskProviderRegistry, WorkItem
 
 
 def make_quota(five_h: float = 0.9, weekly: float = 0.9) -> QuotaReport:
@@ -895,3 +897,374 @@ async def test_coordinator_activity_and_poll_clock_edge_branches(tmp_path: Path)
     finished_77 = [t for t in db.list_tasks() if t["issue_number"] == 77]
     assert len(finished_77) == 1
     assert finished_77[0]["status"] == "approved"
+
+
+async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Python worktree provisioning, commit/push, draft PR, fast-fail checks, and triage."""
+    import subprocess
+
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    repo_dir = tmp_path / "myproj"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "dev@example.com")
+    _git(repo_dir, "config", "user.name", "Dev")
+    (repo_dir / "Makefile").write_text("check:\n\t@python3 check_ok.py\n", encoding="utf-8")
+    (repo_dir / "check_ok.py").write_text("print('ok')\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "chore: init")
+    _git(repo_dir, "remote", "add", "origin", str(remote))
+    _git(repo_dir, "push", "-u", "origin", "main")
+    _git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    _git(repo_dir, "fetch", "origin")
+    _git(repo_dir, "remote", "set-head", "origin", "main")
+
+    monkeypatch.setenv("AGENT_WORKTREES_DIR", str(tmp_path / "wt-root"))
+
+    class RichTaskProvider(FakeTaskProvider):
+        def __init__(self, queued: list[WorkItem]) -> None:
+            super().__init__(queued)
+            self.drafts: list[tuple[str, str, str, str]] = []
+            self.followups: list[tuple[str, str, set[str]]] = []
+
+        async def get_item(self, workspace: Path, item_id: str) -> WorkItem:
+            return WorkItem(
+                id=str(item_id),
+                title="Add feature X",
+                url="https://github.com/o/r/issues/11",
+                body="Implement X cleanly.",
+                labels=["enhancement", "auto-ready"],
+            )
+
+        async def create_draft_review(
+            self,
+            workspace: Path,
+            *,
+            branch: str,
+            base_branch: str,
+            title: str,
+            body: str,
+        ) -> tuple[int, str]:
+            self.drafts.append((branch, base_branch, title, body))
+            return 88, "https://github.com/o/r/pull/88"
+
+        async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            return {
+                "number": 88,
+                "title": "feat: add X",
+                "body": "Closes #11",
+                "head_branch": "feat/11-add-feature-x",
+                "base_branch": "main",
+                "files": ["feature.txt"],
+                "diff": "+hello",
+            }
+
+        async def create_followup_item(
+            self,
+            workspace: Path,
+            *,
+            title: str,
+            body: str,
+            labels: list[str] | None = None,
+            excluded_labels: set[str] | None = None,
+        ) -> str:
+            self.followups.append((title, body, set(excluded_labels or set())))
+            return "https://github.com/o/r/issues/99"
+
+    class ScriptedGitAgent(FakeAgentProvider):
+        async def run_turn(
+            self,
+            request: AgentTurnRequest,
+            on_event: EventCallback | None = None,
+        ) -> AgentTurnResult:
+            res = await super().run_turn(request, on_event=on_event)
+            if len(self.requests) == 1:
+                # Worker writes a failing check first so round 1 pre-review fast-fails!
+                _git(request.workdir, "config", "user.email", "dev@example.com")
+                _git(request.workdir, "config", "user.name", "Dev")
+                (request.workdir / "check_ok.py").write_text(
+                    "import sys; sys.exit(1)\n", encoding="utf-8"
+                )
+            elif len(self.requests) == 2:
+                # Fix turn repairs the check without running git commit/push
+                (request.workdir / "check_ok.py").write_text("print('fixed')\n", encoding="utf-8")
+            return res
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.add_repo("myproj", str(repo_dir), max_rounds=3)
+
+    provider = RichTaskProvider(
+        queued=[WorkItem(id="11", title="Add feature X", url="https://github.com/o/r/issues/11")]
+    )
+    agy = ScriptedGitAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-11",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 0,
+                    "pr_url": "",
+                    "branch": "",
+                    "worktree_dir": "",
+                    "summary": "Implemented X",
+                    "commit_message": "feat: add feature X",
+                },
+                response_text="",
+                usage=TokenUsage(100, 20, 0, 0, 120),
+                duration_seconds=2.0,
+                num_turns=1,
+            ),
+            # Note: Review round 1 is skipped entirely because pre-review `make check` fails!
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-11",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 88,
+                    "pr_url": "https://github.com/o/r/pull/88",
+                    "branch": "feat/11-add-feature-x",
+                    "worktree_dir": "",
+                    "summary": "Fixed check",
+                },
+                response_text="",
+                usage=TokenUsage(50, 10, 0, 0, 60),
+                duration_seconds=1.0,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-11",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "triaged_issue_urls": [],
+                    "summary": "Clean",
+                    "non_blocking_issues": [
+                        "non-dict entry",
+                        {"title": "chore: polish", "body": "Minor cleanup"},
+                        {"title": "", "body": "skip empty"},
+                    ],
+                },
+                response_text="",
+                usage=TokenUsage(40, 10, 0, 0, 50),
+                duration_seconds=1.0,
+                num_turns=1,
+            ),
+        ],
+    )
+
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+    task = await coord._select_next_task()
+    assert task is not None
+    await coord._execute_task(task)
+
+    finished = db.get_task(task["id"])
+    assert finished is not None
+    assert finished["status"] == "approved"
+    assert finished["pr_number"] == 88
+    assert finished["round"] == 2
+    assert len(agy.requests) == 3  # implement, fix, review r2 (review r1 fast-failed!)
+    assert agy.requests[0].mode == "auto"
+    assert agy.requests[0].add_dirs == [repo_dir]
+    assert agy.requests[1].mode == "accept-edits"  # fix turn
+    assert agy.requests[2].mode == "accept-edits"  # review turn
+    assert "Pre-fetched Issue #11" in agy.requests[0].prompt
+    assert "Do NOT run `git commit`" in agy.requests[1].prompt
+    assert "Pre-fetched PR Context" in agy.requests[2].prompt
+    assert "Pre-run Automated Checks" in agy.requests[2].prompt
+    assert len(provider.drafts) == 1
+    assert len(provider.followups) == 1
+    assert provider.followups[0][0] == "chore: polish"
+    assert "auto-ready" in provider.followups[0][2]
+
+    # Verify branch was pushed to bare remote
+    assert "feat/11-add-feature-x" in _git(remote, "branch", "--list")
+
+
+async def test_auto_worktree_failure_and_prereview_max_rounds_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover provision failure, commit/PR failure, and pre-review check max_rounds escalation."""
+    import subprocess
+
+    repo_dir = tmp_path / "edgeproj"
+    repo_dir.mkdir()
+    for cmd in (
+        ["git", "init", "-b", "main"],
+        ["git", "config", "user.email", "d@e.com"],
+        ["git", "config", "user.name", "D"],
+    ):
+        subprocess.run(cmd, cwd=str(repo_dir), check=True, capture_output=True)
+    (repo_dir / "Makefile").write_text("check:\n\t@exit 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True
+    )
+
+    monkeypatch.setenv("AGENT_WORKTREES_DIR", str(tmp_path / "wt-edge"))
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    repo = db.add_repo("edgeproj", str(repo_dir), max_rounds=1)
+
+    # 1) Worktree provision failure -> failed
+    async def fail_provision(*args, **kwargs):
+        raise RuntimeError("worktree boom")
+
+    monkeypatch.setattr("atc.coordinator.provision_worktree", fail_provision)
+    provider = FakeTaskProvider(
+        queued=[WorkItem(id="1", title="T1", url="https://github.com/o/r/issues/1")]
+    )
+    agy = FakeAgentProvider("agy", make_quota(), [])
+    agent_reg, tp_reg = make_registries([agy], provider)
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+    t1 = await coord._select_next_task()
+    assert t1 is not None
+    await coord._execute_task(t1)
+    t1_done = db.get_task(t1["id"])
+    assert t1_done is not None and t1_done["status"] == "failed"
+
+    # 2) Pre-review check failure at max_rounds=1 -> needs_human
+    t2 = db.create_task(
+        repo["id"],
+        2,
+        issue_title="T2",
+        status="reviewing",
+        phase="review",
+        round_num=1,
+        max_rounds=1,
+    )
+    db.update_task(t2["id"], pr_number=5, worktree_dir=str(repo_dir), branch="feat/2")
+    await coord._execute_task(db.get_task(t2["id"]) or t2)
+    t2_done = db.get_task(t2["id"])
+    assert t2_done is not None and t2_done["status"] == "needs_human"
+
+    # 3) Worker succeeds with no commits ahead -> needs_human
+    monkeypatch.undo()
+    monkeypatch.setenv("AGENT_WORKTREES_DIR", str(tmp_path / "wt-edge"))
+    t3 = db.create_task(repo["id"], 3, issue_title="T3", status="queued", phase="implement")
+    agy.turns = [
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="w3",
+            structured_output={
+                "status": "done",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "",
+                "worktree_dir": "",
+                "summary": "Nothing changed",
+            },
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.5,
+            num_turns=1,
+        )
+    ]
+    await coord._execute_task(db.get_task(t3["id"]) or t3)
+    t3_done = db.get_task(t3["id"])
+    assert t3_done is not None and t3_done["status"] == "needs_human"
+
+    # 4) Draft PR creation failure & fix commit/push failure -> needs_human
+    from atc.workflow import CommitPushResult
+
+    async def ok_cp(*args, **kwargs):
+        return CommitPushResult(
+            committed=True, commit_sha="abc", pushed=True, has_changes_ahead=True
+        )
+
+    async def fail_cp(*args, **kwargs):
+        return CommitPushResult(
+            committed=False, commit_sha="", pushed=False, has_changes_ahead=False, error="push err"
+        )
+
+    class FailDraftProvider(FakeTaskProvider):
+        async def create_draft_review(self, *args, **kwargs):
+            raise TaskProviderError("gh pr create failed")
+
+    monkeypatch.setattr("atc.coordinator.commit_and_push_worktree", ok_cp)
+    fail_agents, fail_tps = make_registries([agy], FailDraftProvider())
+    coord_fail_pr = Coordinator(db, agents=fail_agents, task_providers=fail_tps)
+    t4 = db.create_task(repo["id"], 4, issue_title="T4", status="queued", phase="implement")
+    agy.turns = [
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="w4",
+            structured_output={
+                "status": "done",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "",
+                "worktree_dir": "",
+                "summary": "Changed",
+            },
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.5,
+            num_turns=1,
+        )
+    ]
+    await coord_fail_pr._execute_task(db.get_task(t4["id"]) or t4)
+    t4_done = db.get_task(t4["id"])
+    assert t4_done is not None and t4_done["status"] == "needs_human"
+
+    # 4b) Auto-worktree with provider lacking create_draft_review & pr_number=0 -> needs_human
+    t4b = db.create_task(repo["id"], 40, issue_title="T4b", status="queued", phase="implement")
+    agy.turns = [
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="w4b",
+            structured_output={
+                "status": "done",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "",
+                "worktree_dir": "",
+                "summary": "No draft helper",
+            },
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.5,
+            num_turns=1,
+        )
+    ]
+    await coord._execute_task(db.get_task(t4b["id"]) or t4b)
+    t4b_done = db.get_task(t4b["id"])
+    assert t4b_done is not None and t4b_done["status"] == "needs_human"
+
+    monkeypatch.setattr("atc.coordinator.commit_and_push_worktree", fail_cp)
+    t5 = db.create_task(repo["id"], 5, issue_title="T5", status="fixing", phase="fix")
+    db.update_task(t5["id"], pr_number=55, worktree_dir=str(repo_dir), branch="feat/5")
+    agy.turns = [
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="w5",
+            structured_output={
+                "status": "done",
+                "pr_number": 55,
+                "pr_url": "",
+                "branch": "feat/5",
+                "worktree_dir": str(repo_dir),
+                "summary": "Fixed",
+            },
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.5,
+            num_turns=1,
+        )
+    ]
+    await coord._execute_task(db.get_task(t5["id"]) or t5)
+    t5_done = db.get_task(t5["id"])
+    assert t5_done is not None and t5_done["status"] == "needs_human"

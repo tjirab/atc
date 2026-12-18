@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -19,6 +19,8 @@ class WorkItem:
     title: str
     url: str
     state: str = "OPEN"
+    body: str = ""
+    labels: list[str] = field(default_factory=list)
 
 
 @runtime_checkable

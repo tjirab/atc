@@ -25,6 +25,10 @@
     "summary": {
       "type": "string",
       "description": "Concise technical summary of changes or why the task is blocked."
+    },
+    "commit_message": {
+      "type": "string",
+      "description": "Optional conventional commit message when atc handles commit/push."
     }
   },
   "required": ["status", "pr_number", "pr_url", "branch", "worktree_dir", "summary"]

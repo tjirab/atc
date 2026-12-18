@@ -162,6 +162,7 @@ class AgentTurnRequest:
     effort: str = ""
     resume_conv_id: str = ""
     skip_permissions: bool = False
+    add_dirs: list[Path] = field(default_factory=list)
 
 
 @dataclass(slots=True)
