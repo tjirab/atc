@@ -214,6 +214,33 @@ class LocalTaskProvider:
         if changed:
             self._save(workspace, data)
 
+    async def update_review(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+    ) -> None:
+        """Update title and/or body of a stored local review entry."""
+        if title is None and body is None:
+            return
+        data = self._load(workspace)
+        changed = False
+        for entry in data["tasks"]:
+            if str(entry.get("id")) == str(review_id) or str(entry.get("pr_number")) == str(
+                review_id
+            ):
+                if title is not None:
+                    entry["title"] = title
+                    changed = True
+                if body is not None:
+                    entry["body"] = body
+                    changed = True
+                break
+        if changed:
+            self._save(workspace, data)
+
     async def post_comment(
         self, workspace: Path, target_kind: str, target_id: str, body: str
     ) -> None:

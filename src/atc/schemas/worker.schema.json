@@ -28,7 +28,21 @@
     },
     "commit_message": {
       "type": "string",
-      "description": "Optional conventional commit message when atc handles commit/push."
+      "description": "Optional conventional commit message when atc handles commit/push (<=72-char conventional subject, no '(closes #N)' suffix)."
+    },
+    "pr_title": {
+      "type": "string",
+      "description": "Optional conventional PR title (<=72 chars, no '(closes #N)' suffix)."
+    },
+    "pr_changes": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Optional list of concise markdown bullet items for the PR Summary (wrap file paths, symbols, commands, shell vars, and workflow expressions in backticks)."
+    },
+    "verification_notes": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Optional list of verification commands and observed pass/fail results."
     }
   },
   "required": ["status", "pr_number", "pr_url", "branch", "worktree_dir", "summary"]

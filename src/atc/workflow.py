@@ -14,6 +14,35 @@ from atc.agents.base import subprocess_session_kwargs, terminate_process_group
 
 _FIX_LABELS = frozenset({"bug", "fix", "bugfix", "defect"})
 _CHORE_LABELS = frozenset({"chore", "docs", "documentation", "maintenance", "ci", "dependencies"})
+_CONVENTIONAL_TYPE_TO_BRANCH: dict[str, str] = {
+    "fix": "fix",
+    "bugfix": "fix",
+    "chore": "chore",
+    "docs": "chore",
+    "doc": "chore",
+    "ci": "chore",
+    "build": "chore",
+    "style": "chore",
+    "test": "chore",
+    "tests": "chore",
+    "feat": "feat",
+    "feature": "feat",
+    "refactor": "feat",
+    "perf": "feat",
+}
+_CONVENTIONAL_PREFIX_RE = re.compile(
+    r"^(?P<type>feat|feature|fix|bugfix|chore|docs|doc|ci|build|refactor|perf|tests?|style)"
+    r"(?:\([^)]+\))?!?\s*:\s*",
+    re.IGNORECASE,
+)
+_TRAILING_CLOSES_RE = re.compile(
+    r"(?:\s*\(\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#\d+\s*\)"
+    r"|(?:\s*[,;-]?\s*\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#\d+))+\s*$",
+    re.IGNORECASE,
+)
+_VERIFICATION_SECTION_RE = re.compile(
+    r"(?:^|\n)(## Verification\s*\n(?P<body>[\s\S]*?))(?=\n## |\nCloses #\d+|\Z)"
+)
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _MAKEFILE_CHECK_RE = re.compile(r"^check\s*:", re.MULTILINE)
 _MAX_CMD_OUTPUT_CHARS = 4000
@@ -94,24 +123,114 @@ def is_git_repo(path: Path) -> bool:
     return (path / ".git").exists()
 
 
+def _truncate_slug(slug: str, max_len: int = 40) -> str:
+    if len(slug) <= max_len:
+        return slug
+    cut = slug[: max_len + 1].rfind("-")
+    if cut >= max_len // 2:
+        return slug[:cut].rstrip("-")
+    return slug[:max_len].rstrip("-")
+
+
+def _truncate_subject(text: str, max_len: int) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[: max_len + 1].rfind(" ")
+    sliced = cleaned[:cut] if cut >= max_len // 2 else cleaned[:max_len]
+    return sliced.rstrip(" ,;:-")
+
+
 def derive_branch_name(
     issue_id: str | int,
     title: str,
     labels: list[str] | None = None,
 ) -> str:
     """Derive a conventional `<prefix>/<issue_id>-<slug>` branch name from issue metadata."""
-    lowered_labels = {str(lbl).strip().lower() for lbl in (labels or []) if str(lbl).strip()}
-    if lowered_labels & _FIX_LABELS:
-        prefix = "fix"
-    elif lowered_labels & _CHORE_LABELS:
-        prefix = "chore"
+    stripped_title = title.strip()
+    conv_match = _CONVENTIONAL_PREFIX_RE.match(stripped_title)
+    if conv_match:
+        prefix = _CONVENTIONAL_TYPE_TO_BRANCH[conv_match.group("type").lower()]
+        slug_source = stripped_title[conv_match.end() :]
     else:
-        prefix = "feat"
+        lowered_labels = {str(lbl).strip().lower() for lbl in (labels or []) if str(lbl).strip()}
+        if lowered_labels & _FIX_LABELS:
+            prefix = "fix"
+        elif lowered_labels & _CHORE_LABELS:
+            prefix = "chore"
+        else:
+            prefix = "feat"
+        slug_source = title
 
-    slug = _SLUG_RE.sub("-", title.lower()).strip("-")[:40].rstrip("-")
+    slug = _SLUG_RE.sub("-", slug_source.lower()).strip("-")
+    slug = _truncate_slug(slug, max_len=40)
     if not slug:
         slug = "task"
     return f"{prefix}/{issue_id}-{slug}"
+
+
+def format_pr_title(
+    raw_title: str | None,
+    *,
+    fallback_prefix: str,
+    fallback_title: str,
+    max_len: int = 100,
+) -> str:
+    """Normalize a PR title without trailing `(closes #N)` suffixes or double prefixes."""
+    first_line = next((ln.strip() for ln in (raw_title or "").splitlines() if ln.strip()), "")
+    candidate = _TRAILING_CLOSES_RE.sub("", first_line).strip()
+    if not candidate:
+        cleaned_fallback = _TRAILING_CLOSES_RE.sub("", fallback_title.strip()).strip()
+        if _CONVENTIONAL_PREFIX_RE.match(cleaned_fallback):
+            candidate = cleaned_fallback
+        elif cleaned_fallback:
+            candidate = f"{fallback_prefix}: {cleaned_fallback}"
+        else:
+            candidate = f"{fallback_prefix}: update"
+    return _truncate_subject(candidate, max_len=max_len)
+
+
+def format_commit_message(
+    raw_message: str | None,
+    *,
+    fallback_prefix: str,
+    fallback_title: str,
+    max_subject_len: int = 72,
+) -> str:
+    """Normalize a conventional commit message with a bounded subject line."""
+    lines = (raw_message or "").splitlines()
+    subject = ""
+    body_start = len(lines)
+    for idx, ln in enumerate(lines):
+        if ln.strip():
+            subject = _TRAILING_CLOSES_RE.sub("", ln.strip()).strip()
+            body_start = idx + 1
+            break
+
+    if not subject:
+        subject = format_pr_title(
+            "",
+            fallback_prefix=fallback_prefix,
+            fallback_title=fallback_title,
+            max_len=max_subject_len,
+        )
+    else:
+        subject = _truncate_subject(subject, max_len=max_subject_len)
+
+    body = "\n".join(lines[body_start:]).strip()
+    return f"{subject}\n\n{body}" if body else subject
+
+
+async def get_head_sha(worktree_path: Path) -> str:
+    """Return the current `HEAD` commit SHA in `worktree_path`, or `""` on failure."""
+    rc, out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
+        cwd=worktree_path,
+        timeout_seconds=10.0,
+    )
+    if rc == 0 and out:
+        return out.splitlines()[0].strip()
+    return ""
 
 
 def compute_worktree_dir(
@@ -456,19 +575,62 @@ async def commit_and_push_worktree(
     )
 
 
+def _automated_check_lines(check_result: CheckResult) -> list[str]:
+    status = "PASS" if check_result.passed else "FAIL"
+    cmds = ", ".join(f"`{c}`" for c in check_result.commands) or "(none)"
+    dur = f" ({check_result.duration_seconds:.1f}s)" if check_result.duration_seconds > 0 else ""
+    lines = [f"- Automated checks: **{status}**{dur} — {cmds}"]
+    if not check_result.passed and check_result.failed_command:
+        lines.append(f"- Failed command: `{check_result.failed_command}`")
+    return lines
+
+
+def _normalize_bullets(items: list[str] | None) -> list[str]:
+    cleaned: list[str] = []
+    for item in items or []:
+        if not isinstance(item, str):
+            continue
+        text = item.strip().lstrip("-*•").strip()
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def _format_verification_section(
+    check_result: CheckResult | None,
+    verification_notes: list[str] | None = None,
+) -> str:
+    bullets: list[str] = []
+    if check_result is not None:
+        bullets.extend(_automated_check_lines(check_result))
+    for note in _normalize_bullets(verification_notes):
+        bullets.append(f"- {note}")
+    if not bullets:
+        return ""
+    return "## Verification\n\n" + "\n".join(bullets)
+
+
 def format_pr_body(
     worktree_path: Path,
     *,
     issue_id: str | int,
     summary: str,
+    changes: list[str] | None = None,
+    verification_notes: list[str] | None = None,
     check_result: CheckResult | None = None,
 ) -> str:
-    """Build a concise Pull Request description referencing `issue_id`."""
-    sections: list[str] = [f"## Summary\n\n{summary.strip() or f'Resolve #{issue_id}.'}"]
-    if check_result is not None:
-        status = "PASS" if check_result.passed else "FAIL"
-        cmds = ", ".join(f"`{c}`" for c in check_result.commands)
-        sections.append(f"## Verification\n\n- Automated checks ({status}): {cmds}")
+    """Build a structured Pull Request description referencing `issue_id`."""
+    clean_changes = _normalize_bullets(changes)
+    if clean_changes:
+        summary_body = "\n".join(f"- {c}" for c in clean_changes)
+    else:
+        summary_body = summary.strip() or f"Resolve #{issue_id}."
+
+    sections: list[str] = [f"## Summary\n\n{summary_body}"]
+
+    verification = _format_verification_section(check_result, verification_notes)
+    if verification:
+        sections.append(verification)
 
     template_path = worktree_path / ".github" / "pull_request_template.md"
     if template_path.is_file():
@@ -478,3 +640,35 @@ def format_pr_body(
 
     sections.append(f"Closes #{issue_id}")
     return "\n\n".join(sections) + "\n"
+
+
+def update_pr_body_verification(existing_body: str, check_result: CheckResult) -> str:
+    """Refresh or insert the `## Verification` automated-check lines in a PR body."""
+    fresh_lines = _automated_check_lines(check_result)
+    match = _VERIFICATION_SECTION_RE.search(existing_body)
+    if match:
+        kept_lines = [
+            ln
+            for ln in match.group("body").splitlines()
+            if ln.strip()
+            and not ln.lstrip().startswith("- Automated checks:")
+            and not ln.lstrip().startswith("- Failed command:")
+        ]
+        replacement = "## Verification\n\n" + "\n".join(fresh_lines + kept_lines) + "\n"
+        updated = existing_body[: match.start(1)] + replacement + existing_body[match.end(1) :]
+        return updated.strip() + "\n"
+
+    section = _format_verification_section(check_result)
+    body = existing_body.strip()
+    if not body:
+        return section + "\n"
+
+    for marker in ("## Checklist", "Closes #"):
+        idx = body.find(marker)
+        if idx != -1:
+            before = body[:idx].rstrip()
+            after = body[idx:].lstrip()
+            parts = [p for p in (before, section, after) if p]
+            return "\n\n".join(parts) + "\n"
+
+    return f"{body}\n\n{section}\n"

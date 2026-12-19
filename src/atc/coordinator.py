@@ -27,14 +27,19 @@ from atc.db import Database
 from atc.prompts import build_fix_prompt, build_review_prompt, build_worker_prompt
 from atc.providers import TaskProvider, TaskProviderError, TaskProviderRegistry, WorkItem
 from atc.workflow import (
+    CheckResult,
     WorktreeSetup,
     commit_and_push_worktree,
     derive_branch_name,
     detect_default_branch,
+    format_commit_message,
     format_pr_body,
+    format_pr_title,
+    get_head_sha,
     is_git_repo,
     provision_worktree,
     run_repo_checks,
+    update_pr_body_verification,
 )
 
 
@@ -179,6 +184,7 @@ class Coordinator:
         self._stop_requested = False
         self._rr_index = 0
         self._last_quota_refresh = 0.0
+        self._last_check_results: dict[int, tuple[str, CheckResult]] = {}
 
     # --- Provider Resolution ---
 
@@ -815,6 +821,7 @@ class Coordinator:
             else:
                 raise
         finally:
+            self._last_check_results.pop(task_id, None)
             self.active_task_id = None
             self.active_turn_tokens = TokenUsage().to_dict()
             self._broadcast_state()
@@ -965,9 +972,10 @@ class Coordinator:
 
         if wt_setup is not None and pr_number <= 0:
             prefix = branch.split("/", 1)[0] if "/" in branch else "feat"
-            commit_msg = (
-                str(out.get("commit_message") or "").strip()
-                or f"{prefix}: {issue_title} (closes #{issue_num})"
+            commit_msg = format_commit_message(
+                str(out.get("commit_message") or out.get("pr_title") or ""),
+                fallback_prefix=prefix,
+                fallback_title=issue_title,
             )
             cp_res = await commit_and_push_worktree(
                 wt_path,
@@ -994,10 +1002,31 @@ class Coordinator:
                 )
                 return False
 
+            check_res = await run_repo_checks(wt_path)
+            if check_res is not None and cp_res.commit_sha:
+                self._last_check_results[task_id] = (cp_res.commit_sha, check_res)
+
             create_draft = getattr(provider, "create_draft_review", None)
             if callable(create_draft):
-                pr_title = commit_msg.splitlines()[0][:120]
-                pr_body = format_pr_body(wt_path, issue_id=issue_num, summary=summary)
+                pr_title = format_pr_title(
+                    str(out.get("pr_title") or out.get("commit_message") or ""),
+                    fallback_prefix=prefix,
+                    fallback_title=issue_title,
+                )
+                pr_changes = [
+                    str(x) for x in (out.get("pr_changes") or []) if isinstance(x, str)
+                ]
+                verification_notes = [
+                    str(x) for x in (out.get("verification_notes") or []) if isinstance(x, str)
+                ]
+                pr_body = format_pr_body(
+                    wt_path,
+                    issue_id=issue_num,
+                    summary=summary,
+                    changes=pr_changes,
+                    verification_notes=verification_notes,
+                    check_result=check_res,
+                )
                 try:
                     pr_number, pr_url = await create_draft(
                         repo_path,
@@ -1080,7 +1109,16 @@ class Coordinator:
         review_cmd = settings.get("review_command", "")
         repo_is_git = is_git_repo(repo_path)
 
-        check_res = await run_repo_checks(worktree_path) if worktree_path.is_dir() else None
+        check_res: CheckResult | None = None
+        if worktree_path.is_dir():
+            head_sha = await get_head_sha(worktree_path)
+            cached = self._last_check_results.get(task_id)
+            if head_sha and cached is not None and cached[0] == head_sha:
+                check_res = cached[1]
+            else:
+                check_res = await run_repo_checks(worktree_path)
+                if check_res is not None and head_sha:
+                    self._last_check_results[task_id] = (head_sha, check_res)
         if check_res is not None and not check_res.passed:
             summary = f"Pre-review automated checks failed ({check_res.failed_command})."
             blocking = [f"Automated check `{check_res.failed_command}` failed:\n{check_res.output}"]
@@ -1123,6 +1161,15 @@ class Coordinator:
         if callable(get_ctx):
             with contextlib.suppress(TaskProviderError):
                 pr_context = await get_ctx(repo_path, str(pr_number))
+
+        update_review = getattr(provider, "update_review", None)
+        if check_res is not None and pr_context and callable(update_review):
+            existing_body = str(pr_context.get("body") or "")
+            updated_body = update_pr_body_verification(existing_body, check_res)
+            if updated_body != existing_body:
+                with contextlib.suppress(TaskProviderError):
+                    await update_review(repo_path, str(pr_number), body=updated_body)
+                    pr_context["body"] = updated_body
 
         issue_context: WorkItem | None = None
         if pr_context or (settings.get("auto_worktree", "true") == "true" and repo_is_git):
@@ -1341,9 +1388,10 @@ class Coordinator:
 
         if auto_git and worktree_path.is_dir():
             default_branch = await detect_default_branch(repo_path)
-            commit_msg = (
-                str(out.get("commit_message") or "").strip()
-                or f"fix: address PR #{pr_number} review round {round_num}"
+            commit_msg = format_commit_message(
+                str(out.get("commit_message") or ""),
+                fallback_prefix="fix",
+                fallback_title=f"address PR #{pr_number} review round {round_num}",
             )
             cp_res = await commit_and_push_worktree(
                 worktree_path,
