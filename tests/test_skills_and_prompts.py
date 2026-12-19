@@ -127,6 +127,47 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     )
     assert "Do NOT run `git commit` or `git push`" in fix_auto
 
+    worker_guided = build_worker_prompt(
+        7,
+        work_item=item,
+        worktree_dir=tmp_path,
+        branch="feat/7-improve-live-panel",
+        auto_git=True,
+        human_guidance="Run uv sync --all-extras first.",
+    )
+    assert "## Human Guidance" in worker_guided
+    assert "Run uv sync --all-extras first." in worker_guided
+
+    fix_pre_pr = build_fix_prompt(
+        0,
+        1,
+        "Auto-commit/push failed",
+        ["Automated `git push` failed:\nModuleNotFoundError: No module named 'sqlmesh'"],
+        worktree_dir=tmp_path,
+        branch="chore/548-demo",
+        auto_git=True,
+        issue_number=548,
+        human_guidance="Sync all extras before testing.",
+    )
+    assert "issue #548" in fix_pre_pr
+    assert "chore/548-demo" in fix_pre_pr
+    assert "ModuleNotFoundError" in fix_pre_pr
+    assert "## Human Guidance" in fix_pre_pr
+    assert "Sync all extras before testing." in fix_pre_pr
+
+    fix_guidance_only = build_fix_prompt(
+        0,
+        1,
+        "",
+        [],
+        worktree_dir=tmp_path,
+        branch="chore/548-demo",
+        auto_git=True,
+        issue_number=548,
+        human_guidance="Re-run with extras",
+    )
+    assert "Apply the human guidance above" in fix_guidance_only
+
 
 def test_cli_list_providers_marks_claude_and_codex_experimental(
     capsys: pytest.CaptureFixture[str],

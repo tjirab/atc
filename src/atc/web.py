@@ -132,6 +132,10 @@ class TriggerIssueRequest(BaseModel):
     provider: str | None = None
 
 
+class RetryTaskRequest(BaseModel):
+    guidance: str = ""
+
+
 def create_app(
     db: Database,
     coordinator: Coordinator | None = None,
@@ -192,6 +196,7 @@ def create_app(
                 "task": audit["task"],
                 "turns": audit["turns"],
                 "audit": audit,
+                "escalation": audit.get("escalation"),
             },
         )
 
@@ -496,9 +501,12 @@ def create_app(
         return JSONResponse({"task": task, "snapshot": coord.snapshot()}, status_code=201)
 
     @app.post("/api/tasks/{task_id}/retry")
-    async def retry_task(task_id: int) -> JSONResponse:
+    async def retry_task(task_id: int, body: RetryTaskRequest | None = None) -> JSONResponse:
         try:
-            task = await coord.retry_task(task_id)
+            task = await coord.retry_task(
+                task_id,
+                guidance=body.guidance if body else "",
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse({"task": task, "snapshot": coord.snapshot()})

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from atc.config import DEFAULT_SETTINGS
+from atc.escalation import analyze_escalation
 
 RESUMABLE_STATUSES = ("implementing", "reviewing", "fixing", "waiting_quota")
 ACTIVE_TASK_STATUSES = ("queued", "implementing", "reviewing", "fixing", "waiting_quota")
@@ -112,6 +113,7 @@ class Database:
                     last_summary TEXT NOT NULL DEFAULT '',
                     blocking_issues_json TEXT NOT NULL DEFAULT '[]',
                     error_message TEXT NOT NULL DEFAULT '',
+                    human_guidance TEXT NOT NULL DEFAULT '',
                     started_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     finished_at TEXT
@@ -193,6 +195,7 @@ class Database:
             ],
             "tasks": [
                 ("source_provider", "TEXT NOT NULL DEFAULT 'github'"),
+                ("human_guidance", "TEXT NOT NULL DEFAULT ''"),
             ],
             "turns": [
                 ("agent_provider", "TEXT NOT NULL DEFAULT 'agy'"),
@@ -496,6 +499,11 @@ class Database:
             item["blocking_issues"] = json.loads(item.get("blocking_issues_json") or "[]")
         except json.JSONDecodeError:
             item["blocking_issues"] = []
+        if item.get("status") in ("needs_human", "failed", "cancelled"):
+            esc = analyze_escalation(item)
+            item["escalation_title"] = esc["title"] if esc else ""
+        else:
+            item["escalation_title"] = ""
         return item
 
     def update_task(self, task_id: int, **fields: Any) -> dict[str, Any] | None:
@@ -516,6 +524,7 @@ class Database:
             "last_summary",
             "blocking_issues_json",
             "error_message",
+            "human_guidance",
             "finished_at",
         }
         updates: list[str] = ["updated_at = ?"]
@@ -1496,6 +1505,7 @@ class Database:
             "by_step_type": by_step_type,
             "task_waterfall": task_waterfall,
             "diagnostics": diagnostics,
+            "escalation": analyze_escalation(task),
         }
 
     def get_analytics(

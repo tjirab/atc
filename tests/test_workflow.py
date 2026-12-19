@@ -12,6 +12,8 @@ import pytest
 
 from atc.workflow import (
     CheckResult,
+    CommitPushResult,
+    _build_subprocess_env,
     _run_cmd,
     _tail,
     bootstrap_worktree_deps,
@@ -25,6 +27,7 @@ from atc.workflow import (
     format_pr_title,
     get_head_sha,
     is_git_repo,
+    is_recoverable_commit_push_error,
     provision_worktree,
     run_repo_checks,
     update_pr_body_verification,
@@ -515,3 +518,96 @@ async def test_pr_metadata_formatting_verification_updates_and_head_sha(tmp_path
     git_repo, _ = _init_repo_with_remote(tmp_path / "git_sha_test")
     sha = await get_head_sha(git_repo)
     assert len(sha) == 40
+
+
+async def test_run_cmd_strips_foreign_virtual_env_and_push_error_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    foreign_venv = tmp_path / "atc-venv"
+    foreign_venv.mkdir()
+    target_dir = tmp_path / "target-repo"
+    target_dir.mkdir()
+    local_venv = target_dir / ".venv"
+    local_venv.mkdir()
+
+    monkeypatch.setenv("VIRTUAL_ENV", str(foreign_venv))
+    assert _build_subprocess_env(target_dir) is not None
+    assert "VIRTUAL_ENV" not in (_build_subprocess_env(target_dir) or {})
+
+    rc, out = await _run_cmd(
+        ["python3", "-c", "import os; print(os.environ.get('VIRTUAL_ENV', 'UNSET'))"],
+        cwd=target_dir,
+    )
+    assert rc == 0 and out == "UNSET"
+
+    monkeypatch.setenv("VIRTUAL_ENV", str(local_venv))
+    assert _build_subprocess_env(target_dir) is None
+
+    # Failing pre-push hook sets error_stage='git_push' and truncates huge output via _tail
+    repo, remote = _init_repo_with_remote(tmp_path / "hook-repo")
+    wt = await provision_worktree(
+        repo, "feat/99-hook-test", base_dir=tmp_path / "wt-hook", sync_deps=False
+    )
+    _git(wt.worktree_dir, "config", "user.email", "dev@example.com")
+    _git(wt.worktree_dir, "config", "user.name", "Dev")
+    (wt.worktree_dir / "mod.py").write_text("X = 1\n", encoding="utf-8")
+
+    hooks_dir = repo / ".git" / "hooks"
+    hooks_dir.mkdir(exist_ok=True)
+    hook_file = hooks_dir / "pre-push"
+    hook_file.write_text(
+        "#!/bin/sh\n"
+        "python3 -c \"print('noise\\n' * 900); "
+        "print('ModuleNotFoundError: No module named foo')\"\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    hook_file.chmod(0o755)
+
+    res = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/99-hook-test",
+        default_branch="main",
+        commit_message="feat: add mod",
+        push=True,
+    )
+    assert res.error_stage == "git_push"
+    assert "truncated" in res.error
+    assert "ModuleNotFoundError: No module named foo" in res.error
+    assert is_recoverable_commit_push_error(res) is True
+
+    auth_err = CommitPushResult(
+        committed=True,
+        commit_sha="abc",
+        pushed=False,
+        has_changes_ahead=True,
+        error="git push failed: fatal: Authentication failed for 'https://github.com/x'",
+        error_stage="git_push",
+    )
+    assert is_recoverable_commit_push_error(auth_err) is False
+    assert (
+        is_recoverable_commit_push_error(
+            CommitPushResult(
+                committed=False,
+                commit_sha="",
+                pushed=False,
+                has_changes_ahead=False,
+                error="git commit failed: pre-commit failed",
+                error_stage="git_commit",
+            )
+        )
+        is True
+    )
+    assert (
+        is_recoverable_commit_push_error(
+            CommitPushResult(
+                committed=False,
+                commit_sha="",
+                pushed=False,
+                has_changes_ahead=False,
+                error="protected branch",
+                error_stage="protected_branch",
+            )
+        )
+        is False
+    )

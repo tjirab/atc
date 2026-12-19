@@ -46,10 +46,13 @@ def build_worker_prompt(
     branch: str = "",
     default_branch: str = "main",
     auto_git: bool = False,
+    human_guidance: str = "",
 ) -> str:
     """Build the worker implementation prompt with unattended draft-PR guardrails."""
     prefix = command.strip()
     issue_block = f"\n{_format_work_item_section(work_item)}" if work_item else ""
+    guidance_text = human_guidance.strip()
+    guidance_block = f"\n## Human Guidance\n{guidance_text}\n" if guidance_text else ""
 
     if auto_git and worktree_dir is not None:
         overrides = (
@@ -74,10 +77,10 @@ def build_worker_prompt(
             "and `verification_notes` (exact lint/test/coverage commands and observed results).\n"
         )
         if prefix:
-            return f"{prefix} {item_id}\n\n{overrides}{issue_block}"
+            return f"{prefix} {item_id}\n\n{overrides}{guidance_block}{issue_block}"
         return (
             f"Implement task/issue #{item_id} inside the pre-provisioned worktree.\n\n"
-            f"{overrides}\n"
+            f"{overrides}{guidance_block}\n"
             "Workflow:\n"
             "1. Inspect the relevant modules, tests, and check configuration "
             "(Makefile / pyproject.toml / package.json).\n"
@@ -101,12 +104,12 @@ def build_worker_prompt(
         "JSON response.\n"
     )
     if prefix:
-        return f"{prefix} {item_id}\n\n{overrides}{issue_block}"
+        return f"{prefix} {item_id}\n\n{overrides}{guidance_block}{issue_block}"
 
     workflow = load_builtin_skill("process-task")
     return (
         f"Implement task/issue #{item_id} following the workflow below.\n\n"
-        f"{overrides}\n"
+        f"{overrides}{guidance_block}\n"
         f"{workflow}\n"
         f"{issue_block}"
     )
@@ -199,16 +202,48 @@ def build_fix_prompt(
     worktree_dir: Path | None = None,
     branch: str = "",
     auto_git: bool = False,
+    issue_number: str | int | None = None,
+    human_guidance: str = "",
 ) -> str:
-    """Build the resumed-worker fix prompt from reviewer findings."""
+    """Build the resumed-worker fix prompt from reviewer findings or hook failures."""
+    pr_num = int(review_id or 0)
+    guidance_text = human_guidance.strip()
+    guidance_block = f"## Human Guidance\n{guidance_text}\n\n" if guidance_text else ""
+
+    if pr_num > 0:
+        header = f"Automated review round {round_num} for PR #{review_id} returned REQUEST_CHANGES."
+        env_hint = ""
+    else:
+        issue_ref = f"#{issue_number}" if issue_number else "#?"
+        branch_ref = branch or "(current)"
+        header = (
+            f"Automated pre-PR commit/push checks (round {round_num}) for issue {issue_ref} "
+            f"on branch `{branch_ref}` failed."
+        )
+        env_hint = (
+            "Hint: If tests or hooks failed due to missing environment dependencies "
+            "(e.g. `ModuleNotFoundError`), inspect `pyproject.toml`, `Makefile`, or git hook "
+            "scripts and sync dependencies (e.g. `uv sync --all-extras --group dev`) or fix the "
+            "root cause before finishing.\n\n"
+        )
+
     bullets = "\n".join(f"- {item}" for item in blocking_issues)
+    issues_block = (
+        "Address ALL of the following blocking issues:\n"
+        f"{bullets}\n\n"
+        if bullets
+        else "Apply the human guidance above and verify the repository checks pass.\n\n"
+    )
+    summary_line = f"Review summary: {review_summary}\n\n" if review_summary else ""
+
     if auto_git and worktree_dir is not None:
         return (
-            f"Automated review round {round_num} for PR #{review_id} returned REQUEST_CHANGES.\n\n"
-            f"Review summary: {review_summary}\n\n"
+            f"{header}\n\n"
+            f"{summary_line}"
+            f"{guidance_block}"
             f"You are working inside `{worktree_dir}` on branch `{branch}`. "
-            "Address ALL of the following blocking issues:\n"
-            f"{bullets}\n\n"
+            f"{issues_block}"
+            f"{env_hint}"
             "After fixing:\n"
             "1. Re-run the repository's lint, tests, and diff-coverage checks until all pass.\n"
             "2. Do NOT run `git commit` or `git push` — `atc` will commit and push "
@@ -218,10 +253,11 @@ def build_fix_prompt(
             "`commit_message`.\n"
         )
     return (
-        f"Automated review round {round_num} for PR #{review_id} returned REQUEST_CHANGES.\n\n"
-        f"Review summary: {review_summary}\n\n"
-        "Address ALL of the following blocking issues in the existing worktree:\n"
-        f"{bullets}\n\n"
+        f"{header}\n\n"
+        f"{summary_line}"
+        f"{guidance_block}"
+        f"{issues_block}"
+        f"{env_hint}"
         "After fixing:\n"
         "1. Re-run the repository's lint, tests, and diff-coverage checks until all pass.\n"
         "2. Commit and push to the existing PR branch (keep the PR in draft; never merge or "
