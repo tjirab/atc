@@ -101,6 +101,9 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
         assert 'id="clock-last-poll"' in r_home.text
         assert 'id="clock-next-poll"' in r_home.text
         assert 'id="active-task-box"' in r_home.text
+        assert 'name="ci_checks_enabled"' in r_home.text
+        assert 'name="ci_timeout_sec"' in r_home.text
+        assert 'name="ci_poll_interval_sec"' in r_home.text
         assert "renderPollClocks" in r_home.text
         assert 'id="activity-log"' not in r_home.text
         assert "renderActivityLog" not in r_home.text
@@ -173,9 +176,14 @@ def test_web_routes_assets_and_provider_crud(tmp_path: Path) -> None:
         assert r_toggle.json()["runner_enabled"] is True
 
         # Update settings
-        r_set = client.post("/api/settings", json={"min_5h_pct": "25"})
+        r_set = client.post(
+            "/api/settings",
+            json={"min_5h_pct": "25", "ci_checks_enabled": "false", "ci_timeout_sec": "300"},
+        )
         assert r_set.status_code == 200
         assert r_set.json()["settings"]["min_5h_pct"] == "25"
+        assert r_set.json()["settings"]["ci_checks_enabled"] == "false"
+        assert r_set.json()["settings"]["ci_timeout_sec"] == "300"
 
         # Trigger issue & view task detail page
         r_trig = client.post(f"/api/repos/{repo_id}/trigger", json={"issue_number": 15})

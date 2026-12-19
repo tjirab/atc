@@ -46,6 +46,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "skip_permissions": "false",
     "worker_timeout": "30m",
     "review_timeout": "20m",
+    "ci_checks_enabled": "true",
+    "ci_timeout_sec": "600",
+    "ci_poll_interval_sec": "15",
 }
 
 RUNNER_LABEL_SPECS: dict[str, tuple[str, str]] = {

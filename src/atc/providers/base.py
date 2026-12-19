@@ -23,6 +23,28 @@ class WorkItem:
     labels: list[str] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class CICheckItem:
+    """Normalized CI check run or commit status reported for a pull/merge request."""
+
+    name: str
+    status: str  # "pass" | "fail" | "pending" | "skipped" | "cancelled"
+    workflow: str = ""
+    url: str = ""
+    conclusion: str = ""
+    log_excerpt: str = ""
+
+
+@dataclass(slots=True)
+class CICheckResult:
+    """Aggregated CI check outcome for a pull/merge request."""
+
+    status: str  # "passed" | "failed" | "pending" | "none" | "error"
+    checks: list[CICheckItem] = field(default_factory=list)
+    summary: str = ""
+    failed_logs: str = ""
+
+
 @runtime_checkable
 class TaskProvider(Protocol):
     """Plugin interface for issue/PR/task backends (GitHub, Linear, Jira, local, etc.)."""

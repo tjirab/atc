@@ -26,7 +26,13 @@ from atc.config import REVIEW_SCHEMA_PATH, WORKER_SCHEMA_PATH
 from atc.db import Database
 from atc.escalation import format_escalation_comment
 from atc.prompts import build_fix_prompt, build_review_prompt, build_worker_prompt
-from atc.providers import TaskProvider, TaskProviderError, TaskProviderRegistry, WorkItem
+from atc.providers import (
+    CICheckResult,
+    TaskProvider,
+    TaskProviderError,
+    TaskProviderRegistry,
+    WorkItem,
+)
 from atc.workflow import (
     CheckResult,
     WorktreeSetup,
@@ -48,6 +54,24 @@ from atc.workflow import (
 
 def _utc_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _format_ci_blocking_issues(ci_res: CICheckResult) -> list[str]:
+    """Build actionable blocking issue entries from a failed CICheckResult."""
+    failed = [c for c in ci_res.checks if c.status == "fail"]
+    cancelled = [c for c in ci_res.checks if c.status == "cancelled"]
+    targets = failed if failed else cancelled
+    items: list[str] = []
+    for chk in targets:
+        prefix = f"{chk.workflow}: " if chk.workflow else ""
+        conclusion = chk.conclusion or chk.status
+        url_part = f" ({chk.url})" if chk.url else ""
+        items.append(f"CI check `{prefix}{chk.name}` failed [{conclusion}]{url_part}")
+    if not items and ci_res.summary:
+        items.append(ci_res.summary)
+    if ci_res.failed_logs:
+        items.append(f"CI failure logs:\n{ci_res.failed_logs}")
+    return items
 
 
 def _extract_step_label(step: dict[str, Any]) -> str:
@@ -182,7 +206,7 @@ class Coordinator:
 
         self._wake_event = asyncio.Event()
         self._main_task: asyncio.Task[None] | None = None
-        self._active_turn_task: asyncio.Task[AgentTurnResult] | None = None
+        self._active_turn_task: asyncio.Task[Any] | None = None
         self._cancel_requested = False
         self._stop_requested = False
         self._rr_index = 0
@@ -1423,6 +1447,69 @@ class Coordinator:
         )
 
         if verdict == "APPROVE" and len(blocking) == 0:
+            ci_res = await self._wait_for_ci_checks(
+                task_id=task_id,
+                pr_number=pr_number,
+                repo_path=repo_path,
+                worktree_path=worktree_path,
+                provider=provider,
+            )
+            if ci_res is not None:
+                if ci_res.status == "failed":
+                    ci_summary = f"CI checks failed on PR #{pr_number} ({ci_res.summary})."
+                    ci_blocking = _format_ci_blocking_issues(ci_res)
+                    self._record_log(ci_summary, task_id=task_id)
+                    if round_num >= max_rounds:
+                        bullets = "\n".join(f"- {item}" for item in ci_blocking)
+                        await self._escalate_needs_human(
+                            task,
+                            repo,
+                            issue_num,
+                            pr_number,
+                            f"{ci_summary}\n\n{bullets}",
+                            status="needs_human",
+                            extra_fields={
+                                "last_verdict": "REQUEST_CHANGES",
+                                "last_summary": ci_summary,
+                                "blocking_issues": ci_blocking,
+                            },
+                        )
+                        return True
+                    self.db.update_task(
+                        task_id,
+                        status="fixing",
+                        phase="fix",
+                        last_verdict="REQUEST_CHANGES",
+                        last_summary=ci_summary,
+                        blocking_issues=ci_blocking,
+                    )
+                    return False
+                if ci_res.status in ("pending", "error"):
+                    reason = (
+                        f"CI checks timed out on PR #{pr_number}: {ci_res.summary}"
+                        if ci_res.status == "pending"
+                        else f"CI checks could not be verified on PR #{pr_number}: {ci_res.summary}"
+                    )
+                    await self._escalate_needs_human(
+                        task,
+                        repo,
+                        issue_num,
+                        pr_number,
+                        reason,
+                        status="needs_human",
+                        extra_fields={
+                            "last_verdict": verdict,
+                            "last_summary": reason,
+                            "blocking_issues": [reason],
+                        },
+                    )
+                    return True
+                if ci_res.status == "passed":
+                    self._record_log(
+                        f"CI checks passed on PR #{pr_number}: {ci_res.summary}",
+                        task_id=task_id,
+                    )
+
             await provider.mark_review_ready(repo_path, str(pr_number))
             with contextlib.suppress(TaskProviderError):
                 await provider.transition_item(
@@ -1478,6 +1565,114 @@ class Coordinator:
             blocking_issues=blocking,
         )
         return False
+
+    async def _wait_for_ci_checks(
+        self,
+        *,
+        task_id: int,
+        pr_number: int,
+        repo_path: Path,
+        worktree_path: Path,
+        provider: TaskProvider,
+    ) -> CICheckResult | None:
+        """Poll remote CI checks for `pr_number` when CI gating is enabled."""
+        settings = self.db.get_settings()
+        if settings.get("ci_checks_enabled", "true") != "true":
+            return None
+        get_checks = getattr(provider, "get_review_checks", None)
+        if not callable(get_checks):
+            return None
+
+        try:
+            timeout_sec = max(1.0, float(settings.get("ci_timeout_sec") or 600.0))
+        except ValueError:
+            timeout_sec = 600.0
+        try:
+            poll_sec = max(0.0, float(settings.get("ci_poll_interval_sec") or 15.0))
+        except ValueError:
+            poll_sec = 15.0
+
+        expected_sha = await get_head_sha(worktree_path) if worktree_path.is_dir() else ""
+
+        async def _poll() -> CICheckResult:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_sec
+            none_polls = 0
+            while True:
+                try:
+                    res = await get_checks(
+                        repo_path,
+                        str(pr_number),
+                        expected_sha=expected_sha,
+                        include_failure_logs=False,
+                    )
+                except TaskProviderError as exc:
+                    return CICheckResult(
+                        status="error",
+                        summary=f"Failed to query CI checks: {exc}",
+                    )
+
+                if res.status == "passed":
+                    return res
+
+                if res.status == "none":
+                    if none_polls == 0 and poll_sec > 0 and loop.time() < deadline:
+                        none_polls += 1
+                        self._set_activity(
+                            f"Waiting for CI checks to register on PR #{pr_number}...",
+                            task_id=task_id,
+                            publish=True,
+                        )
+                        await asyncio.sleep(min(poll_sec, 10.0, max(0.0, deadline - loop.time())))
+                        continue
+                    return res
+
+                if res.status == "failed":
+                    with contextlib.suppress(TaskProviderError):
+                        return await get_checks(
+                            repo_path,
+                            str(pr_number),
+                            expected_sha=expected_sha,
+                            include_failure_logs=True,
+                        )
+                    return res
+
+                if res.status == "pending":
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        if any(c.status == "fail" for c in res.checks):
+                            detailed = res
+                            with contextlib.suppress(TaskProviderError):
+                                detailed = await get_checks(
+                                    repo_path,
+                                    str(pr_number),
+                                    expected_sha=expected_sha,
+                                    include_failure_logs=True,
+                                )
+                            detailed.status = "failed"
+                            return detailed
+                        return CICheckResult(
+                            status="pending",
+                            checks=res.checks,
+                            summary=(
+                                f"CI checks timed out after {int(timeout_sec)}s ({res.summary})"
+                            ),
+                        )
+                    self._set_activity(
+                        f"Waiting for CI checks on PR #{pr_number}: {res.summary}",
+                        task_id=task_id,
+                        publish=True,
+                    )
+                    await asyncio.sleep(min(poll_sec, remaining))
+                    continue
+
+                return res
+
+        self._active_turn_task = asyncio.create_task(_poll())
+        try:
+            return await self._active_turn_task
+        finally:
+            self._active_turn_task = None
 
     async def _run_fix_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
         task_id = int(task["id"])

@@ -143,6 +143,21 @@
         <div class="muted" style="font-size:12px;">Review Timeout</div>
         <input name="review_timeout" style="width:100%" />
       </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Require CI Checks</div>
+        <select name="ci_checks_enabled" style="width:100%">
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">CI Timeout (sec)</div>
+        <input name="ci_timeout_sec" type="number" min="10" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">CI Poll Interval (sec)</div>
+        <input name="ci_poll_interval_sec" type="number" min="1" style="width:100%" />
+      </label>
     </div>
     <div style="margin-top:12px; display:flex; justify-content:flex-end; gap:8px;">
       <button type="button" onclick="toggleSettings()">Close</button>

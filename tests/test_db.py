@@ -41,11 +41,17 @@ def test_schema_and_settings_roundtrip(tmp_path: Path) -> None:
     assert settings["default_agent"] == "agy"
     assert settings["default_task_provider"] == "github"
     assert settings["quota_group"] == "Gemini Models"
+    assert settings["ci_checks_enabled"] == "true"
+    assert settings["ci_timeout_sec"] == "600"
+    assert settings["ci_poll_interval_sec"] == "15"
 
     db.set_setting("runner_enabled", "true")
-    updated = db.update_settings({"min_5h_pct": "25", "unknown_key": "ignored"})
+    updated = db.update_settings(
+        {"min_5h_pct": "25", "ci_checks_enabled": "false", "unknown_key": "ignored"}
+    )
     assert updated["runner_enabled"] == "true"
     assert updated["min_5h_pct"] == "25"
+    assert updated["ci_checks_enabled"] == "false"
     assert "unknown_key" not in updated
 
 

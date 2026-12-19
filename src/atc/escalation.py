@@ -125,6 +125,10 @@ def _classify_escalation(status: str, err_lower: str) -> str:
         return "git_commit_failed"
     if "no commits ahead" in err_lower:
         return "no_changes"
+    if "ci checks failed" in err_lower:
+        return "ci_checks_failed"
+    if "ci checks timed out" in err_lower or "ci checks could not be verified" in err_lower:
+        return "ci_checks_timeout"
     if "automated checks failed" in err_lower:
         return "checks_failed"
     if "automated review did not approve" in err_lower:
@@ -182,6 +186,17 @@ def _build_title_and_why(
             f"Automated checks failed after {round_num}/{max_rounds} rounds",
             f"Pre-review repository checks{pr_note} still fail after exhausting the configured "
             f"review budget ({round_num}/{max_rounds} rounds). Review the failing check below.",
+        ),
+        "ci_checks_failed": (
+            f"Remote CI checks failed after {round_num}/{max_rounds} rounds",
+            f"Remote CI checks{pr_note} failed even though automated code review approved the "
+            f"diff, and the {round_num}/{max_rounds} round budget is exhausted. Inspect the CI "
+            "logs below or provide guidance to retry.",
+        ),
+        "ci_checks_timeout": (
+            "Remote CI checks timed out or could not be verified",
+            f"ATC waited for remote CI checks{pr_note} before marking it ready for review, "
+            "but checks timed out or could not be queried. Verify CI status and retry.",
         ),
         "review_rounds_exhausted": (
             f"Automated review did not approve after {max_rounds} rounds",

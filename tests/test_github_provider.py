@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from atc.providers import GitHubTaskProvider, TaskProviderError
+from atc.providers.github import _extract_ci_log_excerpt
 
 
 async def test_github_provider_extended_methods(
@@ -132,3 +133,202 @@ async def test_github_provider_extended_methods(
 
     await provider.update_review(tmp_path, "14", title="t", body="b")
     assert calls[-1] == ("gh", "pr", "edit", "14", "--title", "t", "--body", "b")
+
+
+def test_extract_ci_log_excerpt_strips_timestamps_and_cleanup() -> None:
+    raw = (
+        "\ufeff2026-12-19T17:19:09.9125992Z =================================== FAILURES ===\n"
+        "2026-12-19T17:19:09.9142024Z FAILED test_bruin.py::test_loop - AssertionError\n"
+        "2026-12-19T17:19:10.1563957Z Post job cleanup.\n"
+        "2026-12-19T17:19:10.4485341Z Cleaning up orphan processes\n"
+    )
+    excerpt = _extract_ci_log_excerpt(raw)
+    assert "2026-12-19T" not in excerpt
+    assert "FAILED test_bruin.py::test_loop" in excerpt
+    assert "Post job cleanup." not in excerpt
+    assert "Cleaning up orphan processes" not in excerpt
+
+    short = _extract_ci_log_excerpt("line1\nline2\nCleaning up orphan processes\n", limit=20)
+    assert short == "line1\nline2"
+
+
+async def test_github_provider_get_review_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = GitHubTaskProvider()
+    calls: list[tuple[str, ...]] = []
+    mode = "none"
+
+    async def fake_run(self, *args: str, cwd: Path | None = None) -> str:
+        calls.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            if mode == "bad_json":
+                return "{not-json"
+            if mode == "none":
+                return json.dumps({"headRefOid": "abc12345", "statusCheckRollup": []})
+            if mode == "sha_mismatch":
+                return json.dumps(
+                    {
+                        "headRefOid": "oldsha000",
+                        "statusCheckRollup": [
+                            {
+                                "__typename": "CheckRun",
+                                "name": "test",
+                                "status": "COMPLETED",
+                                "conclusion": "SUCCESS",
+                            }
+                        ],
+                    }
+                )
+            if mode == "passed":
+                return json.dumps(
+                    {
+                        "headRefOid": "abc12345",
+                        "statusCheckRollup": [
+                            {
+                                "__typename": "CheckRun",
+                                "name": "test (3.12)",
+                                "workflowName": "CI",
+                                "status": "COMPLETED",
+                                "conclusion": "SUCCESS",
+                            },
+                            {
+                                "__typename": "CheckRun",
+                                "name": "optional",
+                                "workflowName": "CI",
+                                "status": "COMPLETED",
+                                "conclusion": "SKIPPED",
+                            },
+                            {
+                                "__typename": "StatusContext",
+                                "context": "docs/readthedocs",
+                                "state": "SUCCESS",
+                                "targetUrl": "https://rtd.example/556",
+                            },
+                        ],
+                    }
+                )
+            if mode == "pending":
+                return json.dumps(
+                    {
+                        "headRefOid": "abc12345",
+                        "statusCheckRollup": [
+                            {
+                                "__typename": "CheckRun",
+                                "name": "test (3.12)",
+                                "status": "IN_PROGRESS",
+                                "conclusion": "",
+                            },
+                            {
+                                "__typename": "StatusContext",
+                                "context": "docs/readthedocs",
+                                "state": "PENDING",
+                            },
+                        ],
+                    }
+                )
+            if mode == "failed_with_cancelled":
+                return json.dumps(
+                    {
+                        "headRefOid": "abc12345",
+                        "statusCheckRollup": [
+                            {
+                                "__typename": "CheckRun",
+                                "name": "test (3.12)",
+                                "workflowName": "CI",
+                                "status": "COMPLETED",
+                                "conclusion": "CANCELLED",
+                                "detailsUrl": "https://github.com/o/r/actions/runs/100/job/201",
+                            },
+                            {
+                                "__typename": "CheckRun",
+                                "name": "test (3.13)",
+                                "workflowName": "CI",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "detailsUrl": "https://github.com/o/r/actions/runs/100/job/202",
+                            },
+                            {
+                                "__typename": "StatusContext",
+                                "context": "external/lint",
+                                "state": "FAILURE",
+                                "targetUrl": "https://ci.example/9",
+                            },
+                        ],
+                    }
+                )
+            if mode == "cancelled_only":
+                return json.dumps(
+                    {
+                        "headRefOid": "abc12345",
+                        "statusCheckRollup": [
+                            {
+                                "__typename": "CheckRun",
+                                "name": "test (3.12)",
+                                "workflowName": "CI",
+                                "status": "COMPLETED",
+                                "conclusion": "CANCELLED",
+                                "detailsUrl": "https://github.com/o/r/actions/runs/100/job/203",
+                            }
+                        ],
+                    }
+                )
+        if args[:2] == ("gh", "api"):
+            if "203" in args[2]:
+                raise TaskProviderError("api unavailable")
+            return "2026-12-19T17:19:09Z FAILED test_bruin.py::test_loop\n"
+        if args[:3] == ("gh", "run", "view"):
+            return "2026-12-19T17:19:09Z Cancelled fallback log\n"
+        return ""
+
+    monkeypatch.setattr(GitHubTaskProvider, "_run", fake_run)
+
+    # 1) Empty rollup -> none
+    res_none = await provider.get_review_checks(tmp_path, "556", expected_sha="abc12345")
+    assert res_none.status == "none"
+
+    # 2) SHA mismatch -> pending
+    mode = "sha_mismatch"
+    res_sha = await provider.get_review_checks(tmp_path, "556", expected_sha="abc12345")
+    assert res_sha.status == "pending"
+    assert "sync" in res_sha.summary
+
+    # 3) All passed
+    mode = "passed"
+    res_pass = await provider.get_review_checks(tmp_path, "556", expected_sha="abc12345")
+    assert res_pass.status == "passed"
+    assert len(res_pass.checks) == 3
+
+    # 4) Pending
+    mode = "pending"
+    res_pend = await provider.get_review_checks(tmp_path, "556")
+    assert res_pend.status == "pending"
+
+    # 5) Failed + fail-fast cancelled: without logs skips gh api
+    mode = "failed_with_cancelled"
+    calls.clear()
+    res_fail_nolog = await provider.get_review_checks(tmp_path, "556", include_failure_logs=False)
+    assert res_fail_nolog.status == "failed"
+    assert res_fail_nolog.failed_logs == ""
+    assert not any(c[:2] == ("gh", "api") for c in calls)
+
+    # 6) Failed + fail-fast cancelled: with logs fetches ONLY job 202 (FAILURE), NOT 201 (CANCELLED)
+    calls.clear()
+    res_fail_logs = await provider.get_review_checks(tmp_path, "556", include_failure_logs=True)
+    assert res_fail_logs.status == "failed"
+    api_calls = [c for c in calls if c[:2] == ("gh", "api")]
+    assert len(api_calls) == 1
+    assert "jobs/202/logs" in api_calls[0][2]
+    assert "FAILED test_bruin.py::test_loop" in res_fail_logs.failed_logs
+    assert res_fail_logs.checks[1].log_excerpt != ""
+
+    # 7) Cancelled-only falls back to gh run view --log-failed when gh api fails
+    mode = "cancelled_only"
+    res_canc = await provider.get_review_checks(tmp_path, "556", include_failure_logs=True)
+    assert res_canc.status == "failed"
+    assert "Cancelled fallback log" in res_canc.failed_logs
+
+    # 8) Invalid JSON raises TaskProviderError
+    mode = "bad_json"
+    with pytest.raises(TaskProviderError, match="Invalid JSON"):
+        await provider.get_review_checks(tmp_path, "556")
