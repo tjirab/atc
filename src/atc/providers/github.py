@@ -9,9 +9,34 @@ import re
 from pathlib import Path
 from typing import Any
 
-from atc.providers.base import TaskProviderError, WorkItem
+from atc.providers.base import CICheckItem, CICheckResult, TaskProviderError, WorkItem
+from atc.workflow import _tail
 
 _PR_URL_RE = re.compile(r"https?://\S+/pull/(\d+)")
+_GH_JOB_URL_RE = re.compile(
+    r"https?://[^/]+/(?P<owner>[^/]+)/(?P<repo>[^/]+)/actions/runs/(?P<run_id>\d+)/job/(?P<job_id>\d+)"
+)
+_GH_LOG_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?", re.MULTILINE)
+_MAX_CI_JOB_LOG_CHARS = 3000
+_MAX_CI_TOTAL_LOGS_CHARS = 6000
+_MAX_CI_LOG_JOBS = 3
+
+
+def _extract_ci_log_excerpt(raw_log: str, limit: int = _MAX_CI_JOB_LOG_CHARS) -> str:
+    """Strip GitHub Actions timestamps and trailing cleanup noise, keeping the failure tail."""
+    cleaned = _GH_LOG_TS_RE.sub("", raw_log.lstrip("\ufeff"))
+    lines = cleaned.splitlines()
+    for marker in ("Post job cleanup.", "Cleaning up orphan processes"):
+        idx = next(
+            (i for i in range(len(lines) - 1, -1, -1) if lines[i].strip() == marker),
+            None,
+        )
+        if idx is not None:
+            prefix = "\n".join(lines[:idx]).strip()
+            if prefix:
+                cleaned = prefix
+                break
+    return _tail(cleaned, limit)
 
 
 class GitHubTaskProvider:
@@ -273,6 +298,161 @@ class GitHubTaskProvider:
     async def mark_review_ready(self, workspace: Path, review_id: str) -> None:
         """Mark a draft PR as ready for review."""
         await self._run("gh", "pr", "ready", str(review_id), cwd=workspace)
+
+    async def _fetch_failed_job_log(self, workspace: Path, url: str) -> str:
+        """Fetch and clean a failed GitHub Actions job log by its details URL."""
+        match = _GH_JOB_URL_RE.match(url.strip())
+        if not match:
+            return ""
+        owner = match.group("owner")
+        repo = match.group("repo")
+        run_id = match.group("run_id")
+        job_id = match.group("job_id")
+
+        raw = ""
+        with contextlib.suppress(TaskProviderError):
+            raw = await self._run(
+                "gh",
+                "api",
+                f"repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
+                cwd=workspace,
+            )
+        if not raw.strip():
+            with contextlib.suppress(TaskProviderError):
+                raw = await self._run(
+                    "gh",
+                    "run",
+                    "view",
+                    run_id,
+                    "--log-failed",
+                    cwd=workspace,
+                )
+        return _extract_ci_log_excerpt(raw) if raw.strip() else ""
+
+    async def get_review_checks(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        expected_sha: str = "",
+        include_failure_logs: bool = False,
+    ) -> CICheckResult:
+        """Inspect remote PR checks/status rollup and optionally extract failed job logs."""
+        out = await self._run(
+            "gh",
+            "pr",
+            "view",
+            str(review_id),
+            "--json",
+            "statusCheckRollup,headRefOid",
+            cwd=workspace,
+        )
+        try:
+            data = json.loads(out or "{}")
+        except json.JSONDecodeError as exc:
+            raise TaskProviderError(f"Invalid JSON from gh pr view: {exc}") from exc
+
+        head_oid = str(data.get("headRefOid") or "").strip()
+        if expected_sha and head_oid and head_oid != expected_sha:
+            return CICheckResult(
+                status="pending",
+                summary=f"Waiting for PR head {head_oid[:8]} to sync to {expected_sha[:8]}",
+            )
+
+        rollup = data.get("statusCheckRollup") or []
+        checks: list[CICheckItem] = []
+        for entry in rollup:
+            if not isinstance(entry, dict):
+                continue
+            typename = str(entry.get("__typename") or "")
+            if typename == "CheckRun" or ("conclusion" in entry or "status" in entry):
+                run_status = str(entry.get("status") or "").upper()
+                conclusion = str(entry.get("conclusion") or "").upper()
+                if run_status != "COMPLETED":
+                    norm_status = "pending"
+                elif conclusion in ("SUCCESS", "NEUTRAL"):
+                    norm_status = "pass"
+                elif conclusion == "SKIPPED":
+                    norm_status = "skipped"
+                elif conclusion == "CANCELLED":
+                    norm_status = "cancelled"
+                else:
+                    norm_status = "fail"
+                checks.append(
+                    CICheckItem(
+                        name=str(entry.get("name") or "check"),
+                        status=norm_status,
+                        workflow=str(entry.get("workflowName") or ""),
+                        url=str(entry.get("detailsUrl") or ""),
+                        conclusion=conclusion or run_status,
+                    )
+                )
+            elif typename == "StatusContext" or ("context" in entry or "state" in entry):
+                state = str(entry.get("state") or "").upper()
+                if state in ("PENDING", "EXPECTED", ""):
+                    norm_status = "pending"
+                elif state == "SUCCESS":
+                    norm_status = "pass"
+                else:
+                    norm_status = "fail"
+                checks.append(
+                    CICheckItem(
+                        name=str(entry.get("context") or "status"),
+                        status=norm_status,
+                        workflow="",
+                        url=str(entry.get("targetUrl") or ""),
+                        conclusion=state,
+                    )
+                )
+
+        if not checks:
+            return CICheckResult(status="none", checks=[], summary="No CI checks reported")
+
+        pending = [c for c in checks if c.status == "pending"]
+        failed = [c for c in checks if c.status == "fail"]
+        cancelled = [c for c in checks if c.status == "cancelled"]
+        passed = [c for c in checks if c.status in ("pass", "skipped")]
+
+        if pending:
+            summary = f"{len(passed)}/{len(checks)} passed, {len(pending)} pending"
+            if failed:
+                summary += f", {len(failed)} failed"
+            agg_status = "pending"
+        elif failed or cancelled:
+            problem = failed if failed else cancelled
+            names = ", ".join(c.name for c in problem)
+            summary = f"{len(problem)} check(s) failed: {names}"
+            agg_status = "failed"
+        else:
+            summary = f"{len(passed)}/{len(checks)} checks passed"
+            agg_status = "passed"
+
+        failed_logs = ""
+        if include_failure_logs and (failed or cancelled):
+            log_targets = (failed if failed else cancelled)[:_MAX_CI_LOG_JOBS]
+            sections: list[str] = []
+            for check in log_targets:
+                if not check.url:
+                    continue
+                excerpt = await self._fetch_failed_job_log(workspace, check.url)
+                if excerpt:
+                    check.log_excerpt = excerpt
+                    header = (
+                        f"### {check.workflow}: {check.name}"
+                        if check.workflow
+                        else f"### {check.name}"
+                    )
+                    header += f" ({check.url})"
+                    sections.append(f"{header}\n{excerpt}")
+            if sections:
+                failed_logs = _tail("\n\n".join(sections), _MAX_CI_TOTAL_LOGS_CHARS)
+
+        return CICheckResult(
+            status=agg_status,
+            checks=checks,
+            summary=summary,
+            failed_logs=failed_logs,
+        )
 
     async def update_review(
         self,

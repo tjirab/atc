@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,13 @@ from atc.agents import (
 )
 from atc.coordinator import Coordinator
 from atc.db import Database
-from atc.providers import TaskProviderError, TaskProviderRegistry, WorkItem
+from atc.providers import (
+    CICheckItem,
+    CICheckResult,
+    TaskProviderError,
+    TaskProviderRegistry,
+    WorkItem,
+)
 
 
 def make_quota(five_h: float = 0.9, weekly: float = 0.9) -> QuotaReport:
@@ -1650,4 +1657,423 @@ async def test_pre_pr_push_hook_failure_self_heals_and_exhaustion_escalates(
     assert t3_done is not None
     assert t3_done["status"] == "needs_human"
     assert len(agy3.requests) == 1
+
+
+class CICheckTaskProvider(FakeTaskProvider):
+    def __init__(
+        self,
+        queued: list[WorkItem] | None = None,
+        ci_sequence: list[CICheckResult | Exception] | None = None,
+    ) -> None:
+        super().__init__(queued=queued)
+        self.ci_sequence: list[CICheckResult | Exception] = list(ci_sequence or [])
+        self.ci_calls: list[tuple[str, str, bool]] = []
+
+    async def get_review_checks(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        expected_sha: str = "",
+        include_failure_logs: bool = False,
+    ) -> CICheckResult:
+        self.ci_calls.append((review_id, expected_sha, include_failure_logs))
+        if not self.ci_sequence:
+            return CICheckResult(status="none", summary="No CI checks reported")
+        item = self.ci_sequence.pop(0) if len(self.ci_sequence) > 1 else self.ci_sequence[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+async def test_ci_gate_pending_then_passed_none_and_disabled(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-1"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    db.set_setting("ci_timeout_sec", "5")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=2)
+
+    def _impl_res(pr_num: int) -> AgentTurnResult:
+        return AgentTurnResult(
+            status="SUCCESS",
+            conversation_id=f"w-{pr_num}",
+            structured_output={
+                "status": "done",
+                "pr_number": pr_num,
+                "pr_url": f"https://github.com/o/r/pull/{pr_num}",
+                "branch": f"feat/{pr_num}-ci",
+                "worktree_dir": str(wt_dir),
+                "summary": "Done",
+            },
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.2,
+            num_turns=1,
+        )
+
+    def _approve_res() -> AgentTurnResult:
+        return AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="r-1",
+            structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "LGTM"},
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.2,
+            num_turns=1,
+        )
+
+    # 1) Pending -> Passed promotes PR and completes task
+    provider1 = CICheckTaskProvider(
+        ci_sequence=[
+            CICheckResult(
+                status="pending",
+                checks=[CICheckItem("test (3.13)", "pending")],
+                summary="0/1 passed, 1 pending",
+            ),
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            ),
+        ]
+    )
+    agy1 = FakeAgentProvider("agy", make_quota(), [_impl_res(101), _approve_res()])
+    ag1, tp1 = make_registries([agy1], provider1)
+    coord1 = Coordinator(db, agents=ag1, task_providers=tp1)
+    t1 = await coord1.trigger_issue(repo["id"], 1)
+    await coord1._execute_task(t1)
+    t1_done = db.get_task(t1["id"])
+    assert t1_done is not None
+    assert t1_done["status"] == "approved"
+    assert provider1.ready_reviews == ["101"]
+    assert len(provider1.ci_calls) == 2
+
+    # 2) Repo with no CI ("none") re-checks once and approves cleanly
+    provider2 = CICheckTaskProvider(
+        ci_sequence=[CICheckResult(status="none", summary="No CI checks reported")]
+    )
+    agy2 = FakeAgentProvider("agy", make_quota(), [_impl_res(102), _approve_res()])
+    ag2, tp2 = make_registries([agy2], provider2)
+    coord2 = Coordinator(db, agents=ag2, task_providers=tp2)
+    t2 = await coord2.trigger_issue(repo["id"], 2)
+    await coord2._execute_task(t2)
+    t2_done = db.get_task(t2["id"])
+    assert t2_done is not None
+    assert t2_done["status"] == "approved"
+    assert provider2.ready_reviews == ["102"]
+    assert len(provider2.ci_calls) == 2
+
+    # 3) ci_checks_enabled = "false" skips get_review_checks
+    db.set_setting("ci_checks_enabled", "false")
+    provider3 = CICheckTaskProvider(
+        ci_sequence=[CICheckResult(status="failed", summary="Should be ignored")]
+    )
+    agy3 = FakeAgentProvider("agy", make_quota(), [_impl_res(103), _approve_res()])
+    ag3, tp3 = make_registries([agy3], provider3)
+    coord3 = Coordinator(db, agents=ag3, task_providers=tp3)
+    t3 = await coord3.trigger_issue(repo["id"], 3)
+    await coord3._execute_task(t3)
+    t3_done = db.get_task(t3["id"])
+    assert t3_done is not None
+    assert t3_done["status"] == "approved"
+    assert provider3.ready_reviews == ["103"]
+    assert provider3.ci_calls == []
+
+
+async def test_ci_gate_failure_self_heals_then_approves(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-ci"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+
+    failed_item = CICheckItem(
+        name="test (3.13)",
+        status="fail",
+        workflow="CI",
+        url="https://github.com/o/r/actions/runs/50/job/99",
+        conclusion="FAILURE",
+    )
+    provider = CICheckTaskProvider(
+        ci_sequence=[
+            CICheckResult(
+                status="failed",
+                checks=[failed_item],
+                summary="1 check(s) failed: test (3.13)",
+            ),
+            CICheckResult(
+                status="failed",
+                checks=[failed_item],
+                summary="1 check(s) failed: test (3.13)",
+                failed_logs="### CI: test (3.13)\nFAILED test_bruin.py::test_loop",
+            ),
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            ),
+        ]
+    )
+    agy = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-ci",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/o/r/pull/556",
+                    "branch": "fix/542-symlinks",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Implemented fix",
+                },
+                response_text="",
+                usage=TokenUsage(20, 10, 0, 0, 30),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-1",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "LGTM"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-ci",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/o/r/pull/556",
+                    "branch": "fix/542-symlinks",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Fixed 3.13 compatibility",
+                },
+                response_text="",
+                usage=TokenUsage(20, 10, 0, 0, 30),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-2",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "LGTM"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag, tp = make_registries([agy], provider)
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+    task = await coord.trigger_issue(repo["id"], 542)
+    await coord._execute_task(task)
+
+    finished = db.get_task(task["id"])
+    assert finished is not None
+    assert finished["status"] == "approved"
+    assert finished["round"] == 2
+    assert provider.ready_reviews == ["556"]
+    assert provider.ci_calls[0][2] is False
+    assert provider.ci_calls[1][2] is True
+    assert provider.ci_calls[2][2] is False
+
+    # Fix turn prompt received CI failure summary, logs, and matrix hint
+    fix_prompt = agy.requests[2].prompt
+    assert "Remote CI checks failed on PR #556 (round 1)." in fix_prompt
+    assert "FAILED test_bruin.py::test_loop" in fix_prompt
+    assert "CI matrix differences" in fix_prompt
+
+
+async def test_ci_gate_exhaustion_timeout_and_provider_error_escalate(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-esc"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("ci_poll_interval_sec", "0.05")
+    db.set_setting("ci_timeout_sec", "1")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=1)
+
+    def _turns(pr_num: int) -> list[AgentTurnResult]:
+        return [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id=f"w-{pr_num}",
+                structured_output={
+                    "status": "done",
+                    "pr_number": pr_num,
+                    "pr_url": f"https://github.com/o/r/pull/{pr_num}",
+                    "branch": f"fix/{pr_num}",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Done",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id=f"r-{pr_num}",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+        ]
+
+    # 1) CI failure on max_rounds=1 -> needs_human, PR stays draft
+    provider_fail = CICheckTaskProvider(
+        ci_sequence=[
+            CICheckResult(
+                status="failed",
+                checks=[CICheckItem("test (3.13)", "fail", workflow="CI", conclusion="FAILURE")],
+                summary="1 check(s) failed: test (3.13)",
+                failed_logs="AssertionError",
+            )
+        ]
+    )
+    ag1, tp1 = make_registries([FakeAgentProvider("agy", make_quota(), _turns(201))], provider_fail)
+    coord1 = Coordinator(db, agents=ag1, task_providers=tp1)
+    t1 = await coord1.trigger_issue(repo["id"], 11)
+    await coord1._execute_task(t1)
+    t1_done = db.get_task(t1["id"])
+    assert t1_done is not None
+    assert t1_done["status"] == "needs_human"
+    assert provider_fail.ready_reviews == []
+    assert "CI checks failed on PR #201" in t1_done["error_message"]
+
+    # 2) CI stays pending past timeout -> needs_human, PR stays draft
+    provider_timeout = CICheckTaskProvider(
+        ci_sequence=[
+            CICheckResult(
+                status="pending",
+                checks=[CICheckItem("test (3.13)", "pending")],
+                summary="0/1 passed, 1 pending",
+            )
+        ]
+    )
+    ag2, tp2 = make_registries(
+        [FakeAgentProvider("agy", make_quota(), _turns(202))], provider_timeout
+    )
+    coord2 = Coordinator(db, agents=ag2, task_providers=tp2)
+    t2 = await coord2.trigger_issue(repo["id"], 12)
+    await coord2._execute_task(t2)
+    t2_done = db.get_task(t2["id"])
+    assert t2_done is not None
+    assert t2_done["status"] == "needs_human"
+    assert provider_timeout.ready_reviews == []
+    assert "timed out" in t2_done["error_message"]
+
+    # 3) Provider error querying CI -> needs_human, PR stays draft
+    provider_err = CICheckTaskProvider(ci_sequence=[TaskProviderError("gh network error")])
+    ag3, tp3 = make_registries([FakeAgentProvider("agy", make_quota(), _turns(203))], provider_err)
+    coord3 = Coordinator(db, agents=ag3, task_providers=tp3)
+    t3 = await coord3.trigger_issue(repo["id"], 13)
+    await coord3._execute_task(t3)
+    t3_done = db.get_task(t3["id"])
+    assert t3_done is not None
+    assert t3_done["status"] == "needs_human"
+    assert provider_err.ready_reviews == []
+    assert "could not be verified" in t3_done["error_message"]
+
+
+async def test_ci_gate_cancellation_while_waiting(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-cancel"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("ci_poll_interval_sec", "5")
+    db.set_setting("ci_timeout_sec", "60")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=2)
+
+    waiting_started = asyncio.Event()
+
+    class BlockingCIProvider(FakeTaskProvider):
+        async def get_review_checks(
+            self,
+            workspace: Path,
+            review_id: str,
+            *,
+            expected_sha: str = "",
+            include_failure_logs: bool = False,
+        ) -> CICheckResult:
+            waiting_started.set()
+            return CICheckResult(
+                status="pending",
+                checks=[CICheckItem("test", "pending")],
+                summary="0/1 passed, 1 pending",
+            )
+
+    provider = BlockingCIProvider()
+    agy = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-c",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 301,
+                    "pr_url": "https://github.com/o/r/pull/301",
+                    "branch": "feat/301",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Done",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-c",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag, tp = make_registries([agy], provider)
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+    task = await coord.trigger_issue(repo["id"], 301)
+
+    exec_task = asyncio.create_task(coord._execute_task(task))
+    await asyncio.wait_for(waiting_started.wait(), timeout=2.0)
+    # Give _wait_for_ci_checks a tick to enter asyncio.sleep inside _active_turn_task
+    await asyncio.sleep(0.02)
+    cancelled = await coord.cancel_active_task()
+    assert cancelled is True
+    await exec_task
+
+    t_done = db.get_task(task["id"])
+    assert t_done is not None
+    assert t_done["status"] == "cancelled"
+    assert provider.ready_reviews == []
+
 

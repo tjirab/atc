@@ -75,6 +75,21 @@ def test_extract_error_highlights_filters_noise_and_surfaces_root_causes() -> No
         ),
         (
             "needs_human",
+            "CI checks failed on PR #9 (1 check(s) failed: test (3.13)).",
+            "ci_checks_failed",
+        ),
+        (
+            "needs_human",
+            "CI checks timed out on PR #9: CI checks timed out after 600s",
+            "ci_checks_timeout",
+        ),
+        (
+            "needs_human",
+            "CI checks could not be verified on PR #9: gh api failed",
+            "ci_checks_timeout",
+        ),
+        (
+            "needs_human",
             "Automated review did not approve PR #9 after 3 rounds.",
             "review_rounds_exhausted",
         ),

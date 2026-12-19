@@ -127,6 +127,18 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     )
     assert "Do NOT run `git commit` or `git push`" in fix_auto
 
+    fix_ci = build_fix_prompt(
+        8,
+        1,
+        "CI checks failed on PR #8 (1 check(s) failed: test (3.13)).",
+        ["CI check `CI: test (3.13)` failed [FAILURE]"],
+        worktree_dir=tmp_path,
+        branch="feat/7",
+        auto_git=True,
+    )
+    assert "Remote CI checks failed on PR #8 (round 1)." in fix_ci
+    assert "CI matrix differences" in fix_ci
+
     worker_guided = build_worker_prompt(
         7,
         work_item=item,

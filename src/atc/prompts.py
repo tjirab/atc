@@ -210,7 +210,14 @@ def build_fix_prompt(
     guidance_text = human_guidance.strip()
     guidance_block = f"## Human Guidance\n{guidance_text}\n\n" if guidance_text else ""
 
-    if pr_num > 0:
+    if pr_num > 0 and review_summary.lower().startswith("ci checks failed"):
+        header = f"Remote CI checks failed on PR #{review_id} (round {round_num})."
+        env_hint = (
+            "Hint: If tests passed locally but failed in CI, check CI matrix differences "
+            "(e.g. Python/Node version behavior, OS differences, strict typecheck/docs/build "
+            "steps) shown in the CI logs above.\n\n"
+        )
+    elif pr_num > 0:
         header = f"Automated review round {round_num} for PR #{review_id} returned REQUEST_CHANGES."
         env_hint = ""
     else:
