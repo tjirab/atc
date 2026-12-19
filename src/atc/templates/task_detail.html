@@ -22,6 +22,71 @@
   </div>
 </div>
 
+{% if escalation %}
+<div class="card escalation-card escalation-card-{{ escalation.severity }}">
+  <div class="escalation-header">
+    <span class="badge badge-{{ task.status }}">{{ task.status | replace('_', ' ') }}</span>
+    <h2 class="escalation-title">{{ escalation.title }}</h2>
+    <div class="spacer"></div>
+    <span class="badge badge-provider">{{ task.phase }} · round {{ task.round }}/{{ task.max_rounds }}</span>
+  </div>
+
+  <div class="escalation-why">{{ escalation.why }}</div>
+
+  {% if escalation.highlights %}
+  <div>
+    <div class="escalation-section-label">Key Failure Highlights</div>
+    <ul class="escalation-highlights">
+      {% for hl in escalation.highlights %}
+      <li>{{ hl }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div>
+    <div class="escalation-section-label">What To Do Next</div>
+    <div class="cta-retry-box">
+      <div style="font-size:13px;"><strong>Retry from dashboard:</strong> <span class="muted">{{ escalation.retry_behavior }}</span></div>
+      <div class="cta-retry-row">
+        <input id="retry-guidance" type="text" placeholder="Optional instructions for the agent (e.g. 'Sync extras with uv sync --all-extras and re-run tests')..." />
+        <button type="button" class="btn-primary" onclick="retryTask({{ task.id }}, document.getElementById('retry-guidance').value)">Retry Task</button>
+      </div>
+    </div>
+
+    {% if escalation.actions %}
+    <div class="cta-list">
+      {% for act in escalation.actions %}
+      <div class="cta-item">
+        <div>
+          <strong style="font-size:13px;">{{ act.label }}</strong>
+          <div class="cta-item-desc">{{ act.description }}</div>
+        </div>
+        {% if act.kind == 'command' %}
+        <div class="cta-cmd-row">
+          <code class="mono">{{ act.command }}</code>
+          <button type="button" class="btn-sm" data-copy="{{ act.command }}" onclick="copyCommand(this)">Copy</button>
+        </div>
+        {% elif act.kind == 'link' %}
+        <a class="btn btn-sm" href="{{ act.url }}" target="_blank">{{ act.label }} &rarr;</a>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+
+  {% if escalation.raw_details %}
+  <details>
+    <summary class="mono muted" style="cursor:pointer; font-size:12px;">
+      Show full error output ({{ "%.1f"|format(escalation.raw_size_bytes / 1024.0) }} KB)
+    </summary>
+    <pre class="raw-error-pre">{{ escalation.raw_details }}</pre>
+  </details>
+  {% endif %}
+</div>
+{% endif %}
+
 <div class="grid-2">
   <div class="card">
     <h2 class="card-title">Task Metadata</h2>
@@ -65,7 +130,7 @@
         <div style="font-size:13px;">{{ task.last_summary }}</div>
       </div>
     {% endif %}
-    {% if task.error_message %}
+    {% if task.error_message and not escalation %}
       <div style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px; color:var(--danger);">
         <div style="font-size:12px; font-weight:600;">Error / Escalation Note</div>
         <pre style="white-space:pre-wrap; font-family:var(--mono); font-size:12px; margin:4px 0 0 0;">{{ task.error_message }}</pre>
@@ -75,6 +140,71 @@
 </div>
 
 {% if audit and (audit.by_phase or audit.by_step_type) %}
+{% if escalation %}
+<div class="card escalation-card escalation-card-{{ escalation.severity }}">
+  <div class="escalation-header">
+    <span class="badge badge-{{ task.status }}">{{ task.status | replace('_', ' ') }}</span>
+    <h2 class="escalation-title">{{ escalation.title }}</h2>
+    <div class="spacer"></div>
+    <span class="badge badge-provider">{{ task.phase }} · round {{ task.round }}/{{ task.max_rounds }}</span>
+  </div>
+
+  <div class="escalation-why">{{ escalation.why }}</div>
+
+  {% if escalation.highlights %}
+  <div>
+    <div class="escalation-section-label">Key Failure Highlights</div>
+    <ul class="escalation-highlights">
+      {% for hl in escalation.highlights %}
+      <li>{{ hl }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div>
+    <div class="escalation-section-label">What To Do Next</div>
+    <div class="cta-retry-box">
+      <div style="font-size:13px;"><strong>Retry from dashboard:</strong> <span class="muted">{{ escalation.retry_behavior }}</span></div>
+      <div class="cta-retry-row">
+        <input id="retry-guidance" type="text" placeholder="Optional instructions for the agent (e.g. 'Sync extras with uv sync --all-extras and re-run tests')..." />
+        <button type="button" class="btn-primary" onclick="retryTask({{ task.id }}, document.getElementById('retry-guidance').value)">Retry Task</button>
+      </div>
+    </div>
+
+    {% if escalation.actions %}
+    <div class="cta-list">
+      {% for act in escalation.actions %}
+      <div class="cta-item">
+        <div>
+          <strong style="font-size:13px;">{{ act.label }}</strong>
+          <div class="cta-item-desc">{{ act.description }}</div>
+        </div>
+        {% if act.kind == 'command' %}
+        <div class="cta-cmd-row">
+          <code class="mono">{{ act.command }}</code>
+          <button type="button" class="btn-sm" data-copy="{{ act.command }}" onclick="copyCommand(this)">Copy</button>
+        </div>
+        {% elif act.kind == 'link' %}
+        <a class="btn btn-sm" href="{{ act.url }}" target="_blank">{{ act.label }} &rarr;</a>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+
+  {% if escalation.raw_details %}
+  <details>
+    <summary class="mono muted" style="cursor:pointer; font-size:12px;">
+      Show full error output ({{ "%.1f"|format(escalation.raw_size_bytes / 1024.0) }} KB)
+    </summary>
+    <pre class="raw-error-pre">{{ escalation.raw_details }}</pre>
+  </details>
+  {% endif %}
+</div>
+{% endif %}
+
 <div class="grid-2">
   <div class="card">
     <div class="row-flex" style="margin-bottom:12px;">
@@ -202,7 +332,72 @@
 {% set bn = diag.bottlenecks %}
 <div class="card">
   <h2 class="card-title">Bottlenecks &amp; Token I/O Diagnostics</h2>
-  <div class="grid-2">
+  {% if escalation %}
+<div class="card escalation-card escalation-card-{{ escalation.severity }}">
+  <div class="escalation-header">
+    <span class="badge badge-{{ task.status }}">{{ task.status | replace('_', ' ') }}</span>
+    <h2 class="escalation-title">{{ escalation.title }}</h2>
+    <div class="spacer"></div>
+    <span class="badge badge-provider">{{ task.phase }} · round {{ task.round }}/{{ task.max_rounds }}</span>
+  </div>
+
+  <div class="escalation-why">{{ escalation.why }}</div>
+
+  {% if escalation.highlights %}
+  <div>
+    <div class="escalation-section-label">Key Failure Highlights</div>
+    <ul class="escalation-highlights">
+      {% for hl in escalation.highlights %}
+      <li>{{ hl }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div>
+    <div class="escalation-section-label">What To Do Next</div>
+    <div class="cta-retry-box">
+      <div style="font-size:13px;"><strong>Retry from dashboard:</strong> <span class="muted">{{ escalation.retry_behavior }}</span></div>
+      <div class="cta-retry-row">
+        <input id="retry-guidance" type="text" placeholder="Optional instructions for the agent (e.g. 'Sync extras with uv sync --all-extras and re-run tests')..." />
+        <button type="button" class="btn-primary" onclick="retryTask({{ task.id }}, document.getElementById('retry-guidance').value)">Retry Task</button>
+      </div>
+    </div>
+
+    {% if escalation.actions %}
+    <div class="cta-list">
+      {% for act in escalation.actions %}
+      <div class="cta-item">
+        <div>
+          <strong style="font-size:13px;">{{ act.label }}</strong>
+          <div class="cta-item-desc">{{ act.description }}</div>
+        </div>
+        {% if act.kind == 'command' %}
+        <div class="cta-cmd-row">
+          <code class="mono">{{ act.command }}</code>
+          <button type="button" class="btn-sm" data-copy="{{ act.command }}" onclick="copyCommand(this)">Copy</button>
+        </div>
+        {% elif act.kind == 'link' %}
+        <a class="btn btn-sm" href="{{ act.url }}" target="_blank">{{ act.label }} &rarr;</a>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+
+  {% if escalation.raw_details %}
+  <details>
+    <summary class="mono muted" style="cursor:pointer; font-size:12px;">
+      Show full error output ({{ "%.1f"|format(escalation.raw_size_bytes / 1024.0) }} KB)
+    </summary>
+    <pre class="raw-error-pre">{{ escalation.raw_details }}</pre>
+  </details>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="grid-2">
     <div>
       <div class="muted mono" style="font-size:11px; margin-bottom:6px; text-transform:uppercase;">Execution Bottlenecks</div>
       <div style="font-size:13px; margin-bottom:8px;">
@@ -487,9 +682,16 @@
       navigator.clipboard.writeText(text).then(() => showToast('Copied resume command'));
     }
   }
-  async function retryTask(taskId) {
+  function copyCommand(btn) {
+    const text = btn?.getAttribute('data-copy') || '';
+    if (text && navigator.clipboard) {
+      navigator.clipboard.writeText(text).then(() => showToast('Copied command'));
+    }
+  }
+  async function retryTask(taskId, guidance = '') {
     try {
-      await apiPost(`/api/tasks/${taskId}/retry`);
+      const payload = guidance && guidance.trim() ? { guidance: guidance.trim() } : {};
+      await apiPost(`/api/tasks/${taskId}/retry`, payload);
       showToast(`Re-queued task #${taskId}`);
       setTimeout(() => window.location.reload(), 500);
     } catch (err) {

@@ -884,6 +884,9 @@
         : '<span class="muted">-</span>';
       const canRetry = ['needs_human', 'failed', 'cancelled'].includes(t.status);
       const tokTitle = `in=${fmtNum(t.input_tokens)} out=${fmtNum(t.output_tokens)} think=${fmtNum(t.thinking_tokens)} cache=${fmtNum(t.cache_read_tokens)}`;
+      const escNote = (t.escalation_title && ['needs_human', 'failed'].includes(t.status))
+        ? `<div class="muted" style="font-size:11px; color:var(--danger); margin-top:3px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(t.escalation_title)}">${escHtml(t.escalation_title)}</div>`
+        : '';
       return `
         <tr>
           <td class="mono">#${t.id}</td>
@@ -891,7 +894,10 @@
             <strong class="mono">${t.repo_name}#${t.issue_number}</strong>
             <div class="muted" style="font-size:12px; max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${t.issue_title || ''}</div>
           </td>
-          <td><span class="badge badge-${t.status}">${t.status}</span></td>
+          <td>
+            <span class="badge badge-${t.status}">${t.status}</span>
+            ${escNote}
+          </td>
           <td class="mono">${t.phase} (${t.round}/${t.max_rounds})</td>
           <td class="mono">${prLink}</td>
           <td class="mono" title="${tokTitle}">${fmtNum(t.total_tokens)}</td>

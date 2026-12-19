@@ -246,3 +246,82 @@ def test_theme_switcher_and_light_assets(tmp_path: Path) -> None:
             assert "function setTheme" in html
             assert "addEventListener('storage'" in html
 
+
+def test_escalation_banner_audit_and_retry_with_guidance(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    wt_dir = tmp_path / "wt-15"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir), max_rounds=3)
+    task = db.create_task(
+        repo["id"],
+        548,
+        issue_title="chore(bruin): guard against repeated disambiguated key collisions",
+        issue_url="https://github.com/org/repo/issues/548",
+        status="needs_human",
+        phase="implement",
+        round_num=1,
+        max_rounds=3,
+    )
+    db.update_task(
+        task["id"],
+        branch="chore/548-guard",
+        worktree_dir=str(wt_dir),
+        worker_conv_id="conv-xyz",
+        error_message=(
+            "Auto-commit/push failed: git push failed: Running pre-push validation checks...\n"
+            "E   ModuleNotFoundError: No module named 'sqlmesh'\n"
+            "12 failed, 1660 passed in 7.11s"
+        ),
+    )
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        r_audit = client.get(f"/api/tasks/{task['id']}/audit")
+        assert r_audit.status_code == 200
+        audit_json = r_audit.json()
+        assert audit_json["escalation"]["code"] == "git_push_hook_failed"
+        assert audit_json["task"]["escalation_title"] == (
+            "Git push blocked by pre-push checks/tests"
+        )
+
+        r_detail = client.get(f"/tasks/{task['id']}")
+        assert r_detail.status_code == 200
+        html = r_detail.text
+        assert "Git push blocked by pre-push checks/tests" in html
+        assert "Key Failure Highlights" in html
+        assert "ModuleNotFoundError: No module named" in html
+        assert "What To Do Next" in html
+        assert "agy --resume conv-xyz" in html
+        assert f"cd {wt_dir}" in html
+        assert 'id="retry-guidance"' in html
+        assert "Show full error output" in html
+
+        # Retry without body works and routes pre-PR needs_human session to fix
+        r_retry_empty = client.post(f"/api/tasks/{task['id']}/retry")
+        assert r_retry_empty.status_code == 200
+        retried1 = r_retry_empty.json()["task"]
+        assert retried1["status"] == "queued"
+        assert retried1["phase"] == "fix"
+
+        # Put back into needs_human and retry with explicit human guidance
+        db.update_task(task["id"], status="needs_human", error_message="Still failing")
+        r_retry_guided = client.post(
+            f"/api/tasks/{task['id']}/retry",
+            json={"guidance": "Run uv sync --all-extras first."},
+        )
+        assert r_retry_guided.status_code == 200
+        retried2 = r_retry_guided.json()["task"]
+        assert retried2["status"] == "queued"
+        assert retried2["phase"] == "fix"
+        assert retried2["human_guidance"] == "Run uv sync --all-extras first."
+
+

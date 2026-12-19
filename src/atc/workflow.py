@@ -80,6 +80,7 @@ class CommitPushResult:
     pushed: bool
     has_changes_ahead: bool
     error: str = ""
+    error_stage: str = ""
 
 
 def _tail(text: str, limit: int = _MAX_CMD_OUTPUT_CHARS) -> str:
@@ -87,6 +88,23 @@ def _tail(text: str, limit: int = _MAX_CMD_OUTPUT_CHARS) -> str:
     if len(stripped) <= limit:
         return stripped
     return f"...(truncated)\n{stripped[-limit:]}"
+
+
+def _build_subprocess_env(cwd: Path) -> dict[str, str] | None:
+    """Strip a foreign ``VIRTUAL_ENV`` so target repos resolve their own environment."""
+    venv = os.environ.get("VIRTUAL_ENV")
+    if not venv:
+        return None
+    try:
+        venv_path = Path(venv).resolve()
+        cwd_resolved = cwd.resolve()
+        if venv_path.is_relative_to(cwd_resolved):
+            return None
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    return env
 
 
 async def _run_cmd(
@@ -99,6 +117,7 @@ async def _run_cmd(
     proc = await asyncio.create_subprocess_exec(
         *args,
         cwd=str(cwd),
+        env=_build_subprocess_env(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         **subprocess_session_kwargs(),
@@ -482,6 +501,7 @@ async def commit_and_push_worktree(
             pushed=False,
             has_changes_ahead=False,
             error=f"Refusing to commit/push protected branch '{branch}'",
+            error_stage="protected_branch",
         )
 
     rc_st, st_out = await _run_cmd(
@@ -495,7 +515,8 @@ async def commit_and_push_worktree(
             commit_sha="",
             pushed=False,
             has_changes_ahead=False,
-            error=f"git status failed: {st_out}",
+            error=f"git status failed: {_tail(st_out)}",
+            error_stage="git_status",
         )
 
     committed = False
@@ -511,7 +532,8 @@ async def commit_and_push_worktree(
                 commit_sha="",
                 pushed=False,
                 has_changes_ahead=False,
-                error=f"git add failed: {add_out}",
+                error=f"git add failed: {_tail(add_out)}",
+                error_stage="git_add",
             )
         rc_ci, ci_out = await _run_cmd(
             ["git", "-C", str(worktree_path), "commit", "-m", commit_message],
@@ -524,7 +546,8 @@ async def commit_and_push_worktree(
                 commit_sha="",
                 pushed=False,
                 has_changes_ahead=False,
-                error=f"git commit failed: {ci_out}",
+                error=f"git commit failed: {_tail(ci_out)}",
+                error_stage="git_commit",
             )
         committed = True
 
@@ -563,7 +586,8 @@ async def commit_and_push_worktree(
                 commit_sha=commit_sha,
                 pushed=False,
                 has_changes_ahead=has_changes_ahead,
-                error=f"git push failed: {push_out}",
+                error=f"git push failed: {_tail(push_out)}",
+                error_stage="git_push",
             )
         pushed = True
 
@@ -573,6 +597,30 @@ async def commit_and_push_worktree(
         pushed=pushed,
         has_changes_ahead=has_changes_ahead,
     )
+
+
+_NON_RECOVERABLE_PUSH_MARKERS = (
+    "authentication failed",
+    "permission denied",
+    "could not read from remote",
+    "could not resolve host",
+    "repository not found",
+    "failed to connect",
+    "unable to access",
+    "protected branch hook declined",
+    "non-fast-forward",
+    "remote: invalid username or token",
+)
+
+
+def is_recoverable_commit_push_error(res: CommitPushResult) -> bool:
+    """Return True when a commit/push error is likely fixable by the worker (e.g. hooks)."""
+    if not res.error or res.error_stage not in ("git_commit", "git_push"):
+        return False
+    if res.error_stage == "git_push":
+        lowered = res.error.lower()
+        return not any(marker in lowered for marker in _NON_RECOVERABLE_PUSH_MARKERS)
+    return True
 
 
 def _automated_check_lines(check_result: CheckResult) -> list[str]:

@@ -24,11 +24,13 @@ from atc.agents import (
 )
 from atc.config import REVIEW_SCHEMA_PATH, WORKER_SCHEMA_PATH
 from atc.db import Database
+from atc.escalation import format_escalation_comment
 from atc.prompts import build_fix_prompt, build_review_prompt, build_worker_prompt
 from atc.providers import TaskProvider, TaskProviderError, TaskProviderRegistry, WorkItem
 from atc.workflow import (
     CheckResult,
     WorktreeSetup,
+    _tail,
     commit_and_push_worktree,
     derive_branch_name,
     detect_default_branch,
@@ -37,6 +39,7 @@ from atc.workflow import (
     format_pr_title,
     get_head_sha,
     is_git_repo,
+    is_recoverable_commit_push_error,
     provision_worktree,
     run_repo_checks,
     update_pr_body_verification,
@@ -398,7 +401,7 @@ class Coordinator:
         self._broadcast_state()
         return task
 
-    async def retry_task(self, task_id: int) -> dict[str, Any]:
+    async def retry_task(self, task_id: int, *, guidance: str = "") -> dict[str, Any]:
         """Re-queue a failed, cancelled, or needs_human task from its last checkpoint."""
         task = self.db.get_task(task_id)
         if not task:
@@ -406,11 +409,32 @@ class Coordinator:
         if task["status"] in ("queued", "implementing", "reviewing", "fixing"):
             raise ValueError(f"Task #{task_id} is already {task['status']}")
 
+        clean_guidance = guidance.strip()
         has_pr = int(task["pr_number"] or 0) > 0 and bool(task["worktree_dir"])
-        next_phase = "review" if has_pr else "implement"
-        next_round = int(task["round"] or 1)
-        if next_phase == "review" and next_round > int(task["max_rounds"]):
-            next_round = int(task["max_rounds"])
+        wt_dir = str(task.get("worktree_dir") or "")
+        has_worktree_session = (
+            bool(wt_dir) and Path(wt_dir).is_dir() and bool(task.get("worker_conv_id"))
+        )
+        max_rounds = int(task["max_rounds"] or 3)
+        cur_round = int(task["round"] or 1)
+        next_blocking = list(task.get("blocking_issues") or [])
+
+        if clean_guidance and (has_pr or has_worktree_session):
+            next_phase = "fix"
+            next_round = 1 if cur_round >= max_rounds else cur_round
+        elif (
+            not has_pr
+            and task["status"] == "needs_human"
+            and has_worktree_session
+            and (next_blocking or task.get("error_message"))
+        ):
+            next_phase = "fix"
+            next_round = 1 if cur_round >= max_rounds else cur_round
+            if not next_blocking and task.get("error_message"):
+                next_blocking = [f"Previous failure:\n{_tail(str(task['error_message']), 4000)}"]
+        else:
+            next_phase = "review" if has_pr else "implement"
+            next_round = min(cur_round, max_rounds) if next_phase == "review" else cur_round
 
         updated = self.db.update_task(
             task_id,
@@ -418,6 +442,8 @@ class Coordinator:
             phase=next_phase,
             round=next_round,
             error_message="",
+            human_guidance=clean_guidance,
+            blocking_issues=next_blocking,
             finished_at=None,
         )
         assert updated is not None
@@ -779,13 +805,13 @@ class Coordinator:
                     self._broadcast_state()
                     return
 
-                review_agent = self.resolve_agent(repo, is_review=True)
-                review_qgroup = self.resolve_quota_group(repo, is_review=True)
-                if not await self._ensure_quota_ready(review_agent.name, review_qgroup):
-                    self.db.update_task(task_id, status="waiting_quota")
-                    return
-
                 if task["phase"] == "review":
+                    review_agent = self.resolve_agent(repo, is_review=True)
+                    review_qgroup = self.resolve_quota_group(repo, is_review=True)
+                    if not await self._ensure_quota_ready(review_agent.name, review_qgroup):
+                        self.db.update_task(task_id, status="waiting_quota")
+                        return
+
                     done = await self._run_review_phase(task, repo)
                     if done:
                         return
@@ -870,6 +896,7 @@ class Coordinator:
         turn_add_dirs: list[Path] = []
         default_branch = "main"
 
+        human_guidance = str(task.get("human_guidance") or "")
         if auto_worktree and repo_is_git:
             branch_name = str(task.get("branch") or "") or derive_branch_name(
                 issue_num, issue_title, issue_labels
@@ -906,9 +933,15 @@ class Coordinator:
                 branch=wt_setup.branch,
                 default_branch=default_branch,
                 auto_git=True,
+                human_guidance=human_guidance,
             )
         else:
-            prompt = build_worker_prompt(issue_num, command=worker_cmd, work_item=work_item)
+            prompt = build_worker_prompt(
+                issue_num,
+                command=worker_cmd,
+                work_item=work_item,
+                human_guidance=human_guidance,
+            )
 
         result = await self._run_turn_with_retries(
             task_id=task_id,
@@ -984,73 +1017,92 @@ class Coordinator:
                 commit_message=commit_msg,
                 push=True,
             )
-            if cp_res.error or not cp_res.has_changes_ahead:
-                reason = cp_res.error or f"No commits ahead of {default_branch} for #{issue_num}."
+            if cp_res.error:
+                round_num = int(task.get("round") or 1)
+                max_rounds = int(task.get("max_rounds") or 1)
+                if is_recoverable_commit_push_error(cp_res) and round_num < max_rounds:
+                    stage = cp_res.error_stage.replace("_", " ")
+                    fix_summary = (
+                        f"Auto-commit/push failed during `{stage}`; "
+                        "handing back to worker to resolve."
+                    )
+                    blocking = [f"Automated `{stage}` failed:\n{cp_res.error}"]
+                    self.db.update_task(
+                        task_id,
+                        status="fixing",
+                        phase="fix",
+                        round=round_num,
+                        worker_conv_id=result.conversation_id,
+                        branch=branch,
+                        worktree_dir=str(wt_path),
+                        last_verdict="REQUEST_CHANGES",
+                        last_summary=fix_summary,
+                        blocking_issues=blocking,
+                        human_guidance="",
+                    )
+                    self._record_log(
+                        f"Commit/push failed ({stage}, round {round_num}/{max_rounds}); "
+                        "handing to worker agent to resolve.",
+                        task_id=task_id,
+                    )
+                    return True
+
                 await self._escalate_needs_human(
                     task,
                     repo,
                     issue_num,
                     0,
-                    f"Auto-commit/push failed: {reason}",
+                    f"Auto-commit/push failed: {cp_res.error}",
                     status="needs_human",
                     extra_fields={
                         "worker_conv_id": result.conversation_id,
                         "branch": branch,
                         "worktree_dir": str(wt_path),
                         "last_summary": summary,
+                        "blocking_issues": [f"Automated commit/push failed:\n{cp_res.error}"],
+                        "human_guidance": "",
                     },
                 )
                 return False
 
-            check_res = await run_repo_checks(wt_path)
-            if check_res is not None and cp_res.commit_sha:
-                self._last_check_results[task_id] = (cp_res.commit_sha, check_res)
+            if not cp_res.has_changes_ahead:
+                await self._escalate_needs_human(
+                    task,
+                    repo,
+                    issue_num,
+                    0,
+                    f"Auto-commit/push failed: No commits ahead of {default_branch} "
+                    f"for #{issue_num}.",
+                    status="needs_human",
+                    extra_fields={
+                        "worker_conv_id": result.conversation_id,
+                        "branch": branch,
+                        "worktree_dir": str(wt_path),
+                        "last_summary": summary,
+                        "human_guidance": "",
+                    },
+                )
+                return False
 
-            create_draft = getattr(provider, "create_draft_review", None)
-            if callable(create_draft):
-                pr_title = format_pr_title(
-                    str(out.get("pr_title") or out.get("commit_message") or ""),
-                    fallback_prefix=prefix,
-                    fallback_title=issue_title,
-                )
-                pr_changes = [
-                    str(x) for x in (out.get("pr_changes") or []) if isinstance(x, str)
-                ]
-                verification_notes = [
-                    str(x) for x in (out.get("verification_notes") or []) if isinstance(x, str)
-                ]
-                pr_body = format_pr_body(
-                    wt_path,
-                    issue_id=issue_num,
-                    summary=summary,
-                    changes=pr_changes,
-                    verification_notes=verification_notes,
-                    check_result=check_res,
-                )
-                try:
-                    pr_number, pr_url = await create_draft(
-                        repo_path,
-                        branch=branch,
-                        base_branch=default_branch,
-                        title=pr_title,
-                        body=pr_body,
-                    )
-                except TaskProviderError as exc:
-                    await self._escalate_needs_human(
-                        task,
-                        repo,
-                        issue_num,
-                        0,
-                        f"Draft PR creation failed: {exc}",
-                        status="needs_human",
-                        extra_fields={
-                            "worker_conv_id": result.conversation_id,
-                            "branch": branch,
-                            "worktree_dir": str(wt_path),
-                            "last_summary": summary,
-                        },
-                    )
-                    return False
+            finalized = await self._finalize_draft_pr(
+                task=task,
+                repo=repo,
+                provider=provider,
+                repo_path=repo_path,
+                wt_path=wt_path,
+                issue_num=issue_num,
+                issue_title=issue_title,
+                branch=branch,
+                default_branch=default_branch,
+                commit_sha=cp_res.commit_sha,
+                out=out,
+                summary=summary,
+                conv_id=result.conversation_id,
+                w_status=w_status,
+            )
+            if finalized is None:
+                return False
+            pr_number, pr_url = finalized
 
         if pr_number <= 0:
             await self._escalate_needs_human(
@@ -1068,6 +1120,7 @@ class Coordinator:
                     "branch": branch,
                     "worktree_dir": str(wt_path),
                     "last_summary": summary,
+                    "human_guidance": "",
                 },
             )
             return False
@@ -1083,11 +1136,122 @@ class Coordinator:
             branch=branch,
             worktree_dir=str(wt_path),
             last_summary=summary,
+            human_guidance="",
         )
         self._record_log(
             f"Implementation ready: PR #{pr_number} ({pr_url})", task_id=task_id
         )
         return True
+
+    async def _finalize_draft_pr(
+        self,
+        *,
+        task: dict[str, Any],
+        repo: dict[str, Any],
+        provider: TaskProvider,
+        repo_path: Path,
+        wt_path: Path,
+        issue_num: int,
+        issue_title: str,
+        branch: str,
+        default_branch: str,
+        commit_sha: str,
+        out: dict[str, Any],
+        summary: str,
+        conv_id: str,
+        w_status: str = "done",
+    ) -> tuple[int, str] | None:
+        """Run repo verification checks and create a draft PR via the task provider."""
+        task_id = int(task["id"])
+        check_res = await run_repo_checks(wt_path)
+        if check_res is not None and commit_sha:
+            self._last_check_results[task_id] = (commit_sha, check_res)
+
+        create_draft = getattr(provider, "create_draft_review", None)
+        if not callable(create_draft):
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                0,
+                f"Worker could not complete #{issue_num} (status={w_status}, pr=0, "
+                f"worktree='{wt_path}'). Summary: {summary}",
+                status="needs_human",
+                extra_fields={
+                    "worker_conv_id": conv_id,
+                    "pr_number": 0,
+                    "pr_url": "",
+                    "branch": branch,
+                    "worktree_dir": str(wt_path),
+                    "last_summary": summary,
+                    "human_guidance": "",
+                },
+            )
+            return None
+
+        prefix = branch.split("/", 1)[0] if "/" in branch else "feat"
+        pr_title = format_pr_title(
+            str(out.get("pr_title") or out.get("commit_message") or ""),
+            fallback_prefix=prefix,
+            fallback_title=issue_title,
+        )
+        pr_changes = [str(x) for x in (out.get("pr_changes") or []) if isinstance(x, str)]
+        verification_notes = [
+            str(x) for x in (out.get("verification_notes") or []) if isinstance(x, str)
+        ]
+        pr_body = format_pr_body(
+            wt_path,
+            issue_id=issue_num,
+            summary=summary,
+            changes=pr_changes,
+            verification_notes=verification_notes,
+            check_result=check_res,
+        )
+        try:
+            pr_number, pr_url = await create_draft(
+                repo_path,
+                branch=branch,
+                base_branch=default_branch,
+                title=pr_title,
+                body=pr_body,
+            )
+        except TaskProviderError as exc:
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                0,
+                f"Draft PR creation failed: {exc}",
+                status="needs_human",
+                extra_fields={
+                    "worker_conv_id": conv_id,
+                    "branch": branch,
+                    "worktree_dir": str(wt_path),
+                    "last_summary": summary,
+                    "human_guidance": "",
+                },
+            )
+            return None
+
+        if int(pr_number or 0) <= 0:
+            await self._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                0,
+                f"Draft PR creation returned invalid PR number ({pr_number}) for #{issue_num}.",
+                status="needs_human",
+                extra_fields={
+                    "worker_conv_id": conv_id,
+                    "branch": branch,
+                    "worktree_dir": str(wt_path),
+                    "last_summary": summary,
+                    "human_guidance": "",
+                },
+            )
+            return None
+
+        return int(pr_number), str(pr_url or "")
 
     async def _run_review_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
         """Run fresh code review. Return True if task reached a terminal state."""
@@ -1318,9 +1482,12 @@ class Coordinator:
     async def _run_fix_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
         task_id = int(task["id"])
         issue_num = int(task["issue_number"])
-        pr_number = int(task["pr_number"])
+        pr_number = int(task.get("pr_number") or 0)
+        pr_url = str(task.get("pr_url") or "")
         round_num = int(task["round"])
+        max_rounds = int(task.get("max_rounds") or 1)
         worktree_path = Path(task["worktree_dir"])
+        provider = self.resolve_task_provider_for_task(task, repo)
         agent = self.resolve_agent(repo, is_review=False)
 
         self.engine_state = "running"
@@ -1332,6 +1499,7 @@ class Coordinator:
         repo_is_git = is_git_repo(repo_path)
         auto_git = settings.get("auto_worktree", "true") == "true" and repo_is_git
         branch = str(task.get("branch") or "")
+        human_guidance = str(task.get("human_guidance") or "")
 
         prompt = build_fix_prompt(
             pr_number,
@@ -1341,6 +1509,8 @@ class Coordinator:
             worktree_dir=worktree_path if auto_git else None,
             branch=branch,
             auto_git=auto_git,
+            issue_number=issue_num,
+            human_guidance=human_guidance,
         )
         result = await self._run_turn_with_retries(
             task_id=task_id,
@@ -1382,16 +1552,25 @@ class Coordinator:
                 pr_number,
                 f"Worker reported blocked during fix round {round_num}: {fix_summary}",
                 status="needs_human",
-                extra_fields={"worker_conv_id": conv_id, "last_summary": fix_summary},
+                extra_fields={
+                    "worker_conv_id": conv_id,
+                    "last_summary": fix_summary,
+                    "human_guidance": "",
+                },
             )
             return False
 
         if auto_git and worktree_path.is_dir():
             default_branch = await detect_default_branch(repo_path)
+            fallback_title = (
+                str(task.get("issue_title") or f"Issue {issue_num}")
+                if pr_number <= 0
+                else f"address PR #{pr_number} review round {round_num}"
+            )
             commit_msg = format_commit_message(
                 str(out.get("commit_message") or ""),
                 fallback_prefix="fix",
-                fallback_title=f"address PR #{pr_number} review round {round_num}",
+                fallback_title=fallback_title,
             )
             cp_res = await commit_and_push_worktree(
                 worktree_path,
@@ -1401,6 +1580,26 @@ class Coordinator:
                 push=True,
             )
             if cp_res.error:
+                if is_recoverable_commit_push_error(cp_res) and (round_num + 1) < max_rounds:
+                    stage = cp_res.error_stage.replace("_", " ")
+                    blocking = [f"Automated `{stage}` failed:\n{cp_res.error}"]
+                    self.db.update_task(
+                        task_id,
+                        status="fixing",
+                        phase="fix",
+                        round=round_num + 1,
+                        worker_conv_id=conv_id,
+                        last_summary=f"Commit/push failed in fix round {round_num} ({stage}).",
+                        blocking_issues=blocking,
+                        human_guidance="",
+                    )
+                    self._record_log(
+                        f"Fix round {round_num} commit/push failed ({stage}); "
+                        f"continuing to round {round_num + 1}/{max_rounds}.",
+                        task_id=task_id,
+                    )
+                    return True
+
                 await self._escalate_needs_human(
                     task,
                     repo,
@@ -1408,18 +1607,72 @@ class Coordinator:
                     pr_number,
                     f"Failed to commit/push fix round {round_num}: {cp_res.error}",
                     status="needs_human",
-                    extra_fields={"worker_conv_id": conv_id, "last_summary": fix_summary},
+                    extra_fields={
+                        "worker_conv_id": conv_id,
+                        "last_summary": fix_summary,
+                        "blocking_issues": [f"Automated commit/push failed:\n{cp_res.error}"],
+                        "human_guidance": "",
+                    },
                 )
                 return False
+
+            if pr_number <= 0:
+                if not cp_res.has_changes_ahead:
+                    await self._escalate_needs_human(
+                        task,
+                        repo,
+                        issue_num,
+                        0,
+                        f"Auto-commit/push failed: No commits ahead of {default_branch} "
+                        f"for #{issue_num}.",
+                        status="needs_human",
+                        extra_fields={
+                            "worker_conv_id": conv_id,
+                            "last_summary": fix_summary,
+                            "human_guidance": "",
+                        },
+                    )
+                    return False
+
+                work_item: WorkItem | None = None
+                with contextlib.suppress(TaskProviderError):
+                    work_item = await provider.get_item(repo_path, str(issue_num))
+                issue_title = (
+                    work_item.title
+                    if work_item and work_item.title
+                    else str(task.get("issue_title") or f"Issue {issue_num}")
+                )
+                finalized = await self._finalize_draft_pr(
+                    task=task,
+                    repo=repo,
+                    provider=provider,
+                    repo_path=repo_path,
+                    wt_path=worktree_path,
+                    issue_num=issue_num,
+                    issue_title=issue_title,
+                    branch=branch,
+                    default_branch=default_branch,
+                    commit_sha=cp_res.commit_sha,
+                    out=out,
+                    summary=fix_summary,
+                    conv_id=conv_id,
+                    w_status=fix_status,
+                )
+                if finalized is None:
+                    return False
+                pr_number, pr_url = finalized
 
         self.db.update_task(
             task_id,
             status="reviewing",
             phase="review",
             round=round_num + 1,
+            pr_number=pr_number,
+            pr_url=pr_url,
             worker_conv_id=conv_id,
             last_summary=fix_summary,
             blocking_issues=[],
+            human_guidance="",
         )
         return True
 
@@ -1664,11 +1917,19 @@ class Coordinator:
             await provider.transition_item(
                 repo_path, str(issue_number), repo["in_progress_label"], repo["needs_human_label"]
             )
+        task_snapshot = {
+            **task,
+            **(extra_fields or {}),
+            "status": status,
+            "error_message": reason,
+            "pr_number": pr_number,
+        }
+        comment_body = format_escalation_comment(task_snapshot, reason)
         with contextlib.suppress(TaskProviderError):
             if pr_number > 0:
-                await provider.post_comment(repo_path, "pr", str(pr_number), reason)
+                await provider.post_comment(repo_path, "pr", str(pr_number), comment_body)
             else:
-                await provider.post_comment(repo_path, "issue", str(issue_number), reason)
+                await provider.post_comment(repo_path, "issue", str(issue_number), comment_body)
 
         fields: dict[str, Any] = {
             "status": status,

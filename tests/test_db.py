@@ -264,7 +264,9 @@ def test_turn_steps_start_offset_migration(tmp_path: Path) -> None:
     db = Database(db_path)
     with db.connect() as c:
         cols = {row["name"] for row in c.execute("PRAGMA table_info(turn_steps)").fetchall()}
+        task_cols = {row["name"] for row in c.execute("PRAGMA table_info(tasks)").fetchall()}
     assert "start_offset_seconds" in cols
+    assert "human_guidance" in task_cols
 
     steps = db.list_turn_steps(1)
     assert len(steps) == 1

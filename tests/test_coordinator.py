@@ -1336,3 +1336,318 @@ async def test_auto_worktree_failure_and_prereview_max_rounds_edges(
     await coord._execute_task(db.get_task(t5["id"]) or t5)
     t5_done = db.get_task(t5["id"])
     assert t5_done is not None and t5_done["status"] == "needs_human"
+
+
+async def test_pre_pr_push_hook_failure_self_heals_and_exhaustion_escalates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-PR push hook failures route to worker fix rounds; auth errors or max_rounds escalate."""
+    import subprocess
+
+    from atc.workflow import CommitPushResult
+
+    repo_dir = tmp_path / "proj"
+    repo_dir.mkdir()
+    for cmd in (
+        ["git", "init", "-b", "main"],
+        ["git", "config", "user.email", "d@e.com"],
+        ["git", "config", "user.name", "D"],
+    ):
+        subprocess.run(cmd, cwd=str(repo_dir), check=True, capture_output=True)
+    (repo_dir / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True
+    )
+
+    monkeypatch.setenv("AGENT_WORKTREES_DIR", str(tmp_path / "wt-heal"))
+
+    class DraftCapableProvider(FakeTaskProvider):
+        def __init__(self, queued=None):
+            super().__init__(queued=queued)
+            self.drafts: list[tuple[str, str, str, str]] = []
+
+        async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            return {
+                "number": int(review_id),
+                "title": "feat: fix",
+                "body": "Closes #1",
+                "head_branch": "feat/1",
+                "base_branch": "main",
+                "files": ["a.py"],
+                "diff": "+x",
+            }
+
+        async def create_draft_review(
+            self, workspace: Path, *, branch: str, base_branch: str, title: str, body: str
+        ) -> tuple[int, str]:
+            self.drafts.append((branch, base_branch, title, body))
+            return 77, "https://github.com/o/r/pull/77"
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    repo = db.add_repo("proj", str(repo_dir), max_rounds=3)
+
+    # 1) Implement push fails on pre-push hook -> worker fix -> push succeeds -> PR -> APPROVE
+    push_calls = 0
+
+    async def heal_cp(*args, **kwargs):
+        nonlocal push_calls
+        push_calls += 1
+        if push_calls == 1:
+            return CommitPushResult(
+                committed=True,
+                commit_sha="sha1",
+                pushed=False,
+                has_changes_ahead=True,
+                error=(
+                    "git push failed: pre-push hook: "
+                    "ModuleNotFoundError: No module named 'sqlmesh'"
+                ),
+                error_stage="git_push",
+            )
+        return CommitPushResult(
+            committed=True, commit_sha="sha2", pushed=True, has_changes_ahead=True
+        )
+
+    monkeypatch.setattr("atc.coordinator.commit_and_push_worktree", heal_cp)
+    provider1 = DraftCapableProvider(
+        queued=[WorkItem(id="10", title="Fix bug", url="https://github.com/o/r/issues/10")]
+    )
+    agy1 = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-10",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 0,
+                    "pr_url": "",
+                    "branch": "",
+                    "worktree_dir": "",
+                    "summary": "Initial fix",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-10",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 0,
+                    "pr_url": "",
+                    "branch": "",
+                    "worktree_dir": "",
+                    "summary": "Synced extras and fixed tests",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-10",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "summary": "LGTM",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag1, tp1 = make_registries([agy1], provider1)
+    coord1 = Coordinator(db, agents=ag1, task_providers=tp1)
+    t1 = await coord1._select_next_task()
+    assert t1 is not None
+    await coord1._execute_task(t1)
+    t1_done = db.get_task(t1["id"])
+    assert t1_done is not None
+    assert t1_done["status"] == "approved"
+    assert t1_done["pr_number"] == 77
+    assert push_calls == 2
+    assert len(agy1.requests) == 3
+    assert "pre-PR commit/push checks" in agy1.requests[1].prompt
+    assert "ModuleNotFoundError" in agy1.requests[1].prompt
+
+    # 2) Repeated hook failures exhaust max_rounds=2 -> needs_human with structured comment
+    proj2_dir = tmp_path / "proj2"
+    proj2_dir.mkdir()
+    repo2 = db.add_repo("proj2", str(proj2_dir), max_rounds=2)
+    for cmd in (
+        ["git", "init", "-b", "main"],
+        ["git", "config", "user.email", "d@e.com"],
+        ["git", "config", "user.name", "D"],
+    ):
+        subprocess.run(cmd, cwd=str(proj2_dir), check=True, capture_output=True)
+    (proj2_dir / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(proj2_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=str(proj2_dir), check=True, capture_output=True
+    )
+
+    async def always_hook_fail(*args, **kwargs):
+        return CommitPushResult(
+            committed=True,
+            commit_sha="sha",
+            pushed=False,
+            has_changes_ahead=True,
+            error="git push failed: pre-push pytest failed: 3 failed",
+            error_stage="git_push",
+        )
+
+    monkeypatch.setattr("atc.coordinator.commit_and_push_worktree", always_hook_fail)
+    provider2 = DraftCapableProvider()
+    agy2 = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-20",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 0,
+                    "pr_url": "",
+                    "branch": "",
+                    "worktree_dir": "",
+                    "summary": "Attempt 1",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-20",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 0,
+                    "pr_url": "",
+                    "branch": "",
+                    "worktree_dir": "",
+                    "summary": "Attempt 2",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag2, tp2 = make_registries([agy2], provider2)
+    coord2 = Coordinator(db, agents=ag2, task_providers=tp2)
+    t2 = await coord2.trigger_issue(repo2["id"], 20)
+    await coord2._execute_task(t2)
+    t2_done = db.get_task(t2["id"])
+    assert t2_done is not None
+    assert t2_done["status"] == "needs_human"
+    assert t2_done["blocking_issues"]
+    assert "### Action Needed:" in provider2.comments[-1][2]
+
+    # 3) Retry with no guidance routes pre-PR needs_human with worktree session to fix
+    retried_no_guidance = await coord2.retry_task(t2_done["id"])
+    assert retried_no_guidance["phase"] == "fix"
+    assert retried_no_guidance["round"] == 1
+
+    # 4) Retry with explicit guidance injects guidance into fix prompt and clears it after turn
+    db.update_task(t2_done["id"], status="needs_human", error_message="still failed")
+    retried_guided = await coord2.retry_task(
+        t2_done["id"], guidance="Run uv sync --all-extras before pytest"
+    )
+    assert retried_guided["phase"] == "fix"
+    assert retried_guided["human_guidance"] == "Run uv sync --all-extras before pytest"
+
+    async def ok_cp_after_guidance(*args, **kwargs):
+        return CommitPushResult(
+            committed=True, commit_sha="sha3", pushed=True, has_changes_ahead=True
+        )
+
+    monkeypatch.setattr("atc.coordinator.commit_and_push_worktree", ok_cp_after_guidance)
+    agy2.turns = [
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="w-20",
+            structured_output={
+                "status": "done",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "",
+                "worktree_dir": "",
+                "summary": "Fixed with guidance",
+            },
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.5,
+            num_turns=1,
+        ),
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="r-20",
+            structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.5,
+            num_turns=1,
+        ),
+    ]
+    await coord2._execute_task(retried_guided)
+    t2_final = db.get_task(t2_done["id"])
+    assert t2_final is not None
+    assert t2_final["status"] == "approved"
+    assert t2_final["human_guidance"] == ""
+    assert "Run uv sync --all-extras before pytest" in agy2.requests[-2].prompt
+
+    # 5) Non-recoverable git_push auth error escalates immediately without fix round
+    async def auth_fail_cp(*args, **kwargs):
+        return CommitPushResult(
+            committed=True,
+            commit_sha="sha-auth",
+            pushed=False,
+            has_changes_ahead=True,
+            error="git push failed: fatal: Authentication failed for 'https://github.com/o/r.git'",
+            error_stage="git_push",
+        )
+
+    monkeypatch.setattr("atc.coordinator.commit_and_push_worktree", auth_fail_cp)
+    agy3 = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-30",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 0,
+                    "pr_url": "",
+                    "branch": "",
+                    "worktree_dir": "",
+                    "summary": "Done",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag3, tp3 = make_registries([agy3], DraftCapableProvider())
+    coord3 = Coordinator(db, agents=ag3, task_providers=tp3)
+    t3 = await coord3.trigger_issue(repo["id"], 30)
+    await coord3._execute_task(t3)
+    t3_done = db.get_task(t3["id"])
+    assert t3_done is not None
+    assert t3_done["status"] == "needs_human"
+    assert len(agy3.requests) == 1
+
