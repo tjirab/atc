@@ -933,12 +933,13 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
         def __init__(self, queued: list[WorkItem]) -> None:
             super().__init__(queued)
             self.drafts: list[tuple[str, str, str, str]] = []
+            self.updates: list[tuple[str, str | None, str | None]] = []
             self.followups: list[tuple[str, str, set[str]]] = []
 
         async def get_item(self, workspace: Path, item_id: str) -> WorkItem:
             return WorkItem(
                 id=str(item_id),
-                title="Add feature X",
+                title="chore(ci): harden dpf-check.yml safety and tff base-branch diff support",
                 url="https://github.com/o/r/issues/11",
                 body="Implement X cleanly.",
                 labels=["enhancement", "auto-ready"],
@@ -956,12 +957,32 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
             self.drafts.append((branch, base_branch, title, body))
             return 88, "https://github.com/o/r/pull/88"
 
+        async def update_review(
+            self,
+            workspace: Path,
+            review_id: str,
+            *,
+            title: str | None = None,
+            body: str | None = None,
+        ) -> None:
+            self.updates.append((review_id, title, body))
+            if self.drafts and body is not None:
+                b, base, t, _ = self.drafts[-1]
+                self.drafts[-1] = (b, base, title or t, body)
+
         async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            latest_body = self.drafts[-1][3] if self.drafts else "Closes #11"
+            latest_title = self.drafts[-1][2] if self.drafts else "feat: add X"
+            latest_branch = (
+                self.drafts[-1][0]
+                if self.drafts
+                else "chore/11-harden-dpf-check-yml-safety-and-tff-base"
+            )
             return {
                 "number": 88,
-                "title": "feat: add X",
-                "body": "Closes #11",
-                "head_branch": "feat/11-add-feature-x",
+                "title": latest_title,
+                "body": latest_body,
+                "head_branch": latest_branch,
                 "base_branch": "main",
                 "files": ["feature.txt"],
                 "diff": "+hello",
@@ -1003,7 +1024,13 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
     db.add_repo("myproj", str(repo_dir), max_rounds=3)
 
     provider = RichTaskProvider(
-        queued=[WorkItem(id="11", title="Add feature X", url="https://github.com/o/r/issues/11")]
+        queued=[
+            WorkItem(
+                id="11",
+                title="chore(ci): harden dpf-check.yml safety and tff base-branch diff support",
+                url="https://github.com/o/r/issues/11",
+            )
+        ]
     )
     agy = ScriptedGitAgent(
         "agy",
@@ -1018,8 +1045,14 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
                     "pr_url": "",
                     "branch": "",
                     "worktree_dir": "",
-                    "summary": "Implemented X",
-                    "commit_message": "feat: add feature X",
+                    "summary": "Implemented CI workflow safety improvements.",
+                    "pr_title": "chore(ci): harden dpf-check.yml for tff (closes #11)",
+                    "commit_message": "chore(ci): harden dpf-check.yml for tff (closes #11)",
+                    "pr_changes": [
+                        "Added `fetch-depth: 0` to `actions/checkout@v4`",
+                        "Bound `PRODUCT: ${{ matrix.product }}` via `env:`",
+                    ],
+                    "verification_notes": ["`make check`: ran verification script"],
                 },
                 response_text="",
                 usage=TokenUsage(100, 20, 0, 0, 120),
@@ -1034,9 +1067,10 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
                     "status": "done",
                     "pr_number": 88,
                     "pr_url": "https://github.com/o/r/pull/88",
-                    "branch": "feat/11-add-feature-x",
+                    "branch": "chore/11-harden-dpf-check-yml-safety-and-tff-base",
                     "worktree_dir": "",
                     "summary": "Fixed check",
+                    "commit_message": "fix: repair check script (closes #11)",
                 },
                 response_text="",
                 usage=TokenUsage(50, 10, 0, 0, 60),
@@ -1067,6 +1101,20 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
 
     agent_reg, tp_reg = make_registries([agy], provider)
     coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    # Spy on run_repo_checks to confirm round-1 review reuses the implement-phase cached check
+    import atc.coordinator as coord_mod
+
+    orig_run_checks = coord_mod.run_repo_checks
+    check_calls = 0
+
+    async def counting_run_checks(wt_path: Path, *, timeout_seconds: float = 300.0):
+        nonlocal check_calls
+        check_calls += 1
+        return await orig_run_checks(wt_path, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr("atc.coordinator.run_repo_checks", counting_run_checks)
+
     task = await coord._select_next_task()
     assert task is not None
     await coord._execute_task(task)
@@ -1076,6 +1124,7 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
     assert finished["status"] == "approved"
     assert finished["pr_number"] == 88
     assert finished["round"] == 2
+    assert check_calls == 2  # once after implement, reused on review r1, once after fix r1!
     assert len(agy.requests) == 3  # implement, fix, review r2 (review r1 fast-failed!)
     assert agy.requests[0].mode == "auto"
     assert agy.requests[0].add_dirs == [repo_dir]
@@ -1086,12 +1135,31 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
     assert "Pre-fetched PR Context" in agy.requests[2].prompt
     assert "Pre-run Automated Checks" in agy.requests[2].prompt
     assert len(provider.drafts) == 1
+    draft_branch, draft_base, draft_title, final_body = provider.drafts[0]
+    assert draft_branch == "chore/11-harden-dpf-check-yml-safety-and-tff-base"
+    assert draft_base == "main"
+    assert draft_title == "chore(ci): harden dpf-check.yml for tff"
+    assert "(closes #11)" not in draft_title.lower()
+    assert "- Added `fetch-depth: 0` to `actions/checkout@v4`" in final_body
+    assert "- Bound `PRODUCT: ${{ matrix.product }}` via `env:`" in final_body
+    assert "- `make check`: ran verification script" in final_body
+    assert "**PASS**" in final_body
+    assert "**FAIL**" not in final_body
+    assert final_body.endswith("Closes #11\n")
+    assert len(provider.updates) == 1
+    assert provider.updates[0][0] == "88"
+    assert "**PASS**" in (provider.updates[0][2] or "")
+    assert "**PASS**" in agy.requests[2].prompt
     assert len(provider.followups) == 1
     assert provider.followups[0][0] == "chore: polish"
     assert "auto-ready" in provider.followups[0][2]
 
-    # Verify branch was pushed to bare remote
-    assert "feat/11-add-feature-x" in _git(remote, "branch", "--list")
+    # Verify branch was pushed to bare remote and commit subjects omit `(closes #11)`
+    assert draft_branch in _git(remote, "branch", "--list")
+    commit_subjects = _git(remote, "log", draft_branch, "-n", "2", "--format=%s").splitlines()
+    assert commit_subjects[0] == "fix: repair check script"
+    assert commit_subjects[1] == "chore(ci): harden dpf-check.yml for tff"
+    assert coord._last_check_results == {}
 
 
 async def test_auto_worktree_failure_and_prereview_max_rounds_edges(

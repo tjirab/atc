@@ -84,6 +84,12 @@ async def test_local_task_provider_lifecycle(tmp_path: Path) -> None:
     assert ctx["head_branch"] == "feat/101-widget"
     assert await provider.get_review_context(ws, "999") == {}
 
+    await provider.update_review(ws, "1")  # no-op when both title and body are None
+    await provider.update_review(ws, "1", title="feat: updated widget", body="## Summary\n\n- Ok")
+    ctx_updated = await provider.get_review_context(ws, "1")
+    assert ctx_updated["title"] == "feat: updated widget"
+    assert ctx_updated["body"] == "## Summary\n\n- Ok"
+
     fu_url = await provider.create_followup_item(
         ws,
         title="chore: clean up",

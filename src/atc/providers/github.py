@@ -274,6 +274,24 @@ class GitHubTaskProvider:
         """Mark a draft PR as ready for review."""
         await self._run("gh", "pr", "ready", str(review_id), cwd=workspace)
 
+    async def update_review(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+    ) -> None:
+        """Update title and/or body of an existing pull request."""
+        if title is None and body is None:
+            return
+        cmd = ["gh", "pr", "edit", str(review_id)]
+        if title is not None:
+            cmd.extend(["--title", title])
+        if body is not None:
+            cmd.extend(["--body", body])
+        await self._run(*cmd, cwd=workspace)
+
     async def post_comment(
         self, workspace: Path, target_kind: str, target_id: str, body: str
     ) -> None:

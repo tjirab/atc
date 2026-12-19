@@ -83,6 +83,10 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     )
     assert "ALREADY provisioned and synced" in worker_auto
     assert "Do NOT run `gh issue view`" in worker_auto
+    assert "pr_title" in worker_auto
+    assert "pr_changes" in worker_auto
+    assert "verification_notes" in worker_auto
+    assert "do NOT include `(closes #N)`" in worker_auto
     assert "Pre-fetched Issue #7" in worker_auto
     assert "Details here" in worker_auto
     assert "issue body truncated" in worker_auto

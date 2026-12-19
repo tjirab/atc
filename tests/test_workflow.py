@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from atc.workflow import (
+    CheckResult,
     _run_cmd,
     _tail,
     bootstrap_worktree_deps,
@@ -19,10 +20,14 @@ from atc.workflow import (
     derive_branch_name,
     detect_check_commands,
     detect_default_branch,
+    format_commit_message,
     format_pr_body,
+    format_pr_title,
+    get_head_sha,
     is_git_repo,
     provision_worktree,
     run_repo_checks,
+    update_pr_body_verification,
 )
 
 
@@ -64,6 +69,20 @@ def test_branch_naming_worktree_path_and_tail_helpers(
     assert derive_branch_name(7, "Update README", ["docs"]) == "chore/7-update-readme"
     assert derive_branch_name(9, "Add theme switcher") == "feat/9-add-theme-switcher"
     assert derive_branch_name(10, "!!!") == "feat/10-task"
+    assert (
+        derive_branch_name(
+            34,
+            "chore(ci): improve synthesized dpf-check.yml safety and tff base-branch diff support",
+            ["enhancement"],
+        )
+        == "chore/34-improve-synthesized-dpf-check-yml-safety"
+    )
+    assert derive_branch_name(5, "fix(auth): handle token expiry") == "fix/5-handle-token-expiry"
+    assert derive_branch_name(6, "docs: update quickstart") == "chore/6-update-quickstart"
+    assert (
+        derive_branch_name(8, "feat: " + ("a" * 60))
+        == f"feat/8-{'a' * 40}"
+    )
 
     repo = tmp_path / "atc"
     repo.mkdir()
@@ -363,3 +382,136 @@ async def test_detect_default_branch_plain_and_commit_push_failures(
             tmp_path, branch="feat/1-x", default_branch="main", commit_message="feat: x", push=True
         )
         assert res.error == expected
+
+
+async def test_pr_metadata_formatting_verification_updates_and_head_sha(tmp_path: Path) -> None:
+    # format_pr_title strips closing refs, prevents double-prefixing, and truncates cleanly
+    assert (
+        format_pr_title(
+            "chore(ci): harden dpf-check.yml (closes #34)\n\nignored second line",
+            fallback_prefix="chore",
+            fallback_title="ignored",
+        )
+        == "chore(ci): harden dpf-check.yml"
+    )
+    assert (
+        format_pr_title(
+            "",
+            fallback_prefix="chore",
+            fallback_title="chore(ci): harden synthesized workflow, fixes #12",
+        )
+        == "chore(ci): harden synthesized workflow"
+    )
+    assert (
+        format_pr_title(
+            "",
+            fallback_prefix="feat",
+            fallback_title="Add dark mode resolves #9",
+        )
+        == "feat: Add dark mode"
+    )
+    assert (
+        format_pr_title(
+            "",
+            fallback_prefix="fix",
+            fallback_title="",
+        )
+        == "fix: update"
+    )
+    long_title = format_pr_title(
+        "feat(ui): " + " ".join(["component"] * 12),
+        fallback_prefix="feat",
+        fallback_title="x",
+        max_len=50,
+    )
+    assert len(long_title) <= 50
+    assert not long_title.endswith((" ", ",", ";", ":", "-"))
+
+    # Single huge token fallback truncation
+    assert (
+        len(format_pr_title("x" * 90, fallback_prefix="feat", fallback_title="x", max_len=30))
+        == 30
+    )
+
+    # format_commit_message keeps multi-line body and strips (closes #N) from <=72 char subject
+    cm = format_commit_message(
+        "feat(api): add paginated export (closes #19)\n\nIncludes CSV and JSON.",
+        fallback_prefix="feat",
+        fallback_title="ignored",
+    )
+    assert cm == "feat(api): add paginated export\n\nIncludes CSV and JSON."
+    cm_fallback = format_commit_message(
+        "",
+        fallback_prefix="chore",
+        fallback_title="chore(ci): bump dependencies closes #4",
+    )
+    assert cm_fallback == "chore(ci): bump dependencies"
+
+    # format_pr_body with bullets, verification notes, and PASS/FAIL check results
+    fail_chk = CheckResult(
+        passed=False,
+        commands=["uv run ruff check .", "uv run pytest -v"],
+        output="boom",
+        duration_seconds=3.4,
+        failed_command="uv run pytest -v",
+    )
+    pass_chk = CheckResult(
+        passed=True,
+        commands=["uv run ruff check .", "uv run pytest -v"],
+        output="ok",
+        duration_seconds=2.1,
+    )
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".github").mkdir(parents=True)
+    (repo_dir / ".github" / "pull_request_template.md").write_text(
+        "- [x] Ready\n", encoding="utf-8"
+    )
+
+    body_fail = format_pr_body(
+        repo_dir,
+        issue_id=34,
+        summary="Ignored when changes given",
+        changes=["- Updated `dpf_check_workflow.yml.j2`", "* Added unit tests", ""],
+        verification_notes=["- `uv run pytest -v`: 294 passed, 1 skipped"],
+        check_result=fail_chk,
+    )
+    assert "## Summary\n\n- Updated `dpf_check_workflow.yml.j2`\n- Added unit tests" in body_fail
+    assert (
+        "- Automated checks: **FAIL** (3.4s) — `uv run ruff check .`, `uv run pytest -v`"
+        in body_fail
+    )
+    assert "- Failed command: `uv run pytest -v`" in body_fail
+    assert "- `uv run pytest -v`: 294 passed, 1 skipped" in body_fail
+    assert "## Checklist\n\n- [x] Ready" in body_fail
+    assert body_fail.endswith("Closes #34\n")
+
+    # update_pr_body_verification replaces FAIL lines with PASS while preserving custom notes
+    body_pass = update_pr_body_verification(body_fail, pass_chk)
+    assert "**PASS** (2.1s)" in body_pass
+    assert "**FAIL**" not in body_pass
+    assert "Failed command" not in body_pass
+    assert "- `uv run pytest -v`: 294 passed, 1 skipped" in body_pass
+    assert "## Checklist\n\n- [x] Ready" in body_pass
+    assert body_pass.endswith("Closes #34\n")
+
+    # update_pr_body_verification inserts section into bodies without ## Verification
+    assert "## Verification" in update_pr_body_verification("", pass_chk)
+    no_ver_checklist = "## Summary\n\n- Did A\n\n## Checklist\n\n- [ ] Check\n\nCloses #5\n"
+    inserted_before_checklist = update_pr_body_verification(no_ver_checklist, pass_chk)
+    assert inserted_before_checklist.index("## Verification") < inserted_before_checklist.index(
+        "## Checklist"
+    )
+    no_ver_closes = "## Summary\n\n- Did A\n\nCloses #5\n"
+    inserted_before_closes = update_pr_body_verification(no_ver_closes, pass_chk)
+    assert inserted_before_closes.index("## Verification") < inserted_before_closes.index(
+        "Closes #5"
+    )
+    plain_body = "## Summary\n\n- Did A"
+    appended = update_pr_body_verification(plain_body, pass_chk)
+    assert appended.startswith("## Summary\n\n- Did A\n\n## Verification\n\n")
+
+    # get_head_sha on non-git vs git directory
+    assert await get_head_sha(tmp_path) == ""
+    git_repo, _ = _init_repo_with_remote(tmp_path / "git_sha_test")
+    sha = await get_head_sha(git_repo)
+    assert len(sha) == 40

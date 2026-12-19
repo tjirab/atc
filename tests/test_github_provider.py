@@ -118,3 +118,17 @@ async def test_github_provider_extended_methods(
     issue_cmd = calls[-1]
     assert "auto-ready" not in issue_cmd
     assert "enhancement" in issue_cmd
+
+    # update_review supports no-op, title-only, body-only, and both
+    prev_len = len(calls)
+    await provider.update_review(tmp_path, "14")
+    assert len(calls) == prev_len
+
+    await provider.update_review(tmp_path, "14", title="chore(ci): updated")
+    assert calls[-1] == ("gh", "pr", "edit", "14", "--title", "chore(ci): updated")
+
+    await provider.update_review(tmp_path, "14", body="## Verification\nPASS")
+    assert calls[-1] == ("gh", "pr", "edit", "14", "--body", "## Verification\nPASS")
+
+    await provider.update_review(tmp_path, "14", title="t", body="b")
+    assert calls[-1] == ("gh", "pr", "edit", "14", "--title", "t", "--body", "b")

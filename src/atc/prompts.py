@@ -66,7 +66,12 @@ def build_worker_prompt(
             "4. If blocked by missing credentials, ambiguous requirements, or unresolvable "
             "test failures, set `status` to \"blocked\" and explain why in `summary`.\n"
             f"5. Return `worktree_dir` (`{worktree_dir}`), `branch` (`{branch}`), "
-            "`pr_number` (`0`), `pr_url` (`\"\"`), `summary`, and optional `commit_message`.\n"
+            "`pr_number` (`0`), `pr_url` (`\"\"`), a concise 1-2 sentence `summary` (for dashboard "
+            "logs), `pr_title` and `commit_message` (conventional `<type>(<scope>): <summary>`, "
+            "<=72 chars, do NOT include `(closes #N)` — `atc` adds `Closes #N` to the PR body), "
+            "`pr_changes` (markdown bullets with file paths, identifiers, shell variables like "
+            "`\"$VAR\"`, and template/workflow expressions like `${{ ... }}` in backticks), "
+            "and `verification_notes` (exact lint/test/coverage commands and observed results).\n"
         )
         if prefix:
             return f"{prefix} {item_id}\n\n{overrides}{issue_block}"
