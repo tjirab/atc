@@ -10,7 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from atc.agents import AgentRegistry, AgentTurnRequest, AgyAgentProvider, seconds_until_reset
+from atc.agents import (
+    AgentRegistry,
+    AgentTurnRequest,
+    AgyAgentProvider,
+    ClaudeCodeAgentProvider,
+    CodexAgentProvider,
+    seconds_until_reset,
+)
 from atc.agents.agy import (
     extract_structured_output,
     is_quota_error_text,
@@ -390,3 +397,75 @@ async def test_run_turn_without_schema_path_omits_json_schema_flag(
     assert res.response_text == "All fixed on 3.13!"
     assert res.structured_output is None
     assert res.usage.total_tokens == 42
+
+
+async def test_claude_and_codex_providers_with_and_without_schema_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover optional `schema_path` in ClaudeCodeAgentProvider and CodexAgentProvider."""
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text('{"type":"object"}', encoding="utf-8")
+
+    claude_script = tmp_path / "fake_claude.py"
+    claude_payload = {
+        "session_id": "claude-s1",
+        "is_error": False,
+        "result": "Claude reply",
+        "duration_ms": 250,
+        "num_turns": 1,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 2},
+    }
+    claude_script.write_text(
+        f"import json\nprint(json.dumps({claude_payload!r}))\n",
+        encoding="utf-8",
+    )
+
+    codex_script = tmp_path / "fake_codex.py"
+    codex_events = [
+        {"type": "thread.started", "thread_id": "codex-t1"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Codex reply"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 12, "output_tokens": 6}},
+    ]
+    codex_script.write_text(
+        "import sys\n"
+        f"lines = {json.dumps([json.dumps(e) for e in codex_events])}\n"
+        "for line in lines:\n"
+        "    print(line, flush=True)\n",
+        encoding="utf-8",
+    )
+
+    captured: list[tuple[str, ...]] = []
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def patched_exec(*args: str, **kwargs):
+        captured.append(args)
+        target = claude_script if args[0] == "claude" else codex_script
+        return await orig_exec(sys.executable, str(target), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_exec)
+
+    claude = ClaudeCodeAgentProvider()
+    res_cl_schema = await claude.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="hi", schema_path=schema_file, timeout="1m")
+    )
+    assert "--json-schema" in captured[-1]
+    assert res_cl_schema.response_text == "Claude reply"
+
+    res_cl_chat = await claude.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="hi", schema_path=None, timeout="1m")
+    )
+    assert "--json-schema" not in captured[-1]
+    assert res_cl_chat.response_text == "Claude reply"
+
+    codex = CodexAgentProvider()
+    res_cx_schema = await codex.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="hi", schema_path=schema_file, timeout="1m")
+    )
+    assert "--output-schema" in captured[-1]
+    assert res_cx_schema.response_text == "Codex reply"
+
+    res_cx_chat = await codex.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="hi", schema_path=None, timeout="1m")
+    )
+    assert "--output-schema" not in captured[-1]
+    assert res_cx_chat.response_text == "Codex reply"

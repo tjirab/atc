@@ -412,6 +412,9 @@ def test_task_detail_followup_chat_and_check_ci_endpoints(tmp_path: Path) -> Non
         assert 'id="followup-reverify"' in r_page.text
         assert 'id="check-ci-btn"' in r_page.text
         assert 'id="ci-panel"' in r_page.text
+        assert "function safeHttpUrl" in r_page.text
+        assert 'rel="noopener noreferrer"' in r_page.text
+        assert "res.snapshot.active_task_id === TASK_ID" in r_page.text
 
         # Escalation card on needs_human task renders exactly once (no duplicate retry-guidance)
         esc_task = db.create_task(
@@ -478,6 +481,12 @@ def test_task_detail_followup_chat_and_check_ci_endpoints(tmp_path: Path) -> Non
         assert r_ci_fail.status_code == 200
         assert r_ci_fail.json()["ci"]["status"] == "failed"
         assert "FAILED test_bruin.py::test_loop" in r_ci_fail.json()["ci"]["failed_logs"]
+
+        # check-ci with auto_fix=True returns 409 when task is active
+        db.update_task(task["id"], status="fixing")
+        r_ci_conflict = client.post(f"/api/tasks/{task['id']}/check-ci", json={"auto_fix": True})
+        assert r_ci_conflict.status_code == 409
+        db.update_task(task["id"], status="approved")
 
         # Reverify=True queues fix phase cleanly when coordinator is busy/stopped cleanly
         coord._manual_task = None

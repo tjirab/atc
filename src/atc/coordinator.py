@@ -781,15 +781,27 @@ class Coordinator:
                 "snapshot": self.snapshot(),
             }
 
+        if not self._is_enabled() and self._is_busy():
+            raise CoordinatorConflictError(
+                "Coordinator is paused and another turn is currently executing; "
+                "wait for it to finish or cancel it first."
+            )
+
+        has_wt = bool(wt_str) and Path(wt_str).is_dir()
+        pr_number = int(task["pr_number"] or 0)
+        if pr_number > 0 and not has_wt:
+            raise ValueError(
+                f"Task #{task_id} has no local worktree directory to re-verify PR #{pr_number}"
+            )
+
         user_msg = self.db.add_task_message(
             task_id, role="user", content=clean_msg, mode="verify"
         )
-        has_pr = int(task["pr_number"] or 0) > 0 and bool(wt_str)
-        has_wt = bool(wt_str) and Path(wt_str).is_dir()
-        next_phase = "fix" if (has_pr or has_wt) else "implement"
+        next_phase = "fix" if has_wt else "implement"
         max_rounds = int(task["max_rounds"] or 3)
         cur_round = int(task["round"] or 1)
         next_round = 1 if cur_round >= max_rounds else cur_round
+        next_max_rounds = max(max_rounds, next_round + 1) if next_phase == "fix" else max_rounds
         next_blocking = (
             [] if task["status"] == "approved" else list(task.get("blocking_issues") or [])
         )
@@ -799,6 +811,7 @@ class Coordinator:
             status="queued",
             phase=next_phase,
             round=next_round,
+            max_rounds=next_max_rounds,
             error_message="",
             human_guidance=clean_msg,
             blocking_issues=next_blocking,
@@ -814,18 +827,14 @@ class Coordinator:
         )
         if self._is_enabled():
             self._wake_event.set()
-            running = True
-        elif not self._is_busy():
-            self._launch_manual_task(updated)
-            running = True
         else:
-            running = False
+            self._launch_manual_task(updated)
         self._broadcast_state()
         return {
             "task": updated,
             "user_message": user_msg,
             "mode": "verify",
-            "running": running,
+            "running": True,
             "snapshot": self.snapshot(),
         }
 
@@ -871,8 +880,16 @@ class Coordinator:
         }
 
         if auto_fix and ci_res.status == "failed":
+            task = self.db.get_task(task_id)
+            if not task:
+                raise LookupError(f"Task {task_id} not found")
             if task["status"] in ACTIVE_TASK_STATUSES:
                 raise CoordinatorConflictError(f"Task #{task_id} is currently {task['status']}")
+            if not self._is_enabled() and self._is_busy():
+                raise CoordinatorConflictError(
+                    "Coordinator is paused and another turn is currently executing; "
+                    "wait for it to finish or cancel it first."
+                )
             wt_str = str(task.get("worktree_dir") or "").strip()
             if not wt_str or not Path(wt_str).is_dir():
                 raise ValueError(
@@ -893,11 +910,13 @@ class Coordinator:
             max_rounds = int(task["max_rounds"] or 3)
             cur_round = int(task["round"] or 1)
             next_round = 1 if cur_round >= max_rounds else cur_round
+            next_max_rounds = max(max_rounds, next_round + 1)
             updated = self.db.update_task(
                 task_id,
                 status="queued",
                 phase="fix",
                 round=next_round,
+                max_rounds=next_max_rounds,
                 last_verdict="REQUEST_CHANGES",
                 last_summary=ci_summary,
                 blocking_issues=ci_blocking,
@@ -913,7 +932,7 @@ class Coordinator:
             )
             if self._is_enabled():
                 self._wake_event.set()
-            elif not self._is_busy():
+            else:
                 self._launch_manual_task(updated)
             self._broadcast_state()
             return {
@@ -1107,6 +1126,9 @@ class Coordinator:
                 self._broadcast_state()
 
                 task = await self._select_next_task()
+                if self._is_busy():
+                    await self._sleep_wakeable(1.0)
+                    continue
                 if task is None:
                     self.engine_state = "idle"
                     poll_sec = max(15, int(self.db.get_settings().get("poll_interval_sec") or 300))

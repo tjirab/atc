@@ -724,8 +724,8 @@
       if (streamWrap) streamWrap.classList.add('hidden');
       if (reverify) {
         reloadOnFinish = true;
-        isTaskActive = Boolean(res.running);
-        if (live && res.running) live.classList.remove('hidden');
+        isTaskActive = Boolean(res.snapshot && res.snapshot.active_task_id === TASK_ID);
+        if (live && (res.running || isTaskActive)) live.classList.remove('hidden');
         if (liveStatus) liveStatus.textContent = 'Queued fix, review & CI re-verification...';
         showToast(`Queued re-verification for task #${TASK_ID}`);
       } else {
@@ -747,6 +747,16 @@
       showToast(res.cancelled ? 'Cancellation requested' : 'No active turn');
     } catch (err) {
       showToast(err.message || 'Cancel failed', true);
+    }
+  }
+
+  function safeHttpUrl(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    try {
+      const parsed = new URL(raw);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : '';
+    } catch (_) {
+      return '';
     }
   }
 
@@ -773,8 +783,9 @@
       listEl.innerHTML = checks.length
         ? checks.map(c => {
             const label = c.workflow ? `${c.workflow}: ${c.name}` : c.name;
-            const linkHtml = c.url
-              ? `<a class="btn btn-sm" href="${escHtml(c.url)}" target="_blank">Details &rarr;</a>`
+            const safeUrl = safeHttpUrl(c.url);
+            const linkHtml = safeUrl
+              ? `<a class="btn btn-sm" href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Details &rarr;</a>`
               : '';
             return `
               <div class="ci-check-row">
@@ -808,7 +819,7 @@
       renderCIPanel(res.ci);
       if (res.triggered_fix) {
         reloadOnFinish = true;
-        isTaskActive = true;
+        isTaskActive = Boolean(res.snapshot && res.snapshot.active_task_id === TASK_ID);
         const live = document.getElementById('followup-live');
         const liveStatus = document.getElementById('followup-live-status');
         if (live) live.classList.remove('hidden');
@@ -880,7 +891,7 @@
           return;
         }
         isTaskActive = activeNow;
-        if (!activeNow) {
+        if (!activeNow && !reloadOnFinish) {
           const sendBtn = document.getElementById('followup-send-btn');
           if (sendBtn) sendBtn.disabled = false;
         }
