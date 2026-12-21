@@ -46,14 +46,14 @@ class CodexAgentProvider:
         request: AgentTurnRequest,
         on_event: EventCallback | None = None,
     ) -> AgentTurnResult:
-        """Run `codex exec --json --output-schema <schema>`."""
+        """Run `codex exec --json [--output-schema <schema>]`."""
         cmd = [
             "codex",
             "exec",
             "--json",
-            "--output-schema",
-            str(request.schema_path),
         ]
+        if request.schema_path is not None:
+            cmd.extend(["--output-schema", str(request.schema_path)])
         if request.model:
             cmd.extend(["--model", request.model])
         if request.skip_permissions:

@@ -17,7 +17,7 @@ from atc.agents import (
     QuotaReport,
     TokenUsage,
 )
-from atc.coordinator import Coordinator
+from atc.coordinator import Coordinator, CoordinatorConflictError
 from atc.db import Database
 from atc.providers import (
     CICheckItem,
@@ -2075,5 +2075,316 @@ async def test_ci_gate_cancellation_while_waiting(tmp_path: Path) -> None:
     assert t_done is not None
     assert t_done["status"] == "cancelled"
     assert provider.ready_reviews == []
+
+
+async def test_followup_chat_streams_persists_and_works_when_weekly_paused(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-chat"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+    task = db.create_task(
+        repo["id"],
+        542,
+        issue_title="Bound symlinked pipeline",
+        status="approved",
+        phase="done",
+        round_num=2,
+        max_rounds=3,
+    )
+    db.update_task(
+        task["id"],
+        worker_conv_id="conv-17db",
+        pr_number=556,
+        pr_url="https://github.com/tjirab/tff/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt_dir),
+    )
+
+    class StreamingAgent(FakeAgentProvider):
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            if on_event:
+                await on_event({"event": "init", "conversation_id": "conv-17db"})
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 1,
+                            "step_type": "agent_response",
+                            "state": "DONE",
+                            "text_delta": "Checked 3.13 ",
+                            "duration_seconds": 0.3,
+                            "usage": {
+                                "input_tokens": 20,
+                                "output_tokens": 10,
+                                "total_tokens": 30,
+                            },
+                        },
+                    }
+                )
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 2,
+                            "step_type": "agent_response",
+                            "state": "DONE",
+                            "text_delta": "failure cause.",
+                            "duration_seconds": 0.2,
+                            "usage": {
+                                "input_tokens": 25,
+                                "output_tokens": 15,
+                                "total_tokens": 40,
+                            },
+                        },
+                    }
+                )
+            return self.turns.pop(0)
+
+    agy = StreamingAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-17db",
+                structured_output=None,
+                response_text="Checked 3.13 failure cause.",
+                usage=TokenUsage(45, 25, 0, 0, 70),
+                duration_seconds=0.5,
+                num_turns=1,
+            )
+        ],
+    )
+    ag, tp = make_registries([agy], FakeTaskProvider())
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+    coord.engine_state = "weekly_paused"
+
+    queue = coord.bus.subscribe()
+    try:
+        res = await coord.followup_task(
+            task["id"], "Why did CI fail on Python 3.13?", reverify=False
+        )
+        assert res["mode"] == "chat"
+        assert res["running"] is True
+        assert res["user_message"]["role"] == "user"
+
+        # Busy guard rejects a concurrent follow-up while the first turn is running
+        with pytest.raises(CoordinatorConflictError):
+            await coord.followup_task(task["id"], "Second message", reverify=False)
+
+        assert coord._manual_task is not None
+        await coord._manual_task
+
+        events: list[dict] = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+    finally:
+        coord.bus.unsubscribe(queue)
+
+    assert len(agy.requests) == 1
+    req = agy.requests[0]
+    assert req.resume_conv_id == "conv-17db"
+    assert req.schema_path is None
+    assert req.workdir == wt_dir
+    assert "Why did CI fail on Python 3.13?" in req.prompt
+
+    ev_types = [e["type"] for e in events]
+    assert "followup_started" in ev_types
+    assert "followup_delta" in ev_types
+    assert "followup_finished" in ev_types
+    deltas = [e["text_delta"] for e in events if e["type"] == "followup_delta"]
+    assert "".join(deltas) == "Checked 3.13 failure cause."
+
+    msgs = db.list_task_messages(task["id"])
+    assert [(m["role"], m["mode"], m["content"]) for m in msgs] == [
+        ("user", "chat", "Why did CI fail on Python 3.13?"),
+        ("assistant", "chat", "Checked 3.13 failure cause."),
+    ]
+    turns = db.list_turns(task["id"])
+    assert len(turns) == 1
+    assert turns[0]["kind"] == "followup"
+    assert turns[0]["status"] == "success"
+    assert len(db.list_turn_steps(task["id"])) == 2
+
+    task_after = db.get_task(task["id"])
+    assert task_after is not None
+    assert task_after["status"] == "approved"
+    assert coord.engine_state == "weekly_paused"
+
+
+async def test_followup_reverify_and_check_ci_self_heal_when_paused(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-reverify"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=2)
+
+    task = db.create_task(
+        repo["id"],
+        542,
+        issue_title="Bound symlinked pipeline",
+        status="approved",
+        phase="done",
+        round_num=2,
+        max_rounds=2,
+    )
+    db.update_task(
+        task["id"],
+        worker_conv_id="conv-556",
+        pr_number=556,
+        pr_url="https://github.com/tjirab/tff/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt_dir),
+    )
+
+    provider = CICheckTaskProvider(
+        ci_sequence=[
+            # 1) check_task_ci(auto_fix=False)
+            CICheckResult(
+                status="failed",
+                checks=[CICheckItem("test (3.13)", "fail", workflow="CI", conclusion="FAILURE")],
+                summary="1 check(s) failed: test (3.13)",
+                failed_logs="### CI: test (3.13)\nFAILED test_bruin.py::test_loop",
+            ),
+            # 2) check_task_ci(auto_fix=True)
+            CICheckResult(
+                status="failed",
+                checks=[CICheckItem("test (3.13)", "fail", workflow="CI", conclusion="FAILURE")],
+                summary="1 check(s) failed: test (3.13)",
+                failed_logs="### CI: test (3.13)\nFAILED test_bruin.py::test_loop",
+            ),
+            # 3) _wait_for_ci_checks after fix + review
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            ),
+            # 4) _wait_for_ci_checks after followup_task(reverify=True)
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            ),
+        ]
+    )
+    agy = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            # Self-heal fix + review
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-556",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/tjirab/tff/pull/556",
+                    "branch": "feat/542-symlinks",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Fixed Python 3.13 symlink loop handling",
+                },
+                response_text="",
+                usage=TokenUsage(20, 10, 0, 0, 30),
+                duration_seconds=0.3,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-1",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.2,
+                num_turns=1,
+            ),
+            # Followup reverify fix + review
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-556",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/tjirab/tff/pull/556",
+                    "branch": "feat/542-symlinks",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Added extra docstring note",
+                },
+                response_text="",
+                usage=TokenUsage(15, 8, 0, 0, 23),
+                duration_seconds=0.2,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-2",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "LGTM"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.2,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag, tp = make_registries([agy], provider)
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+
+    # 1) Inspect CI without triggering fix
+    ci_view = await coord.check_task_ci(task["id"], auto_fix=False)
+    assert ci_view["triggered_fix"] is False
+    assert ci_view["ci"]["status"] == "failed"
+    assert "FAILED test_bruin.py::test_loop" in ci_view["ci"]["failed_logs"]
+
+    # 2) Trigger CI self-heal while coordinator is paused
+    heal = await coord.check_task_ci(task["id"], auto_fix=True)
+    assert heal["triggered_fix"] is True
+    assert coord._manual_task is not None
+    await coord._manual_task
+
+    after_heal = db.get_task(task["id"])
+    assert after_heal is not None
+    assert after_heal["status"] == "approved"
+    assert provider.ready_reviews == ["556"]
+    assert "Remote CI checks failed on PR #556" in agy.requests[0].prompt
+
+    # 3) Trigger follow-up with reverify=True on the now-approved task
+    reverify_res = await coord.followup_task(
+        task["id"], "Add a regression note in the module docstring.", reverify=True
+    )
+    assert reverify_res["mode"] == "verify"
+    assert reverify_res["running"] is True
+    assert coord._manual_task is not None
+    await coord._manual_task
+
+    after_reverify = db.get_task(task["id"])
+    assert after_reverify is not None
+    assert after_reverify["status"] == "approved"
+    assert provider.ready_reviews == ["556", "556"]
+    assert "Human follow-up request on PR #556" in agy.requests[2].prompt
+
+    msgs = db.list_task_messages(task["id"])
+    assert any(m["mode"] == "ci_check" and m["role"] == "system" for m in msgs)
+    assert any(
+        m["mode"] == "verify"
+        and m["role"] == "user"
+        and "regression note" in m["content"]
+        for m in msgs
+    )
+    assert any(
+        m["mode"] == "verify"
+        and m["role"] == "assistant"
+        and "Added extra docstring note" in m["content"]
+        for m in msgs
+    )
 
 

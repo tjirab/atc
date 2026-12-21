@@ -296,8 +296,14 @@ class GitHubTaskProvider:
             )
 
     async def mark_review_ready(self, workspace: Path, review_id: str) -> None:
-        """Mark a draft PR as ready for review."""
-        await self._run("gh", "pr", "ready", str(review_id), cwd=workspace)
+        """Mark a draft PR as ready for review (idempotent if already ready)."""
+        try:
+            await self._run("gh", "pr", "ready", str(review_id), cwd=workspace)
+        except TaskProviderError as exc:
+            lowered = str(exc).lower()
+            if "not a draft" in lowered or "already ready" in lowered:
+                return
+            raise
 
     async def _fetch_failed_job_log(self, workspace: Path, url: str) -> str:
         """Fetch and clean a failed GitHub Actions job log by its details URL."""

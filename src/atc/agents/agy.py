@@ -185,13 +185,13 @@ class AgyAgentProvider:
             request.prompt,
             "--output-format",
             "stream-json",
-            "--json-schema",
-            str(request.schema_path),
             "--print-timeout",
             request.timeout,
             "--mode",
             request.mode,
         ]
+        if request.schema_path is not None:
+            cmd.extend(["--json-schema", str(request.schema_path)])
         if request.model:
             cmd.extend(["--model", request.model])
         if request.effort:
