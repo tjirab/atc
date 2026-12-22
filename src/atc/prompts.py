@@ -193,6 +193,39 @@ def build_review_prompt(
     )
 
 
+def build_followup_prompt(
+    task: dict[str, Any],
+    message: str,
+    *,
+    workdir: Path,
+) -> str:
+    """Build a conversational follow-up prompt for an existing task session."""
+    repo_name = str(task.get("repo_name") or "repo")
+    issue_number = int(task.get("issue_number") or 0)
+    pr_number = int(task.get("pr_number") or 0)
+    branch = str(task.get("branch") or "").strip() or "(current)"
+    issue_title = str(task.get("issue_title") or "").strip()
+
+    pr_line = f"- **Pull Request**: #{pr_number}\n" if pr_number > 0 else ""
+    title_line = f"- **Title**: {issue_title}\n" if issue_title else ""
+
+    return (
+        f"You are continuing work on {repo_name}#{issue_number} inside `{workdir}`.\n\n"
+        "## Task Context\n"
+        f"- **Issue**: #{issue_number}\n"
+        f"{title_line}"
+        f"{pr_line}"
+        f"- **Branch**: `{branch}`\n"
+        f"- **Worktree**: `{workdir}`\n\n"
+        "Guidelines:\n"
+        "1. Respond directly and clearly in Markdown.\n"
+        "2. Inspect or edit files inside this worktree and run checks if requested.\n"
+        "3. Never merge a pull request or push directly to `main`/`master`.\n\n"
+        "## Follow-Up Request\n"
+        f"{message.strip()}\n"
+    )
+
+
 def build_fix_prompt(
     review_id: str | int,
     round_num: int,
@@ -217,6 +250,9 @@ def build_fix_prompt(
             "(e.g. Python/Node version behavior, OS differences, strict typecheck/docs/build "
             "steps) shown in the CI logs above.\n\n"
         )
+    elif pr_num > 0 and guidance_text and not blocking_issues:
+        header = f"Human follow-up request on PR #{review_id} (round {round_num})."
+        env_hint = ""
     elif pr_num > 0:
         header = f"Automated review round {round_num} for PR #{review_id} returned REQUEST_CHANGES."
         env_hint = ""
@@ -241,7 +277,8 @@ def build_fix_prompt(
         if bullets
         else "Apply the human guidance above and verify the repository checks pass.\n\n"
     )
-    summary_line = f"Review summary: {review_summary}\n\n" if review_summary else ""
+    include_summary = bool(review_summary) and (bool(blocking_issues) or not guidance_text)
+    summary_line = f"Review summary: {review_summary}\n\n" if include_summary else ""
 
     if auto_git and worktree_dir is not None:
         return (

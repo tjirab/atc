@@ -180,6 +180,40 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     )
     assert "Apply the human guidance above" in fix_guidance_only
 
+    from atc.prompts import build_followup_prompt
+
+    fix_pr_human = build_fix_prompt(
+        556,
+        2,
+        "Previously approved summary",
+        [],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+        issue_number=542,
+        human_guidance="Please also guard Windows symlink errors.",
+    )
+    assert "Human follow-up request on PR #556 (round 2)." in fix_pr_human
+    assert "REQUEST_CHANGES" not in fix_pr_human
+    assert "Previously approved summary" not in fix_pr_human
+    assert "Please also guard Windows symlink errors." in fix_pr_human
+
+    followup_prompt = build_followup_prompt(
+        {
+            "repo_name": "tff",
+            "issue_number": 542,
+            "issue_title": "Bound symlinked pipeline",
+            "pr_number": 556,
+            "branch": "feat/542-symlinks",
+        },
+        "Explain why test (3.13) failed in CI.",
+        workdir=tmp_path,
+    )
+    assert "tff#542" in followup_prompt
+    assert "#556" in followup_prompt
+    assert "Never merge a pull request" in followup_prompt
+    assert "Explain why test (3.13) failed in CI." in followup_prompt
+
 
 def test_cli_list_providers_marks_claude_and_codex_experimental(
     capsys: pytest.CaptureFixture[str],

@@ -333,3 +333,172 @@ def test_escalation_banner_audit_and_retry_with_guidance(tmp_path: Path) -> None
         assert retried2["human_guidance"] == "Run uv sync --all-extras first."
 
 
+def test_task_detail_followup_chat_and_check_ci_endpoints(tmp_path: Path) -> None:
+    from atc.agents import AgentTurnResult, TokenUsage
+    from atc.providers import CICheckItem, CICheckResult, TaskProviderError
+
+    repo_dir = tmp_path / "alpha"
+    wt_dir = tmp_path / "wt-20"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir), max_rounds=3)
+    task = db.create_task(
+        repo["id"],
+        542,
+        issue_title="Bound symlinked pipeline",
+        status="approved",
+        phase="done",
+        round_num=2,
+        max_rounds=3,
+    )
+    db.update_task(
+        task["id"],
+        worker_conv_id="17db8911-82a2-4092-8c92-8bf642f39744",
+        pr_number=556,
+        pr_url="https://github.com/tjirab/tff/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt_dir),
+        last_summary="Approved earlier",
+    )
+
+    class WebFollowUpAgent(StubAgent):
+        async def run_turn(self, request, on_event=None):
+            return AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="17db8911-82a2-4092-8c92-8bf642f39744",
+                structured_output=None,
+                response_text="Investigated CI failure.",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.2,
+                num_turns=1,
+            )
+
+    class WebCITaskProvider(StubTaskProvider):
+        def __init__(self) -> None:
+            self.ci_result: CICheckResult | Exception = CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.12)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            )
+
+        async def get_review_checks(
+            self,
+            workspace: Path,
+            review_id: str,
+            *,
+            expected_sha: str = "",
+            include_failure_logs: bool = False,
+        ) -> CICheckResult:
+            if isinstance(self.ci_result, Exception):
+                raise self.ci_result
+            return self.ci_result
+
+    provider = WebCITaskProvider()
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(WebFollowUpAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(provider)
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # Approved task detail page renders Conversation & Follow-Up and Check CI button
+        r_page = client.get(f"/tasks/{task['id']}")
+        assert r_page.status_code == 200
+        assert "Conversation &amp; Follow-Up" in r_page.text
+        assert 'id="followup-input"' in r_page.text
+        assert 'id="followup-reverify"' in r_page.text
+        assert 'id="check-ci-btn"' in r_page.text
+        assert 'id="ci-panel"' in r_page.text
+        assert "function safeHttpUrl" in r_page.text
+        assert 'rel="noopener noreferrer"' in r_page.text
+        assert "res.snapshot.active_task_id === TASK_ID" in r_page.text
+
+        # Escalation card on needs_human task renders exactly once (no duplicate retry-guidance)
+        esc_task = db.create_task(
+            repo["id"], 999, issue_title="Escalated", status="needs_human", phase="review"
+        )
+        db.update_task(esc_task["id"], error_message="Automated review did not approve PR #1")
+        db.create_turn(esc_task["id"], kind="review", round_num=1)
+        r_esc = client.get(f"/tasks/{esc_task['id']}")
+        assert r_esc.status_code == 200
+        assert r_esc.text.count('id="retry-guidance"') == 1
+
+        # Empty message returns 400; missing task returns 404
+        r_empty = client.post(f"/api/tasks/{task['id']}/followup", json={"message": "   "})
+        assert r_empty.status_code == 400
+        assert client.post("/api/tasks/999999/followup", json={"message": "hi"}).status_code == 404
+        assert client.get("/api/tasks/999999/messages").status_code == 404
+
+        # Chat follow-up succeeds and persists messages
+        r_chat = client.post(
+            f"/api/tasks/{task['id']}/followup",
+            json={"message": "Check why CI failed", "reverify": False},
+        )
+        assert r_chat.status_code == 200
+        assert r_chat.json()["mode"] == "chat"
+
+        r_msgs = client.get(f"/api/tasks/{task['id']}/messages")
+        assert r_msgs.status_code == 200
+        msgs = r_msgs.json()["messages"]
+        assert len(msgs) == 2
+        assert msgs[0]["content"] == "Check why CI failed"
+        assert msgs[1]["content"] == "Investigated CI failure."
+
+        # Busy/active task conflict returns 409
+        db.update_task(task["id"], status="fixing")
+        assert (
+            client.post(
+                f"/api/tasks/{task['id']}/followup",
+                json={"message": "Concurrent"},
+            ).status_code
+            == 409
+        )
+        db.update_task(task["id"], status="approved")
+
+        # Check CI: passed, 404, 400 (no PR), 502 (provider error), and failed
+        r_ci = client.post(f"/api/tasks/{task['id']}/check-ci", json={"auto_fix": False})
+        assert r_ci.status_code == 200
+        assert r_ci.json()["ci"]["status"] == "passed"
+        assert r_ci.json()["triggered_fix"] is False
+
+        assert client.post("/api/tasks/999999/check-ci").status_code == 404
+        assert client.post(f"/api/tasks/{esc_task['id']}/check-ci").status_code == 400
+
+        provider.ci_result = TaskProviderError("gh api down")
+        assert client.post(f"/api/tasks/{task['id']}/check-ci").status_code == 502
+
+        # Failed CI with auto_fix=False returns failure payload cleanly
+        provider.ci_result = CICheckResult(
+            status="failed",
+            checks=[CICheckItem("test (3.13)", "fail", workflow="CI", conclusion="FAILURE")],
+            summary="1 check(s) failed: test (3.13)",
+            failed_logs="FAILED test_bruin.py::test_loop",
+        )
+        r_ci_fail = client.post(f"/api/tasks/{task['id']}/check-ci")
+        assert r_ci_fail.status_code == 200
+        assert r_ci_fail.json()["ci"]["status"] == "failed"
+        assert "FAILED test_bruin.py::test_loop" in r_ci_fail.json()["ci"]["failed_logs"]
+
+        # check-ci with auto_fix=True returns 409 when task is active
+        db.update_task(task["id"], status="fixing")
+        r_ci_conflict = client.post(f"/api/tasks/{task['id']}/check-ci", json={"auto_fix": True})
+        assert r_ci_conflict.status_code == 409
+        db.update_task(task["id"], status="approved")
+
+        # Reverify=True queues fix phase cleanly when coordinator is busy/stopped cleanly
+        coord._manual_task = None
+        db.update_task(task["id"], status="approved")
+        r_reverify = client.post(
+            f"/api/tasks/{task['id']}/followup",
+            json={"message": "Apply follow-up fix", "reverify": True},
+        )
+        assert r_reverify.status_code == 200
+        assert r_reverify.json()["mode"] == "verify"
+        assert r_reverify.json()["task"]["phase"] == "fix"
+        if coord._manual_task is not None:
+            coord._manual_task.cancel()
+
+

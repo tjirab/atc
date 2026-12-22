@@ -170,6 +170,18 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_turn_steps_turn_id ON turn_steps(turn_id);
                 CREATE INDEX IF NOT EXISTS idx_turn_steps_task_id ON turn_steps(task_id);
                 CREATE INDEX IF NOT EXISTS idx_turn_steps_recorded ON turn_steps(recorded_at);
+
+                CREATE TABLE IF NOT EXISTS task_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    turn_id INTEGER REFERENCES turns(id) ON DELETE SET NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'chat',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_task_messages_task_id ON task_messages(task_id, id);
                 """
             )
             self._ensure_columns(conn)
@@ -724,6 +736,41 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM turns WHERE task_id = ? ORDER BY id ASC", (task_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # --- Task Messages (Follow-up Conversation) ---
+
+    def add_task_message(
+        self,
+        task_id: int,
+        *,
+        role: str,
+        content: str,
+        turn_id: int | None = None,
+        mode: str = "chat",
+    ) -> dict[str, Any]:
+        """Insert a task follow-up conversation message and return the stored row."""
+        created_at = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO task_messages (task_id, turn_id, role, content, mode, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, turn_id, role, content, mode, created_at),
+            )
+            msg_id = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM task_messages WHERE id = ?", (msg_id,)).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def list_task_messages(self, task_id: int) -> list[dict[str, Any]]:
+        """List all conversation messages for a task in chronological order."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_messages WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -1501,6 +1548,7 @@ class Database:
         return {
             "task": task,
             "turns": enriched_turns,
+            "messages": self.list_task_messages(task_id),
             "by_phase": by_phase,
             "by_step_type": by_step_type,
             "task_waterfall": task_waterfall,

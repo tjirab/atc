@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from collections import deque
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,14 @@ from atc.agents import (
     seconds_until_reset,
 )
 from atc.config import REVIEW_SCHEMA_PATH, WORKER_SCHEMA_PATH
-from atc.db import Database
+from atc.db import ACTIVE_TASK_STATUSES, Database
 from atc.escalation import format_escalation_comment
-from atc.prompts import build_fix_prompt, build_review_prompt, build_worker_prompt
+from atc.prompts import (
+    build_fix_prompt,
+    build_followup_prompt,
+    build_review_prompt,
+    build_worker_prompt,
+)
 from atc.providers import (
     CICheckResult,
     TaskProvider,
@@ -172,6 +178,10 @@ class EventBus:
                 queue.put_nowait(payload)
 
 
+class CoordinatorConflictError(RuntimeError):
+    """Raised when an operation conflicts with an active task or busy coordinator."""
+
+
 class Coordinator:
     """Coordinates multiple repositories across pluggable AgentProvider & TaskProvider backends."""
 
@@ -207,6 +217,7 @@ class Coordinator:
         self._wake_event = asyncio.Event()
         self._main_task: asyncio.Task[None] | None = None
         self._active_turn_task: asyncio.Task[Any] | None = None
+        self._manual_task: asyncio.Task[None] | None = None
         self._cancel_requested = False
         self._stop_requested = False
         self._rr_index = 0
@@ -304,6 +315,10 @@ class Coordinator:
         self._wake_event.set()
         if self._active_turn_task and not self._active_turn_task.done():
             self._active_turn_task.cancel()
+        if self._manual_task and not self._manual_task.done():
+            self._manual_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._manual_task
         if self._main_task and not self._main_task.done():
             self._main_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -313,6 +328,25 @@ class Coordinator:
 
     def _is_enabled(self) -> bool:
         return self.db.get_settings().get("runner_enabled") == "true"
+
+    def _is_busy(self) -> bool:
+        return (
+            self.active_task_id is not None
+            or (self._active_turn_task is not None and not self._active_turn_task.done())
+            or (self._manual_task is not None and not self._manual_task.done())
+        )
+
+    def _restore_state_after_manual(self, prev_engine_state: str) -> None:
+        """Restore engine_state and idle/paused activity after a manual follow-up or run."""
+        if self._is_enabled():
+            self.engine_state = "idle"
+            self._set_activity(self._idle_activity_message())
+        elif prev_engine_state == "weekly_paused":
+            self.engine_state = "weekly_paused"
+            self._set_activity("Paused — weekly quota floor reached.")
+        else:
+            self.engine_state = "paused"
+            self._set_activity("Coordinator paused.")
 
     def _set_activity(
         self,
@@ -430,7 +464,7 @@ class Coordinator:
         task = self.db.get_task(task_id)
         if not task:
             raise ValueError(f"Task {task_id} not found")
-        if task["status"] in ("queued", "implementing", "reviewing", "fixing"):
+        if task["status"] in ACTIVE_TASK_STATUSES:
             raise ValueError(f"Task #{task_id} is already {task['status']}")
 
         clean_guidance = guidance.strip()
@@ -480,6 +514,440 @@ class Coordinator:
         self._wake_event.set()
         self._broadcast_state()
         return updated
+
+    async def _run_manual_task_wrapper(self, task: dict[str, Any]) -> None:
+        try:
+            await self._execute_task(task, manual=True)
+        finally:
+            self._manual_task = None
+
+    def _launch_manual_task(self, task: dict[str, Any]) -> None:
+        self.active_task_id = int(task["id"])
+        self._cancel_requested = False
+        self._manual_task = asyncio.create_task(
+            self._run_manual_task_wrapper(task),
+            name=f"atc-manual-task-{task['id']}",
+        )
+
+    async def _run_followup_chat(
+        self,
+        task: dict[str, Any],
+        repo: dict[str, Any],
+        workdir: Path,
+        message: str,
+        user_msg: dict[str, Any],
+    ) -> None:
+        task_id = int(task["id"])
+        repo_path = Path(str(repo["path"]))
+        agent = self.resolve_agent(repo, is_review=False)
+        settings = self.db.get_settings()
+        model, effort = self.resolve_turn_model_and_effort(repo, is_review=False)
+        timeout = settings.get("worker_timeout") or "30m"
+        mode = self._resolve_turn_mode("followup", settings)
+        skip_perms = settings.get("skip_permissions") == "true"
+        resume_conv_id = str(task.get("worker_conv_id") or "")
+        round_num = int(task.get("round") or 1)
+        prev_engine_state = self.engine_state
+
+        self.engine_state = "running"
+        self.active_turn_tokens = TokenUsage().to_dict()
+        turn_id = self.db.create_turn(
+            task_id,
+            kind="followup",
+            round_num=round_num,
+            agent_provider=agent.name,
+            model=model,
+            conversation_id=resume_conv_id,
+        )
+        self._record_log(
+            f"Starting follow-up chat via {agent.name} for task #{task_id}...",
+            task_id=task_id,
+        )
+        self._broadcast_state()
+        self.bus.publish(
+            "followup_started",
+            {"task_id": task_id, "turn_id": turn_id, "user_message": user_msg},
+        )
+
+        step_usages: dict[int, TokenUsage] = {}
+        step_first_seen: dict[int, float] = {}
+        turn_mono_start = asyncio.get_running_loop().time()
+        streamed_chunks: list[str] = []
+
+        async def on_text_delta(step_index: int, delta: str) -> None:
+            streamed_chunks.append(delta)
+            self.bus.publish(
+                "followup_delta",
+                {
+                    "task_id": task_id,
+                    "turn_id": turn_id,
+                    "step_index": step_index,
+                    "text_delta": delta,
+                },
+            )
+
+        on_event = self._make_turn_event_handler(
+            task_id=task_id,
+            turn_id=turn_id,
+            step_usages=step_usages,
+            turn_mono_start=turn_mono_start,
+            step_first_seen=step_first_seen,
+            on_text_delta=on_text_delta,
+        )
+        prompt = build_followup_prompt(task, message, workdir=workdir)
+        add_dirs = [repo_path] if (workdir != repo_path and is_git_repo(repo_path)) else []
+        req = AgentTurnRequest(
+            workdir=workdir,
+            prompt=prompt,
+            schema_path=None,
+            timeout=timeout,
+            mode=mode,
+            model=model,
+            effort=effort,
+            resume_conv_id=resume_conv_id,
+            skip_permissions=skip_perms,
+            add_dirs=add_dirs,
+        )
+
+        try:
+            self._active_turn_task = asyncio.create_task(agent.run_turn(req, on_event=on_event))
+            result = await self._active_turn_task
+            if result.conversation_id:
+                self.db.update_task(task_id, worker_conv_id=result.conversation_id)
+            reply = (
+                result.response_text.strip()
+                or "".join(streamed_chunks).strip()
+                or result.error.strip()
+                or "(no response text returned)"
+            )
+            turn_status = "success" if result.status == "SUCCESS" else "error"
+            self.db.finish_turn(
+                turn_id,
+                status=turn_status,
+                conversation_id=result.conversation_id,
+                summary=reply[:400],
+                input_tokens=result.usage.input_tokens,
+                output_tokens=result.usage.output_tokens,
+                thinking_tokens=result.usage.thinking_tokens,
+                cache_read_tokens=result.usage.cache_read_tokens,
+                total_tokens=result.usage.total_tokens,
+                num_turns=result.num_turns,
+                duration_seconds=result.duration_seconds,
+                error_message=result.error,
+            )
+            msg_role = "assistant" if turn_status == "success" else "system"
+            saved_msg = self.db.add_task_message(
+                task_id,
+                role=msg_role,
+                content=reply,
+                turn_id=turn_id,
+                mode="chat",
+            )
+            self.bus.publish(
+                "followup_finished",
+                {
+                    "task_id": task_id,
+                    "turn_id": turn_id,
+                    "status": turn_status,
+                    "message": saved_msg,
+                    "error": result.error,
+                },
+            )
+            self._record_log(
+                f"Follow-up chat finished for task #{task_id} ({turn_status}).",
+                task_id=task_id,
+                update_activity=False,
+            )
+        except asyncio.CancelledError:
+            self.db.finish_turn(
+                turn_id,
+                status="cancelled",
+                input_tokens=self.active_turn_tokens["input_tokens"],
+                output_tokens=self.active_turn_tokens["output_tokens"],
+                thinking_tokens=self.active_turn_tokens["thinking_tokens"],
+                cache_read_tokens=self.active_turn_tokens["cache_read_tokens"],
+                total_tokens=self.active_turn_tokens["total_tokens"],
+                error_message="Cancelled",
+            )
+            if self._cancel_requested:
+                cancel_msg = self.db.add_task_message(
+                    task_id,
+                    role="system",
+                    content="Follow-up cancelled by user.",
+                    turn_id=turn_id,
+                    mode="chat",
+                )
+                self.bus.publish(
+                    "followup_finished",
+                    {
+                        "task_id": task_id,
+                        "turn_id": turn_id,
+                        "status": "cancelled",
+                        "message": cancel_msg,
+                        "error": "Cancelled by user",
+                    },
+                )
+                self._record_log(f"Follow-up chat cancelled for task #{task_id}.", task_id=task_id)
+            else:
+                raise
+        except Exception as exc:
+            err = str(exc)
+            self.db.finish_turn(
+                turn_id,
+                status="error",
+                input_tokens=self.active_turn_tokens["input_tokens"],
+                output_tokens=self.active_turn_tokens["output_tokens"],
+                thinking_tokens=self.active_turn_tokens["thinking_tokens"],
+                cache_read_tokens=self.active_turn_tokens["cache_read_tokens"],
+                total_tokens=self.active_turn_tokens["total_tokens"],
+                error_message=err,
+            )
+            err_msg = self.db.add_task_message(
+                task_id,
+                role="system",
+                content=f"Follow-up turn error: {err}",
+                turn_id=turn_id,
+                mode="chat",
+            )
+            self.bus.publish(
+                "followup_finished",
+                {
+                    "task_id": task_id,
+                    "turn_id": turn_id,
+                    "status": "error",
+                    "message": err_msg,
+                    "error": err,
+                },
+            )
+            self._record_log(
+                f"Follow-up chat error for task #{task_id}: {err}",
+                task_id=task_id,
+                update_activity=False,
+            )
+        finally:
+            self._active_turn_task = None
+            self.active_task_id = None
+            self.active_turn_tokens = TokenUsage().to_dict()
+            self._manual_task = None
+            self._restore_state_after_manual(prev_engine_state)
+            self._broadcast_state()
+
+    async def followup_task(
+        self, task_id: int, message: str, *, reverify: bool = False
+    ) -> dict[str, Any]:
+        """Send an in-task follow-up chat message or queue a fix+review+CI re-verification."""
+        task = self.db.get_task(task_id)
+        if not task:
+            raise LookupError(f"Task {task_id} not found")
+        repo = self.db.get_repo(int(task["repo_id"]))
+        if not repo:
+            raise ValueError(f"Repository for task {task_id} not found")
+        clean_msg = message.strip()
+        if not clean_msg:
+            raise ValueError("Follow-up message cannot be empty")
+        if task["status"] in ACTIVE_TASK_STATUSES:
+            raise CoordinatorConflictError(f"Task #{task_id} is currently {task['status']}")
+
+        wt_str = str(task.get("worktree_dir") or "").strip()
+        repo_path = Path(str(repo["path"]))
+        if wt_str and Path(wt_str).is_dir():
+            workdir = Path(wt_str)
+        elif repo_path.is_dir():
+            workdir = repo_path
+        else:
+            raise ValueError(
+                f"Neither worktree nor repository directory exists for task #{task_id}"
+            )
+
+        if not reverify:
+            if self._is_busy():
+                raise CoordinatorConflictError(
+                    "Another turn is currently executing; wait or cancel it first."
+                )
+            user_msg = self.db.add_task_message(
+                task_id, role="user", content=clean_msg, mode="chat"
+            )
+            self.active_task_id = task_id
+            self._cancel_requested = False
+            self._manual_task = asyncio.create_task(
+                self._run_followup_chat(task, repo, workdir, clean_msg, user_msg),
+                name=f"atc-followup-{task_id}",
+            )
+            return {
+                "task": self.db.get_task(task_id),
+                "user_message": user_msg,
+                "mode": "chat",
+                "running": True,
+                "snapshot": self.snapshot(),
+            }
+
+        if not self._is_enabled() and self._is_busy():
+            raise CoordinatorConflictError(
+                "Coordinator is paused and another turn is currently executing; "
+                "wait for it to finish or cancel it first."
+            )
+
+        has_wt = bool(wt_str) and Path(wt_str).is_dir()
+        pr_number = int(task["pr_number"] or 0)
+        if pr_number > 0 and not has_wt:
+            raise ValueError(
+                f"Task #{task_id} has no local worktree directory to re-verify PR #{pr_number}"
+            )
+
+        user_msg = self.db.add_task_message(
+            task_id, role="user", content=clean_msg, mode="verify"
+        )
+        next_phase = "fix" if has_wt else "implement"
+        max_rounds = int(task["max_rounds"] or 3)
+        cur_round = int(task["round"] or 1)
+        next_round = 1 if cur_round >= max_rounds else cur_round
+        next_max_rounds = max(max_rounds, next_round + 1) if next_phase == "fix" else max_rounds
+        next_blocking = (
+            [] if task["status"] == "approved" else list(task.get("blocking_issues") or [])
+        )
+
+        updated = self.db.update_task(
+            task_id,
+            status="queued",
+            phase=next_phase,
+            round=next_round,
+            max_rounds=next_max_rounds,
+            error_message="",
+            human_guidance=clean_msg,
+            blocking_issues=next_blocking,
+            finished_at=None,
+        )
+        assert updated is not None
+        self._record_log(
+            f"Queued follow-up & re-verify for task #{task_id} "
+            f"({updated['repo_name']}#{updated['issue_number']}) "
+            f"at phase={next_phase}, round={next_round}",
+            task_id=task_id,
+            update_activity=False,
+        )
+        if self._is_enabled():
+            self._wake_event.set()
+        else:
+            self._launch_manual_task(updated)
+        self._broadcast_state()
+        return {
+            "task": updated,
+            "user_message": user_msg,
+            "mode": "verify",
+            "running": True,
+            "snapshot": self.snapshot(),
+        }
+
+    async def check_task_ci(self, task_id: int, *, auto_fix: bool = False) -> dict[str, Any]:
+        """Inspect live remote CI checks for a task's PR and optionally trigger self-heal."""
+        task = self.db.get_task(task_id)
+        if not task:
+            raise LookupError(f"Task {task_id} not found")
+        repo = self.db.get_repo(int(task["repo_id"]))
+        if not repo:
+            raise ValueError(f"Repository for task {task_id} not found")
+        pr_number = int(task.get("pr_number") or 0)
+        if pr_number <= 0:
+            raise ValueError(f"Task #{task_id} has no pull request")
+
+        provider = self.resolve_task_provider_for_task(task, repo)
+        get_checks = getattr(provider, "get_review_checks", None)
+        if not callable(get_checks):
+            raise ValueError(f"Task provider '{provider.name}' does not support CI checks")
+
+        repo_path = Path(str(repo["path"]))
+        ci_res = await get_checks(
+            repo_path,
+            str(pr_number),
+            expected_sha="",
+            include_failure_logs=True,
+        )
+        ci_payload: dict[str, Any] = {
+            "status": ci_res.status,
+            "summary": ci_res.summary,
+            "failed_logs": ci_res.failed_logs,
+            "checks": [
+                {
+                    "name": c.name,
+                    "status": c.status,
+                    "workflow": c.workflow,
+                    "url": c.url,
+                    "conclusion": c.conclusion,
+                    "log_excerpt": c.log_excerpt,
+                }
+                for c in ci_res.checks
+            ],
+        }
+
+        if auto_fix and ci_res.status == "failed":
+            task = self.db.get_task(task_id)
+            if not task:
+                raise LookupError(f"Task {task_id} not found")
+            if task["status"] in ACTIVE_TASK_STATUSES:
+                raise CoordinatorConflictError(f"Task #{task_id} is currently {task['status']}")
+            if not self._is_enabled() and self._is_busy():
+                raise CoordinatorConflictError(
+                    "Coordinator is paused and another turn is currently executing; "
+                    "wait for it to finish or cancel it first."
+                )
+            wt_str = str(task.get("worktree_dir") or "").strip()
+            if not wt_str or not Path(wt_str).is_dir():
+                raise ValueError(
+                    f"Task #{task_id} has no local worktree directory for CI self-heal"
+                )
+
+            ci_summary = f"CI checks failed on PR #{pr_number} ({ci_res.summary})."
+            ci_blocking = _format_ci_blocking_issues(ci_res)
+            self.db.add_task_message(
+                task_id,
+                role="system",
+                mode="ci_check",
+                content=(
+                    f"CI check detected failures on PR #{pr_number}: {ci_res.summary}. "
+                    "Triggering self-heal fix."
+                ),
+            )
+            max_rounds = int(task["max_rounds"] or 3)
+            cur_round = int(task["round"] or 1)
+            next_round = 1 if cur_round >= max_rounds else cur_round
+            next_max_rounds = max(max_rounds, next_round + 1)
+            updated = self.db.update_task(
+                task_id,
+                status="queued",
+                phase="fix",
+                round=next_round,
+                max_rounds=next_max_rounds,
+                last_verdict="REQUEST_CHANGES",
+                last_summary=ci_summary,
+                blocking_issues=ci_blocking,
+                error_message="",
+                human_guidance="",
+                finished_at=None,
+            )
+            assert updated is not None
+            self._record_log(
+                f"Triggered CI self-heal for task #{task_id} PR #{pr_number}: {ci_res.summary}",
+                task_id=task_id,
+                update_activity=False,
+            )
+            if self._is_enabled():
+                self._wake_event.set()
+            else:
+                self._launch_manual_task(updated)
+            self._broadcast_state()
+            return {
+                "ci": ci_payload,
+                "triggered_fix": True,
+                "task": updated,
+                "snapshot": self.snapshot(),
+            }
+
+        return {
+            "ci": ci_payload,
+            "triggered_fix": False,
+            "task": task,
+            "snapshot": self.snapshot(),
+        }
 
     async def refresh_models(self) -> None:
         """Discover available models for each installed agent provider."""
@@ -636,6 +1104,10 @@ class Coordinator:
                     await self.refresh_quota()
                     self._broadcast_state()
 
+                if self._is_busy():
+                    await self._sleep_wakeable(1.0)
+                    continue
+
                 if not self._is_enabled():
                     self.next_poll_at = None
                     if self.engine_state != "weekly_paused":
@@ -654,6 +1126,9 @@ class Coordinator:
                 self._broadcast_state()
 
                 task = await self._select_next_task()
+                if self._is_busy():
+                    await self._sleep_wakeable(1.0)
+                    continue
                 if task is None:
                     self.engine_state = "idle"
                     poll_sec = max(15, int(self.db.get_settings().get("poll_interval_sec") or 300))
@@ -803,24 +1278,27 @@ class Coordinator:
 
     # --- Task Execution State Machine ---
 
-    async def _execute_task(self, task: dict[str, Any]) -> None:
+    async def _execute_task(self, task: dict[str, Any], *, manual: bool = False) -> None:
         task_id = int(task["id"])
         repo = self.db.get_repo(int(task["repo_id"]))
         if not repo:
             self.db.update_task(task_id, status="failed", error_message="Repository deleted")
             return
 
+        prev_engine_state = self.engine_state
         self.active_task_id = task_id
         self._cancel_requested = False
         try:
             if task["phase"] == "implement":
-                ok = await self._run_implement_phase(task, repo)
+                ok = await self._run_implement_phase(task, repo, manual=manual)
                 if not ok:
                     return
                 task = self.db.get_task(task_id) or task
 
             while int(task["round"]) <= int(task["max_rounds"]):
-                if not self._is_enabled():
+                if self._stop_requested:
+                    return
+                if not manual and not self._is_enabled():
                     self.engine_state = "paused"
                     self._record_log(
                         f"Paused before {task['phase']} round {task['round']}.",
@@ -830,11 +1308,12 @@ class Coordinator:
                     return
 
                 if task["phase"] == "review":
-                    review_agent = self.resolve_agent(repo, is_review=True)
-                    review_qgroup = self.resolve_quota_group(repo, is_review=True)
-                    if not await self._ensure_quota_ready(review_agent.name, review_qgroup):
-                        self.db.update_task(task_id, status="waiting_quota")
-                        return
+                    if not manual:
+                        review_agent = self.resolve_agent(repo, is_review=True)
+                        review_qgroup = self.resolve_quota_group(repo, is_review=True)
+                        if not await self._ensure_quota_ready(review_agent.name, review_qgroup):
+                            self.db.update_task(task_id, status="waiting_quota")
+                            return
 
                     done = await self._run_review_phase(task, repo)
                     if done:
@@ -842,18 +1321,21 @@ class Coordinator:
                     task = self.db.get_task(task_id) or task
 
                 if task["phase"] == "fix":
-                    if not self._is_enabled():
+                    if self._stop_requested:
+                        return
+                    if not manual and not self._is_enabled():
                         self.engine_state = "paused"
                         self._record_log(
                             f"Paused before fix round {task['round']}.", task_id=task_id
                         )
                         self._broadcast_state()
                         return
-                    worker_agent = self.resolve_agent(repo, is_review=False)
-                    worker_qgroup = self.resolve_quota_group(repo, is_review=False)
-                    if not await self._ensure_quota_ready(worker_agent.name, worker_qgroup):
-                        self.db.update_task(task_id, status="waiting_quota")
-                        return
+                    if not manual:
+                        worker_agent = self.resolve_agent(repo, is_review=False)
+                        worker_qgroup = self.resolve_quota_group(repo, is_review=False)
+                        if not await self._ensure_quota_ready(worker_agent.name, worker_qgroup):
+                            self.db.update_task(task_id, status="waiting_quota")
+                            return
 
                     ok = await self._run_fix_phase(task, repo)
                     if not ok:
@@ -874,9 +1356,13 @@ class Coordinator:
             self._last_check_results.pop(task_id, None)
             self.active_task_id = None
             self.active_turn_tokens = TokenUsage().to_dict()
+            if manual:
+                self._restore_state_after_manual(prev_engine_state)
             self._broadcast_state()
 
-    async def _run_implement_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
+    async def _run_implement_phase(
+        self, task: dict[str, Any], repo: dict[str, Any], *, manual: bool = False
+    ) -> bool:
         task_id = int(task["id"])
         issue_num = int(task["issue_number"])
         repo_path = Path(repo["path"])
@@ -884,11 +1370,14 @@ class Coordinator:
         agent = self.resolve_agent(repo, is_review=False)
         qgroup = self.resolve_quota_group(repo, is_review=False)
 
-        if not self._is_enabled():
+        if self._stop_requested:
             return False
-        if not await self._ensure_quota_ready(agent.name, qgroup):
-            self.db.update_task(task_id, status="waiting_quota")
-            return False
+        if not manual:
+            if not self._is_enabled():
+                return False
+            if not await self._ensure_quota_ready(agent.name, qgroup):
+                self.db.update_task(task_id, status="waiting_quota")
+                return False
 
         self.engine_state = "running"
         self.db.update_task(task_id, status="implementing", phase="implement")
@@ -1857,6 +2346,14 @@ class Coordinator:
                     return False
                 pr_number, pr_url = finalized
 
+        if human_guidance or self.db.list_task_messages(task_id):
+            self.db.add_task_message(
+                task_id,
+                role="assistant",
+                content=fix_summary or f"Applied fix round {round_num} and pushed changes.",
+                mode="verify",
+            )
+
         self.db.update_task(
             task_id,
             status="reviewing",
@@ -1876,9 +2373,105 @@ class Coordinator:
         """Select per-phase agy execution mode (defaulting review/fix to accept-edits)."""
         if kind == "review":
             return settings.get("review_agy_mode") or settings.get("agy_mode") or "accept-edits"
-        if kind == "fix":
+        if kind in ("fix", "followup"):
             return settings.get("fix_agy_mode") or settings.get("agy_mode") or "accept-edits"
         return settings.get("agy_mode") or "auto"
+
+    def _make_turn_event_handler(
+        self,
+        *,
+        task_id: int,
+        turn_id: int,
+        step_usages: dict[int, TokenUsage],
+        turn_mono_start: float,
+        step_first_seen: dict[int, float],
+        on_text_delta: Callable[[int, str], Awaitable[None]] | None = None,
+    ) -> Callable[[dict[str, Any]], Awaitable[None]]:
+        """Build an async stream-event callback for recording steps and publishing activity."""
+
+        async def on_event(ev: dict[str, Any]) -> None:
+            ev_type = ev.get("event")
+            if ev_type == "init":
+                cid = ev.get("conversation_id") or ""
+                self._set_activity(
+                    f"Session initialized ({cid[:8]})",
+                    task_id=task_id,
+                    publish=True,
+                    record=True,
+                )
+            elif ev_type == "step_update":
+                step = ev.get("step_update") or {}
+                step_index = int(step.get("step_index") or 0)
+                step_type = str(step.get("step_type") or "step")
+                state = str(step.get("state") or "")
+                tool = str(step.get("tool_name") or step.get("tool") or "")
+                duration = float(step.get("duration_seconds") or 0.0)
+                now_offset = max(0.0, asyncio.get_running_loop().time() - turn_mono_start)
+                step_first_seen.setdefault(step_index, now_offset)
+                step_usage = TokenUsage()
+                if isinstance(step.get("usage"), dict):
+                    step_usage = TokenUsage.from_dict(step["usage"])
+                    step_usages[step_index] = step_usage
+                    self.active_turn_tokens = {
+                        "input_tokens": sum(u.input_tokens for u in step_usages.values()),
+                        "output_tokens": sum(u.output_tokens for u in step_usages.values()),
+                        "thinking_tokens": sum(u.thinking_tokens for u in step_usages.values()),
+                        "cache_read_tokens": sum(
+                            u.cache_read_tokens for u in step_usages.values()
+                        ),
+                        "total_tokens": sum(u.total_tokens for u in step_usages.values()),
+                    }
+
+                if on_text_delta is not None:
+                    delta = step.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        await on_text_delta(step_index, delta)
+
+                step_label = _extract_step_label(step)
+                terminal = state in ("DONE", "ERROR", "FAILED", "CANCELLED")
+                if terminal:
+                    raw_start_offset = step.get("start_offset_seconds")
+                    if raw_start_offset is not None:
+                        start_offset: float | None = max(0.0, float(raw_start_offset))
+                    elif duration > 0:
+                        start_offset = (
+                            round(max(0.0, now_offset - duration), 3)
+                            if now_offset >= duration * 0.5
+                            else None
+                        )
+                    else:
+                        start_offset = round(step_first_seen.get(step_index, now_offset), 3)
+
+                    self.db.record_turn_step(
+                        turn_id,
+                        task_id,
+                        step_index=step_index,
+                        step_type=step_type,
+                        tool_name=tool,
+                        label=step_label,
+                        state=state,
+                        duration_seconds=duration,
+                        start_offset_seconds=start_offset,
+                        input_tokens=step_usage.input_tokens,
+                        output_tokens=step_usage.output_tokens,
+                        thinking_tokens=step_usage.thinking_tokens,
+                        cache_read_tokens=step_usage.cache_read_tokens,
+                        total_tokens=step_usage.total_tokens,
+                    )
+
+                head = f"{step_type} ({tool})" if tool else step_type
+                dur_tag = f" · {duration:.1f}s" if duration > 0 else ""
+                has_ctx = terminal and step_label != (tool or step_type)
+                ctx = f" {step_label[:70]}" if has_ctx else ""
+                self._set_activity(
+                    f"Step {step_index}: {head} [{state}{dur_tag}]{ctx}",
+                    task_id=task_id,
+                    publish=True,
+                    record=terminal,
+                    tokens=self.active_turn_tokens,
+                )
+
+        return on_event
 
     async def _run_turn_with_retries(
         self,
@@ -1926,92 +2519,13 @@ class Coordinator:
             step_usages: dict[int, TokenUsage] = {}
             turn_mono_start = asyncio.get_running_loop().time()
             step_first_seen: dict[int, float] = {}
-
-            async def on_event(
-                ev: dict[str, Any],
-                *,
-                _turn_id: int = turn_id,
-                _step_usages: dict[int, TokenUsage] = step_usages,
-                _turn_mono_start: float = turn_mono_start,
-                _step_first_seen: dict[int, float] = step_first_seen,
-            ) -> None:
-                ev_type = ev.get("event")
-                if ev_type == "init":
-                    cid = ev.get("conversation_id") or ""
-                    self._set_activity(
-                        f"Session initialized ({cid[:8]})",
-                        task_id=task_id,
-                        publish=True,
-                        record=True,
-                    )
-                elif ev_type == "step_update":
-                    step = ev.get("step_update") or {}
-                    step_index = int(step.get("step_index") or 0)
-                    step_type = str(step.get("step_type") or "step")
-                    state = str(step.get("state") or "")
-                    tool = str(step.get("tool_name") or step.get("tool") or "")
-                    duration = float(step.get("duration_seconds") or 0.0)
-                    now_offset = max(0.0, asyncio.get_running_loop().time() - _turn_mono_start)
-                    _step_first_seen.setdefault(step_index, now_offset)
-                    step_usage = TokenUsage()
-                    if isinstance(step.get("usage"), dict):
-                        step_usage = TokenUsage.from_dict(step["usage"])
-                        _step_usages[step_index] = step_usage
-                        self.active_turn_tokens = {
-                            "input_tokens": sum(u.input_tokens for u in _step_usages.values()),
-                            "output_tokens": sum(u.output_tokens for u in _step_usages.values()),
-                            "thinking_tokens": sum(
-                                u.thinking_tokens for u in _step_usages.values()
-                            ),
-                            "cache_read_tokens": sum(
-                                u.cache_read_tokens for u in _step_usages.values()
-                            ),
-                            "total_tokens": sum(u.total_tokens for u in _step_usages.values()),
-                        }
-
-                    step_label = _extract_step_label(step)
-                    terminal = state in ("DONE", "ERROR", "FAILED", "CANCELLED")
-                    if terminal:
-                        raw_start_offset = step.get("start_offset_seconds")
-                        if raw_start_offset is not None:
-                            start_offset: float | None = max(0.0, float(raw_start_offset))
-                        elif duration > 0:
-                            start_offset = (
-                                round(max(0.0, now_offset - duration), 3)
-                                if now_offset >= duration * 0.5
-                                else None
-                            )
-                        else:
-                            start_offset = round(_step_first_seen.get(step_index, now_offset), 3)
-
-                        self.db.record_turn_step(
-                            _turn_id,
-                            task_id,
-                            step_index=step_index,
-                            step_type=step_type,
-                            tool_name=tool,
-                            label=step_label,
-                            state=state,
-                            duration_seconds=duration,
-                            start_offset_seconds=start_offset,
-                            input_tokens=step_usage.input_tokens,
-                            output_tokens=step_usage.output_tokens,
-                            thinking_tokens=step_usage.thinking_tokens,
-                            cache_read_tokens=step_usage.cache_read_tokens,
-                            total_tokens=step_usage.total_tokens,
-                        )
-
-                    head = f"{step_type} ({tool})" if tool else step_type
-                    dur_tag = f" · {duration:.1f}s" if duration > 0 else ""
-                    has_ctx = terminal and step_label != (tool or step_type)
-                    ctx = f" {step_label[:70]}" if has_ctx else ""
-                    self._set_activity(
-                        f"Step {step_index}: {head} [{state}{dur_tag}]{ctx}",
-                        task_id=task_id,
-                        publish=True,
-                        record=terminal,
-                        tokens=self.active_turn_tokens,
-                    )
+            on_event = self._make_turn_event_handler(
+                task_id=task_id,
+                turn_id=turn_id,
+                step_usages=step_usages,
+                turn_mono_start=turn_mono_start,
+                step_first_seen=step_first_seen,
+            )
 
             req = AgentTurnRequest(
                 workdir=workdir,

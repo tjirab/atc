@@ -15,6 +15,9 @@
     <button class="btn-sm" onclick="copyOptimizationBrief('/api/audit/optimization-report?task_id={{ task.id }}')">Copy Optimization Brief</button>
     <a class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps&amp;task_id={{ task.id }}">Export Steps CSV</a>
     <a class="btn btn-sm" href="/api/tasks/{{ task.id }}/audit">Audit JSON</a>
+    {% if task.pr_number > 0 %}
+      <button type="button" class="btn-sm" id="check-ci-btn" onclick="checkTaskCI({{ task.id }}, false)">Check CI</button>
+    {% endif %}
     {% if task.status in ['needs_human', 'failed', 'cancelled'] %}
       <button class="btn-primary" onclick="retryTask({{ task.id }})">Retry Task</button>
     {% endif %}
@@ -139,72 +142,86 @@
   </div>
 </div>
 
-{% if audit and (audit.by_phase or audit.by_step_type) %}
-{% if escalation %}
-<div class="card escalation-card escalation-card-{{ escalation.severity }}">
-  <div class="escalation-header">
-    <span class="badge badge-{{ task.status }}">{{ task.status | replace('_', ' ') }}</span>
-    <h2 class="escalation-title">{{ escalation.title }}</h2>
+{% if task.pr_number > 0 %}
+<div id="ci-panel" class="card ci-panel hidden">
+  <div class="row-flex" style="margin-bottom:8px;">
+    <h2 class="card-title" style="margin:0;">PR #{{ task.pr_number }} Remote CI Checks</h2>
+    <span id="ci-status-badge" class="badge badge-pending">checking</span>
+    <span id="ci-summary-text" class="mono muted" style="font-size:12px;"></span>
     <div class="spacer"></div>
-    <span class="badge badge-provider">{{ task.phase }} · round {{ task.round }}/{{ task.max_rounds }}</span>
+    <button type="button" class="btn-sm" onclick="checkTaskCI({{ task.id }}, false)">Refresh CI</button>
+    <button type="button" class="btn-primary btn-sm hidden" id="ci-self-heal-btn" onclick="checkTaskCI({{ task.id }}, true)">Self-Heal CI Failures</button>
   </div>
-
-  <div class="escalation-why">{{ escalation.why }}</div>
-
-  {% if escalation.highlights %}
-  <div>
-    <div class="escalation-section-label">Key Failure Highlights</div>
-    <ul class="escalation-highlights">
-      {% for hl in escalation.highlights %}
-      <li>{{ hl }}</li>
-      {% endfor %}
-    </ul>
-  </div>
-  {% endif %}
-
-  <div>
-    <div class="escalation-section-label">What To Do Next</div>
-    <div class="cta-retry-box">
-      <div style="font-size:13px;"><strong>Retry from dashboard:</strong> <span class="muted">{{ escalation.retry_behavior }}</span></div>
-      <div class="cta-retry-row">
-        <input id="retry-guidance" type="text" placeholder="Optional instructions for the agent (e.g. 'Sync extras with uv sync --all-extras and re-run tests')..." />
-        <button type="button" class="btn-primary" onclick="retryTask({{ task.id }}, document.getElementById('retry-guidance').value)">Retry Task</button>
-      </div>
-    </div>
-
-    {% if escalation.actions %}
-    <div class="cta-list">
-      {% for act in escalation.actions %}
-      <div class="cta-item">
-        <div>
-          <strong style="font-size:13px;">{{ act.label }}</strong>
-          <div class="cta-item-desc">{{ act.description }}</div>
-        </div>
-        {% if act.kind == 'command' %}
-        <div class="cta-cmd-row">
-          <code class="mono">{{ act.command }}</code>
-          <button type="button" class="btn-sm" data-copy="{{ act.command }}" onclick="copyCommand(this)">Copy</button>
-        </div>
-        {% elif act.kind == 'link' %}
-        <a class="btn btn-sm" href="{{ act.url }}" target="_blank">{{ act.label }} &rarr;</a>
-        {% endif %}
-      </div>
-      {% endfor %}
-    </div>
-    {% endif %}
-  </div>
-
-  {% if escalation.raw_details %}
-  <details>
-    <summary class="mono muted" style="cursor:pointer; font-size:12px;">
-      Show full error output ({{ "%.1f"|format(escalation.raw_size_bytes / 1024.0) }} KB)
-    </summary>
-    <pre class="raw-error-pre">{{ escalation.raw_details }}</pre>
+  <div id="ci-checks-list" class="ci-check-list"></div>
+  <details id="ci-logs-details" class="hidden" style="margin-top:10px;">
+    <summary class="mono muted" style="cursor:pointer; font-size:12px;">Show CI failure logs</summary>
+    <pre id="ci-logs-pre" class="raw-error-pre"></pre>
   </details>
-  {% endif %}
 </div>
 {% endif %}
 
+<div class="card" id="followup-card">
+  <div class="row-flex" style="margin-bottom:10px;">
+    <h2 class="card-title" style="margin:0;">Conversation &amp; Follow-Up</h2>
+    <span class="badge badge-provider" id="followup-conv-badge">
+      {% if task.worker_conv_id %}conv: {{ task.worker_conv_id[:8] }}{% else %}new session{% endif %}
+    </span>
+    <div class="spacer"></div>
+    {% if task.worker_conv_id %}
+      <button type="button" class="btn-sm" onclick="copyResume()">Copy CLI Resume</button>
+    {% endif %}
+  </div>
+
+  <div id="followup-thread" class="chat-thread">
+    {% for m in messages %}
+      <div class="chat-msg chat-msg-{{ m.role }}" data-msg-id="{{ m.id }}">
+        <div class="chat-msg-head">
+          <span class="badge {% if m.role == 'user' %}badge-running{% elif m.role == 'assistant' %}badge-approved{% else %}badge-waiting_quota{% endif %}">
+            {% if m.role == 'user' %}You{% elif m.role == 'assistant' %}Agent{% else %}System{% endif %}
+          </span>
+          <span class="badge badge-provider">{{ m.mode }}</span>
+          <span class="spacer"></span>
+          <span class="mono muted">{{ m.created_at }}</span>
+        </div>
+        <div class="chat-msg-body">{{ m.content }}</div>
+      </div>
+    {% else %}
+      <div id="followup-empty" class="muted" style="font-size:13px;">
+        No follow-up messages yet. Ask a question, request edits, or trigger a PR re-verification below.
+      </div>
+    {% endfor %}
+  </div>
+
+  <div id="followup-live" class="chat-live {% if active_task_id != task.id %}hidden{% endif %}">
+    <div class="activity-now">
+      <span class="activity-dot activity-dot-running"></span>
+      <span id="followup-live-status" class="activity-text">Running turn...</span>
+      <span id="followup-live-tokens" class="mono muted">0 tok</span>
+      <button type="button" class="btn-danger btn-sm" onclick="cancelActiveTurn()">Cancel Turn</button>
+    </div>
+    <div id="followup-stream-wrap" class="chat-msg chat-msg-assistant hidden" style="margin-top:8px;">
+      <div class="chat-msg-head">
+        <span class="badge badge-approved">Agent</span>
+        <span class="badge badge-provider">streaming</span>
+      </div>
+      <div id="followup-stream-text" class="chat-msg-body"></div>
+    </div>
+  </div>
+
+  <form id="followup-form" class="chat-composer" onsubmit="sendFollowUp(event)">
+    <textarea id="followup-input" rows="3" placeholder="Follow up on this task without opening a terminal (Cmd/Ctrl+Enter to send)..."></textarea>
+    <div class="chat-controls">
+      <label class="row-flex" style="gap:6px; font-size:12px; cursor:pointer;">
+        <input type="checkbox" id="followup-reverify" />
+        <span>Commit, push &amp; re-run review + CI checks</span>
+      </label>
+      <span class="spacer"></span>
+      <button type="submit" class="btn-primary" id="followup-send-btn">Send Follow-Up</button>
+    </div>
+  </form>
+</div>
+
+{% if audit and (audit.by_phase or audit.by_step_type) %}
 <div class="grid-2">
   <div class="card">
     <div class="row-flex" style="margin-bottom:12px;">
@@ -293,6 +310,7 @@
       <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>implement</span>
       <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>review</span>
       <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>fix</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:var(--lilac);"></span>followup</span>
     </div>
   </div>
   <div class="wf-wrap">
@@ -332,71 +350,6 @@
 {% set bn = diag.bottlenecks %}
 <div class="card">
   <h2 class="card-title">Bottlenecks &amp; Token I/O Diagnostics</h2>
-  {% if escalation %}
-<div class="card escalation-card escalation-card-{{ escalation.severity }}">
-  <div class="escalation-header">
-    <span class="badge badge-{{ task.status }}">{{ task.status | replace('_', ' ') }}</span>
-    <h2 class="escalation-title">{{ escalation.title }}</h2>
-    <div class="spacer"></div>
-    <span class="badge badge-provider">{{ task.phase }} · round {{ task.round }}/{{ task.max_rounds }}</span>
-  </div>
-
-  <div class="escalation-why">{{ escalation.why }}</div>
-
-  {% if escalation.highlights %}
-  <div>
-    <div class="escalation-section-label">Key Failure Highlights</div>
-    <ul class="escalation-highlights">
-      {% for hl in escalation.highlights %}
-      <li>{{ hl }}</li>
-      {% endfor %}
-    </ul>
-  </div>
-  {% endif %}
-
-  <div>
-    <div class="escalation-section-label">What To Do Next</div>
-    <div class="cta-retry-box">
-      <div style="font-size:13px;"><strong>Retry from dashboard:</strong> <span class="muted">{{ escalation.retry_behavior }}</span></div>
-      <div class="cta-retry-row">
-        <input id="retry-guidance" type="text" placeholder="Optional instructions for the agent (e.g. 'Sync extras with uv sync --all-extras and re-run tests')..." />
-        <button type="button" class="btn-primary" onclick="retryTask({{ task.id }}, document.getElementById('retry-guidance').value)">Retry Task</button>
-      </div>
-    </div>
-
-    {% if escalation.actions %}
-    <div class="cta-list">
-      {% for act in escalation.actions %}
-      <div class="cta-item">
-        <div>
-          <strong style="font-size:13px;">{{ act.label }}</strong>
-          <div class="cta-item-desc">{{ act.description }}</div>
-        </div>
-        {% if act.kind == 'command' %}
-        <div class="cta-cmd-row">
-          <code class="mono">{{ act.command }}</code>
-          <button type="button" class="btn-sm" data-copy="{{ act.command }}" onclick="copyCommand(this)">Copy</button>
-        </div>
-        {% elif act.kind == 'link' %}
-        <a class="btn btn-sm" href="{{ act.url }}" target="_blank">{{ act.label }} &rarr;</a>
-        {% endif %}
-      </div>
-      {% endfor %}
-    </div>
-    {% endif %}
-  </div>
-
-  {% if escalation.raw_details %}
-  <details>
-    <summary class="mono muted" style="cursor:pointer; font-size:12px;">
-      Show full error output ({{ "%.1f"|format(escalation.raw_size_bytes / 1024.0) }} KB)
-    </summary>
-    <pre class="raw-error-pre">{{ escalation.raw_details }}</pre>
-  </details>
-  {% endif %}
-</div>
-{% endif %}
-
 <div class="grid-2">
     <div>
       <div class="muted mono" style="font-size:11px; margin-bottom:6px; text-transform:uppercase;">Execution Bottlenecks</div>
@@ -676,6 +629,10 @@
 
 {% block scripts %}
 <script>
+  const TASK_ID = {{ task.id }};
+  let isTaskActive = {{ 'true' if active_task_id == task.id else 'false' }};
+  let reloadOnFinish = isTaskActive;
+
   function copyResume() {
     const text = document.getElementById('resume-cmd')?.textContent || '';
     if (text && navigator.clipboard) {
@@ -714,5 +671,232 @@
       el.style.display = (onlySlow && dur < 2.0) ? 'none' : '';
     });
   }
+
+  function appendMessageToThread(msg) {
+    if (!msg || !msg.id) return;
+    const thread = document.getElementById('followup-thread');
+    if (!thread) return;
+    if (thread.querySelector(`[data-msg-id="${msg.id}"]`)) return;
+    document.getElementById('followup-empty')?.remove();
+
+    const role = msg.role || 'assistant';
+    const roleLabel = role === 'user' ? 'You' : (role === 'assistant' ? 'Agent' : 'System');
+    const roleBadge = role === 'user'
+      ? 'badge-running'
+      : (role === 'assistant' ? 'badge-approved' : 'badge-waiting_quota');
+
+    const el = document.createElement('div');
+    el.className = `chat-msg chat-msg-${escHtml(role)}`;
+    el.setAttribute('data-msg-id', String(msg.id));
+    el.innerHTML = `
+      <div class="chat-msg-head">
+        <span class="badge ${roleBadge}">${escHtml(roleLabel)}</span>
+        <span class="badge badge-provider">${escHtml(msg.mode || 'chat')}</span>
+        <span class="spacer"></span>
+        <span class="mono muted">${escHtml(msg.created_at || '')}</span>
+      </div>
+      <div class="chat-msg-body">${escHtml(msg.content || '')}</div>`;
+    thread.appendChild(el);
+    thread.scrollTop = thread.scrollHeight;
+  }
+
+  async function sendFollowUp(e) {
+    e.preventDefault();
+    const input = document.getElementById('followup-input');
+    const reverifyEl = document.getElementById('followup-reverify');
+    const sendBtn = document.getElementById('followup-send-btn');
+    const message = (input?.value || '').trim();
+    if (!message) {
+      showToast('Enter a follow-up message first', true);
+      return;
+    }
+    const reverify = Boolean(reverifyEl?.checked);
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+      const res = await apiPost(`/api/tasks/${TASK_ID}/followup`, { message, reverify });
+      if (input) input.value = '';
+      appendMessageToThread(res.user_message);
+      const live = document.getElementById('followup-live');
+      const liveStatus = document.getElementById('followup-live-status');
+      const streamWrap = document.getElementById('followup-stream-wrap');
+      const streamText = document.getElementById('followup-stream-text');
+      if (streamText) streamText.textContent = '';
+      if (streamWrap) streamWrap.classList.add('hidden');
+      if (reverify) {
+        reloadOnFinish = true;
+        isTaskActive = Boolean(res.snapshot && res.snapshot.active_task_id === TASK_ID);
+        if (live && (res.running || isTaskActive)) live.classList.remove('hidden');
+        if (liveStatus) liveStatus.textContent = 'Queued fix, review & CI re-verification...';
+        showToast(`Queued re-verification for task #${TASK_ID}`);
+      } else {
+        reloadOnFinish = false;
+        isTaskActive = true;
+        if (live) live.classList.remove('hidden');
+        if (liveStatus) liveStatus.textContent = 'Resuming agent session...';
+        showToast('Follow-up sent');
+      }
+    } catch (err) {
+      showToast(err.message || 'Follow-up failed', true);
+      if (sendBtn) sendBtn.disabled = false;
+    }
+  }
+
+  async function cancelActiveTurn() {
+    try {
+      const res = await apiPost('/api/runner/cancel');
+      showToast(res.cancelled ? 'Cancellation requested' : 'No active turn');
+    } catch (err) {
+      showToast(err.message || 'Cancel failed', true);
+    }
+  }
+
+  function safeHttpUrl(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    try {
+      const parsed = new URL(raw);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function renderCIPanel(ci) {
+    const panel = document.getElementById('ci-panel');
+    const badge = document.getElementById('ci-status-badge');
+    const summaryEl = document.getElementById('ci-summary-text');
+    const listEl = document.getElementById('ci-checks-list');
+    const logsDetails = document.getElementById('ci-logs-details');
+    const logsPre = document.getElementById('ci-logs-pre');
+    const healBtn = document.getElementById('ci-self-heal-btn');
+    if (!panel || !ci) return;
+
+    panel.classList.remove('hidden');
+    if (badge) {
+      badge.textContent = ci.status || 'unknown';
+      badge.className = `badge badge-${escHtml(ci.status || 'pending')}`;
+    }
+    if (summaryEl) summaryEl.textContent = ci.summary || '';
+    if (healBtn) healBtn.classList.toggle('hidden', ci.status !== 'failed');
+
+    if (listEl) {
+      const checks = ci.checks || [];
+      listEl.innerHTML = checks.length
+        ? checks.map(c => {
+            const label = c.workflow ? `${c.workflow}: ${c.name}` : c.name;
+            const safeUrl = safeHttpUrl(c.url);
+            const linkHtml = safeUrl
+              ? `<a class="btn btn-sm" href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Details &rarr;</a>`
+              : '';
+            return `
+              <div class="ci-check-row">
+                <span class="badge badge-${escHtml(c.status || 'pending')}">${escHtml(c.conclusion || c.status)}</span>
+                <strong class="mono">${escHtml(label)}</strong>
+                <span class="spacer"></span>
+                ${linkHtml}
+              </div>`;
+          }).join('')
+        : '<div class="muted" style="font-size:12px;">No CI checks reported on this PR.</div>';
+    }
+
+    if (logsDetails && logsPre) {
+      if (ci.failed_logs) {
+        logsPre.textContent = ci.failed_logs;
+        logsDetails.classList.remove('hidden');
+      } else {
+        logsPre.textContent = '';
+        logsDetails.classList.add('hidden');
+      }
+    }
+  }
+
+  async function checkTaskCI(taskId, autoFix = false) {
+    const checkBtn = document.getElementById('check-ci-btn');
+    const healBtn = document.getElementById('ci-self-heal-btn');
+    if (checkBtn) checkBtn.disabled = true;
+    if (healBtn) healBtn.disabled = true;
+    try {
+      const res = await apiPost(`/api/tasks/${taskId}/check-ci`, { auto_fix: autoFix });
+      renderCIPanel(res.ci);
+      if (res.triggered_fix) {
+        reloadOnFinish = true;
+        isTaskActive = Boolean(res.snapshot && res.snapshot.active_task_id === TASK_ID);
+        const live = document.getElementById('followup-live');
+        const liveStatus = document.getElementById('followup-live-status');
+        if (live) live.classList.remove('hidden');
+        if (liveStatus) liveStatus.textContent = 'Triggered CI self-heal fix...';
+        showToast('Triggered CI self-heal fix');
+      } else if (autoFix) {
+        showToast('CI is not in failed state');
+      } else {
+        showToast(`CI status: ${res.ci?.status || 'unknown'}`);
+      }
+    } catch (err) {
+      showToast(err.message || 'CI check failed', true);
+    } finally {
+      if (checkBtn) checkBtn.disabled = false;
+      if (healBtn) healBtn.disabled = false;
+    }
+  }
+
+  const followupInput = document.getElementById('followup-input');
+  if (followupInput) {
+    followupInput.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('followup-form')?.requestSubmit();
+      }
+    });
+  }
+
+  const es = new EventSource('/events');
+  es.onmessage = (msg) => {
+    try {
+      const ev = JSON.parse(msg.data);
+      if (ev.type === 'followup_started' && ev.task_id === TASK_ID) {
+        isTaskActive = true;
+        document.getElementById('followup-live')?.classList.remove('hidden');
+        const streamText = document.getElementById('followup-stream-text');
+        if (streamText) streamText.textContent = '';
+        if (ev.user_message) appendMessageToThread(ev.user_message);
+      } else if (ev.type === 'followup_delta' && ev.task_id === TASK_ID) {
+        const wrap = document.getElementById('followup-stream-wrap');
+        const streamText = document.getElementById('followup-stream-text');
+        if (wrap) wrap.classList.remove('hidden');
+        if (streamText && ev.text_delta) streamText.textContent += ev.text_delta;
+      } else if (ev.type === 'followup_finished' && ev.task_id === TASK_ID) {
+        isTaskActive = false;
+        document.getElementById('followup-stream-wrap')?.classList.add('hidden');
+        document.getElementById('followup-live')?.classList.add('hidden');
+        const sendBtn = document.getElementById('followup-send-btn');
+        if (sendBtn) sendBtn.disabled = false;
+        if (ev.message) appendMessageToThread(ev.message);
+        if (ev.status === 'success') {
+          showToast('Follow-up reply received');
+        } else {
+          showToast(ev.error || `Follow-up ${ev.status}`, true);
+        }
+      } else if (ev.type === 'activity' && ev.task_id === TASK_ID) {
+        const live = document.getElementById('followup-live');
+        const liveStatus = document.getElementById('followup-live-status');
+        const liveTokens = document.getElementById('followup-live-tokens');
+        if (live) live.classList.remove('hidden');
+        if (liveStatus && ev.message) liveStatus.textContent = ev.message;
+        if (liveTokens && ev.tokens) liveTokens.textContent = `${fmtNum(ev.tokens.total_tokens)} tok`;
+      } else if (ev.type === 'state' && ev.snapshot) {
+        const activeNow = ev.snapshot.active_task_id === TASK_ID;
+        if (isTaskActive && !activeNow && reloadOnFinish) {
+          isTaskActive = false;
+          reloadOnFinish = false;
+          setTimeout(() => window.location.reload(), 350);
+          return;
+        }
+        isTaskActive = activeNow;
+        if (!activeNow && !reloadOnFinish) {
+          const sendBtn = document.getElementById('followup-send-btn');
+          if (sendBtn) sendBtn.disabled = false;
+        }
+      }
+    } catch (_) {}
+  };
 </script>
 {% endblock %}

@@ -17,7 +17,7 @@ from atc.agents import (
     QuotaReport,
     TokenUsage,
 )
-from atc.coordinator import Coordinator
+from atc.coordinator import Coordinator, CoordinatorConflictError
 from atc.db import Database
 from atc.providers import (
     CICheckItem,
@@ -2075,5 +2075,727 @@ async def test_ci_gate_cancellation_while_waiting(tmp_path: Path) -> None:
     assert t_done is not None
     assert t_done["status"] == "cancelled"
     assert provider.ready_reviews == []
+
+
+async def test_followup_chat_streams_persists_and_works_when_weekly_paused(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-chat"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+    task = db.create_task(
+        repo["id"],
+        542,
+        issue_title="Bound symlinked pipeline",
+        status="approved",
+        phase="done",
+        round_num=2,
+        max_rounds=3,
+    )
+    db.update_task(
+        task["id"],
+        worker_conv_id="conv-17db",
+        pr_number=556,
+        pr_url="https://github.com/tjirab/tff/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt_dir),
+    )
+
+    class StreamingAgent(FakeAgentProvider):
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            if on_event:
+                await on_event({"event": "init", "conversation_id": "conv-17db"})
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 0,
+                            "step_type": "user_input",
+                            "state": "DONE",
+                            "duration_seconds": 0.0,
+                        },
+                    }
+                )
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 1,
+                            "step_type": "agent_response",
+                            "state": "DONE",
+                            "text_delta": "Checked 3.13 ",
+                            "duration_seconds": 0.3,
+                            "start_offset_seconds": 0.1,
+                            "usage": {
+                                "input_tokens": 20,
+                                "output_tokens": 10,
+                                "total_tokens": 30,
+                            },
+                        },
+                    }
+                )
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 2,
+                            "step_type": "agent_response",
+                            "state": "DONE",
+                            "text_delta": "failure cause.",
+                            "duration_seconds": 0.2,
+                            "usage": {
+                                "input_tokens": 25,
+                                "output_tokens": 15,
+                                "total_tokens": 40,
+                            },
+                        },
+                    }
+                )
+            return self.turns.pop(0)
+
+    agy = StreamingAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-17db",
+                structured_output=None,
+                response_text="Checked 3.13 failure cause.",
+                usage=TokenUsage(45, 25, 0, 0, 70),
+                duration_seconds=0.5,
+                num_turns=1,
+            )
+        ],
+    )
+    ag, tp = make_registries([agy], FakeTaskProvider())
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+    coord.engine_state = "weekly_paused"
+
+    queue = coord.bus.subscribe()
+    try:
+        res = await coord.followup_task(
+            task["id"], "Why did CI fail on Python 3.13?", reverify=False
+        )
+        assert res["mode"] == "chat"
+        assert res["running"] is True
+        assert res["user_message"]["role"] == "user"
+
+        # Busy guard rejects a concurrent follow-up while the first turn is running
+        with pytest.raises(CoordinatorConflictError):
+            await coord.followup_task(task["id"], "Second message", reverify=False)
+
+        assert coord._manual_task is not None
+        await coord._manual_task
+
+        events: list[dict] = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+    finally:
+        coord.bus.unsubscribe(queue)
+
+    assert len(agy.requests) == 1
+    req = agy.requests[0]
+    assert req.resume_conv_id == "conv-17db"
+    assert req.schema_path is None
+    assert req.workdir == wt_dir
+    assert "Why did CI fail on Python 3.13?" in req.prompt
+
+    ev_types = [e["type"] for e in events]
+    assert "followup_started" in ev_types
+    assert "followup_delta" in ev_types
+    assert "followup_finished" in ev_types
+    deltas = [e["text_delta"] for e in events if e["type"] == "followup_delta"]
+    assert "".join(deltas) == "Checked 3.13 failure cause."
+
+    msgs = db.list_task_messages(task["id"])
+    assert [(m["role"], m["mode"], m["content"]) for m in msgs] == [
+        ("user", "chat", "Why did CI fail on Python 3.13?"),
+        ("assistant", "chat", "Checked 3.13 failure cause."),
+    ]
+    turns = db.list_turns(task["id"])
+    assert len(turns) == 1
+    assert turns[0]["kind"] == "followup"
+    assert turns[0]["status"] == "success"
+    assert len(db.list_turn_steps(task["id"])) == 3
+
+    task_after = db.get_task(task["id"])
+    assert task_after is not None
+    assert task_after["status"] == "approved"
+    assert coord.engine_state == "weekly_paused"
+
+
+async def test_followup_reverify_and_check_ci_self_heal_when_paused(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-reverify"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=2)
+
+    task = db.create_task(
+        repo["id"],
+        542,
+        issue_title="Bound symlinked pipeline",
+        status="approved",
+        phase="done",
+        round_num=2,
+        max_rounds=2,
+    )
+    db.update_task(
+        task["id"],
+        worker_conv_id="conv-556",
+        pr_number=556,
+        pr_url="https://github.com/tjirab/tff/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt_dir),
+    )
+
+    provider = CICheckTaskProvider(
+        ci_sequence=[
+            # 1) check_task_ci(auto_fix=False)
+            CICheckResult(
+                status="failed",
+                checks=[CICheckItem("test (3.13)", "fail", workflow="CI", conclusion="FAILURE")],
+                summary="1 check(s) failed: test (3.13)",
+                failed_logs="### CI: test (3.13)\nFAILED test_bruin.py::test_loop",
+            ),
+            # 2) check_task_ci(auto_fix=True)
+            CICheckResult(
+                status="failed",
+                checks=[CICheckItem("test (3.13)", "fail", workflow="CI", conclusion="FAILURE")],
+                summary="1 check(s) failed: test (3.13)",
+                failed_logs="### CI: test (3.13)\nFAILED test_bruin.py::test_loop",
+            ),
+            # 3) _wait_for_ci_checks after fix + review
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            ),
+            # 4) _wait_for_ci_checks after followup_task(reverify=True)
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            ),
+        ]
+    )
+    agy = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            # Self-heal fix + review
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-556",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/tjirab/tff/pull/556",
+                    "branch": "feat/542-symlinks",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Fixed Python 3.13 symlink loop handling",
+                },
+                response_text="",
+                usage=TokenUsage(20, 10, 0, 0, 30),
+                duration_seconds=0.3,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-1",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.2,
+                num_turns=1,
+            ),
+            # Followup reverify fix + review
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-556",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/tjirab/tff/pull/556",
+                    "branch": "feat/542-symlinks",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Added extra docstring note",
+                },
+                response_text="",
+                usage=TokenUsage(15, 8, 0, 0, 23),
+                duration_seconds=0.2,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-2",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "LGTM"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.2,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag, tp = make_registries([agy], provider)
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+
+    # 1) Inspect CI without triggering fix
+    ci_view = await coord.check_task_ci(task["id"], auto_fix=False)
+    assert ci_view["triggered_fix"] is False
+    assert ci_view["ci"]["status"] == "failed"
+    assert "FAILED test_bruin.py::test_loop" in ci_view["ci"]["failed_logs"]
+
+    # 2) Trigger CI self-heal while coordinator is paused
+    heal = await coord.check_task_ci(task["id"], auto_fix=True)
+    assert heal["triggered_fix"] is True
+    assert coord._manual_task is not None
+    await coord._manual_task
+
+    after_heal = db.get_task(task["id"])
+    assert after_heal is not None
+    assert after_heal["status"] == "approved"
+    assert provider.ready_reviews == ["556"]
+    assert "Remote CI checks failed on PR #556" in agy.requests[0].prompt
+
+    # 3) Trigger follow-up with reverify=True on the now-approved task
+    reverify_res = await coord.followup_task(
+        task["id"], "Add a regression note in the module docstring.", reverify=True
+    )
+    assert reverify_res["mode"] == "verify"
+    assert reverify_res["running"] is True
+    assert coord._manual_task is not None
+    await coord._manual_task
+
+    after_reverify = db.get_task(task["id"])
+    assert after_reverify is not None
+    assert after_reverify["status"] == "approved"
+    assert provider.ready_reviews == ["556", "556"]
+    assert "Human follow-up request on PR #556" in agy.requests[2].prompt
+
+    msgs = db.list_task_messages(task["id"])
+    assert any(m["mode"] == "ci_check" and m["role"] == "system" for m in msgs)
+    assert any(
+        m["mode"] == "verify"
+        and m["role"] == "user"
+        and "regression note" in m["content"]
+        for m in msgs
+    )
+    assert any(
+        m["mode"] == "verify"
+        and m["role"] == "assistant"
+        and "Added extra docstring note" in m["content"]
+        for m in msgs
+    )
+
+
+async def test_followup_chat_error_cancel_stop_and_restore_branches(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-chat-edges"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+    task = db.create_task(
+        repo["id"],
+        600,
+        issue_title="Chat edge cases",
+        status="approved",
+        phase="done",
+    )
+    db.update_task(
+        task["id"],
+        worker_conv_id="conv-edge",
+        worktree_dir=str(wt_dir),
+    )
+
+    class ControllableAgent(FakeAgentProvider):
+        def __init__(self) -> None:
+            super().__init__("agy", make_quota(), [])
+            self.mode = "error_result"
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            self.started.set()
+            if self.mode == "error_result":
+                return AgentTurnResult(
+                    status="ERROR",
+                    conversation_id="conv-edge",
+                    structured_output=None,
+                    response_text="",
+                    usage=TokenUsage(10, 0, 0, 0, 10),
+                    duration_seconds=0.1,
+                    num_turns=1,
+                    error="CLI failed",
+                )
+            if self.mode == "raise":
+                raise RuntimeError("boom during chat")
+            await self.release.wait()
+            return AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-edge",
+                structured_output=None,
+                response_text="ok",
+                usage=TokenUsage(),
+                duration_seconds=0.1,
+                num_turns=1,
+            )
+
+    agent = ControllableAgent()
+    ag, tp = make_registries([agent], FakeTaskProvider())
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+
+    # 1) Non-SUCCESS turn result + _restore_state_after_manual with paused prev state
+    await coord.followup_task(task["id"], "First try", reverify=False)
+    assert coord._manual_task is not None
+    await coord._manual_task
+    assert coord.engine_state == "paused"
+    msgs1 = db.list_task_messages(task["id"])
+    assert msgs1[-1]["role"] == "system"
+    assert "CLI failed" in msgs1[-1]["content"]
+
+    # 2) Unexpected exception during chat turn + _restore_state_after_manual with runner enabled
+    db.set_setting("runner_enabled", "true")
+    agent.mode = "raise"
+    await coord.followup_task(task["id"], "Second try", reverify=False)
+    assert coord._manual_task is not None
+    await coord._manual_task
+    assert coord.engine_state == "idle"
+    msgs2 = db.list_task_messages(task["id"])
+    assert msgs2[-1]["role"] == "system"
+    assert "Follow-up turn error: boom during chat" in msgs2[-1]["content"]
+
+    # 3) User cancel_active_task() during chat turn
+    db.set_setting("runner_enabled", "false")
+    agent.mode = "block"
+    agent.started.clear()
+    await coord.followup_task(task["id"], "Cancel me", reverify=False)
+    await asyncio.wait_for(agent.started.wait(), timeout=2.0)
+    await asyncio.sleep(0.01)
+    assert await coord.cancel_active_task() is True
+    assert coord._manual_task is not None
+    await coord._manual_task
+    msgs3 = db.list_task_messages(task["id"])
+    assert msgs3[-1]["content"] == "Follow-up cancelled by user."
+
+    # 4) coordinator.stop() cancels and awaits _manual_task cleanly
+    agent.started.clear()
+    await coord.followup_task(task["id"], "Stop me", reverify=False)
+    await asyncio.wait_for(agent.started.wait(), timeout=2.0)
+    await asyncio.sleep(0.01)
+    await coord.stop()
+    assert coord._manual_task is None
+
+
+async def test_followup_and_check_ci_validation_conflict_and_max_rounds_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-val"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=1)
+
+    class ToggleCIProvider(FakeTaskProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ci_hook = None
+
+        async def get_review_checks(
+            self,
+            workspace: Path,
+            review_id: str,
+            *,
+            expected_sha: str = "",
+            include_failure_logs: bool = False,
+        ) -> CICheckResult:
+            if self.ci_hook:
+                self.ci_hook()
+            return CICheckResult(
+                status="failed",
+                checks=[CICheckItem("test (3.13)", "fail", workflow="CI", conclusion="FAILURE")],
+                summary="1 check(s) failed: test (3.13)",
+                failed_logs="FAILED test",
+            )
+
+    provider = ToggleCIProvider()
+    ag, tp = make_registries([FakeAgentProvider("agy", make_quota(), [])], provider)
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+
+    # followup_task validation errors
+    with pytest.raises(LookupError):
+        await coord.followup_task(99999, "hi")
+
+    t_repo = db.create_task(repo["id"], 10, issue_title="Repo missing", status="approved")
+    orig_get_repo = db.get_repo
+    monkeypatch.setattr(db, "get_repo", lambda rid: None)
+    with pytest.raises(ValueError, match="Repository for task"):
+        await coord.followup_task(t_repo["id"], "hi")
+    with pytest.raises(ValueError, match="Repository for task"):
+        await coord.check_task_ci(t_repo["id"])
+    monkeypatch.setattr(db, "get_repo", orig_get_repo)
+
+    with pytest.raises(ValueError, match="cannot be empty"):
+        await coord.followup_task(t_repo["id"], "   ")
+
+    # Missing both worktree and repo dir
+    missing_repo = db.add_repo("missing", str(tmp_path / "nope"))
+    t_nodir = db.create_task(missing_repo["id"], 11, issue_title="No dir", status="approved")
+    with pytest.raises(ValueError, match="Neither worktree nor repository directory"):
+        await coord.followup_task(t_nodir["id"], "hello")
+
+    # Deleted PR worktree raises ValueError cleanly before adding message (Blocking #5)
+    t_del_wt = db.create_task(repo["id"], 12, issue_title="Deleted wt", status="approved")
+    db.update_task(
+        t_del_wt["id"],
+        pr_number=77,
+        worktree_dir=str(tmp_path / "deleted-wt"),
+    )
+    with pytest.raises(ValueError, match="no local worktree directory"):
+        await coord.followup_task(t_del_wt["id"], "Reverify", reverify=True)
+    assert db.list_task_messages(t_del_wt["id"]) == []
+
+    # check_task_ci validation errors
+    with pytest.raises(LookupError):
+        await coord.check_task_ci(99999)
+    with pytest.raises(ValueError, match="no pull request"):
+        await coord.check_task_ci(t_repo["id"])
+
+    # Provider without get_review_checks
+    class NoCIProvider(FakeTaskProvider):
+        pass
+
+    ag_noci, tp_noci = make_registries(
+        [FakeAgentProvider("agy", make_quota(), [])], NoCIProvider()
+    )
+    coord_noci = Coordinator(db, agents=ag_noci, task_providers=tp_noci)
+    with pytest.raises(ValueError, match="does not support CI checks"):
+        await coord_noci.check_task_ci(t_del_wt["id"])
+
+    # Paused + busy raises CoordinatorConflictError for reverify=True and auto_fix=True
+    t_ok = db.create_task(repo["id"], 13, issue_title="Ok", status="approved")
+    db.update_task(t_ok["id"], pr_number=88, worktree_dir=str(wt_dir), round=1, max_rounds=1)
+    coord.active_task_id = 999
+    with pytest.raises(CoordinatorConflictError):
+        await coord.followup_task(t_ok["id"], "Wait", reverify=True)
+    with pytest.raises(CoordinatorConflictError):
+        await coord.check_task_ci(t_ok["id"], auto_fix=True)
+    coord.active_task_id = None
+
+    # TOCTOU: task transitions to active or is deleted during get_checks()
+    provider.ci_hook = lambda: db.update_task(t_ok["id"], status="fixing")
+    with pytest.raises(CoordinatorConflictError):
+        await coord.check_task_ci(t_ok["id"], auto_fix=True)
+    db.update_task(t_ok["id"], status="approved")
+
+    provider.ci_hook = lambda: db.update_task(t_del_wt["id"], pr_number=77)
+    # Missing worktree in check_task_ci(auto_fix=True)
+    provider.ci_hook = None
+    with pytest.raises(ValueError, match="no local worktree directory"):
+        await coord.check_task_ci(t_del_wt["id"], auto_fix=True)
+
+    # TOCTOU deleted task during get_checks()
+    t_vanish = db.create_task(repo["id"], 14, issue_title="Vanish", status="approved")
+    db.update_task(t_vanish["id"], pr_number=89, worktree_dir=str(wt_dir))
+
+    def delete_vanish() -> None:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM tasks WHERE id = ?", (t_vanish["id"],))
+
+    provider.ci_hook = delete_vanish
+    with pytest.raises(LookupError):
+        await coord.check_task_ci(t_vanish["id"], auto_fix=True)
+
+    # reverify=True with no worktree & no PR queues phase="implement" + wakes enabled runner
+    db.set_setting("runner_enabled", "true")
+    res_impl = await coord.followup_task(t_repo["id"], "Start fresh", reverify=True)
+    assert res_impl["task"]["phase"] == "implement"
+
+    # check_task_ci(auto_fix=True) when runner_enabled="true" wakes loop without _manual_task
+    res_enabled_ci = await coord.check_task_ci(t_ok["id"], auto_fix=True)
+    assert res_enabled_ci["triggered_fix"] is True
+    assert coord._manual_task is None
+
+    # max_rounds == 1 does NOT strand in reviewing for check_task_ci(auto_fix=True)
+    db.set_setting("runner_enabled", "false")
+    db.update_task(t_ok["id"], status="approved", phase="done", round=1, max_rounds=1)
+    ci_seq = [
+        CICheckResult(
+            status="failed",
+            checks=[CICheckItem("test", "fail", conclusion="FAILURE")],
+            summary="1 check(s) failed",
+        ),
+        CICheckResult(
+            status="passed",
+            checks=[CICheckItem("test", "pass", conclusion="SUCCESS")],
+            summary="1/1 passed",
+        ),
+    ]
+
+    class SeqCIProvider(FakeTaskProvider):
+        async def get_review_checks(
+            self, workspace, review_id, *, expected_sha="", include_failure_logs=False
+        ):
+            return ci_seq.pop(0)
+
+    agy_mr1 = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-1",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 88,
+                    "pr_url": "https://github.com/o/r/pull/88",
+                    "branch": "feat/13",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Fixed",
+                },
+                response_text="",
+                usage=TokenUsage(),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-1",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag_mr, tp_mr = make_registries([agy_mr1], SeqCIProvider())
+    coord_mr = Coordinator(db, agents=ag_mr, task_providers=tp_mr)
+    heal_mr = await coord_mr.check_task_ci(t_ok["id"], auto_fix=True)
+    assert heal_mr["task"]["max_rounds"] == 2
+    assert coord_mr._manual_task is not None
+    await coord_mr._manual_task
+    done_mr = db.get_task(t_ok["id"])
+    assert done_mr is not None
+    assert done_mr["status"] == "approved"
+
+
+async def test_run_loop_busy_guards_and_execution_stop_quota_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-loop"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=2)
+
+    ag, tp = make_registries([FakeAgentProvider("agy", make_quota(), [])], FakeTaskProvider())
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+
+    # 1) _run_loop hits top-of-loop _is_busy() and mid-loop _is_busy() (Blocking #2)
+    exec_calls: list[int] = []
+
+    async def fake_execute(task, *, manual=False):
+        exec_calls.append(int(task["id"]))
+
+    monkeypatch.setattr(coord, "_execute_task", fake_execute)
+
+    sleep_count = 0
+
+    async def fake_sleep(sec: float) -> None:
+        nonlocal sleep_count
+        sleep_count += 1
+        if sleep_count == 1:
+            coord.active_task_id = None
+        elif sleep_count >= 2:
+            coord._stop_requested = True
+
+    monkeypatch.setattr(coord, "_sleep_wakeable", fake_sleep)
+
+    async def fake_select() -> dict:
+        coord.active_task_id = 777
+        return {"id": 888}
+
+    monkeypatch.setattr(coord, "_select_next_task", fake_select)
+    coord.active_task_id = 555
+    await coord._run_loop()
+    assert exec_calls == []
+    assert sleep_count >= 2
+
+    # 2) _execute_task and _run_implement_phase stop/disabled/waiting_quota guards
+    coord2 = Coordinator(db, agents=ag, task_providers=tp)
+    t = db.create_task(repo["id"], 20, issue_title="Guards", status="queued", phase="implement")
+
+    coord2._stop_requested = True
+    assert await coord2._run_implement_phase(t, repo) is False
+    await coord2._execute_task(t)
+
+    t_rev_stop = db.create_task(
+        repo["id"], 201, issue_title="Rev stop", status="queued", phase="review"
+    )
+    await coord2._execute_task(t_rev_stop)
+
+    coord2._stop_requested = False
+    db.set_setting("runner_enabled", "false")
+    assert await coord2._run_implement_phase(t, repo) is False
+
+    db.set_setting("runner_enabled", "true")
+
+    async def quota_fail(*_args, **_kwargs) -> bool:
+        return False
+
+    monkeypatch.setattr(coord2, "_ensure_quota_ready", quota_fail)
+    assert await coord2._run_implement_phase(t, repo) is False
+    assert db.get_task(t["id"])["status"] == "waiting_quota"
+
+    t_rev = db.create_task(repo["id"], 21, issue_title="Rev quota", status="queued", phase="review")
+    db.update_task(t_rev["id"], pr_number=1, worktree_dir=str(wt_dir))
+    await coord2._execute_task(t_rev)
+    assert db.get_task(t_rev["id"])["status"] == "waiting_quota"
+
+    t_fix = db.create_task(repo["id"], 22, issue_title="Fix stop", status="queued", phase="fix")
+    db.update_task(t_fix["id"], pr_number=1, worktree_dir=str(wt_dir))
+    await coord2._execute_task(t_fix)
+    assert db.get_task(t_fix["id"])["status"] == "waiting_quota"
+
+    # _stop_requested mid-loop right before fix phase
+    t_fix2 = db.create_task(repo["id"], 23, issue_title="Fix stop 2", status="queued", phase="fix")
+    db.update_task(t_fix2["id"], pr_number=1, worktree_dir=str(wt_dir))
+
+    async def fake_review_returns_fix(_task, _repo) -> bool:
+        coord2._stop_requested = True
+        db.update_task(t_fix2["id"], phase="fix")
+        return False
+
+    async def quota_ok(*_a, **_kw) -> bool:
+        return True
+
+    monkeypatch.setattr(coord2, "_ensure_quota_ready", quota_ok)
+    monkeypatch.setattr(coord2, "_run_review_phase", fake_review_returns_fix)
+    db.update_task(t_fix2["id"], phase="review")
+    await coord2._execute_task(db.get_task(t_fix2["id"]))
+
 
 

@@ -278,3 +278,36 @@ def test_turn_steps_start_offset_migration(tmp_path: Path) -> None:
     assert len(steps) == 1
     assert steps[0]["label"] == "pytest"
     assert steps[0]["start_offset_seconds"] is None
+
+
+def test_task_messages_crud_and_audit(tmp_path: Path) -> None:
+    db = Database(tmp_path / "msgs.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    task = db.create_task(repo["id"], 10, issue_title="Chat follow-up", status="approved")
+    turn_id = db.create_turn(task["id"], kind="followup", round_num=1)
+
+    m1 = db.add_task_message(task["id"], role="user", content="Why did CI fail?", mode="chat")
+    m2 = db.add_task_message(
+        task["id"],
+        role="assistant",
+        content="Python 3.13 changed Path.resolve() on loops.",
+        turn_id=turn_id,
+        mode="chat",
+    )
+
+    assert m1["id"] < m2["id"]
+    assert m1["turn_id"] is None
+    assert m2["turn_id"] == turn_id
+    assert m2["mode"] == "chat"
+
+    msgs = db.list_task_messages(task["id"])
+    assert [m["role"] for m in msgs] == ["user", "assistant"]
+    assert [m["content"] for m in msgs] == [
+        "Why did CI fail?",
+        "Python 3.13 changed Path.resolve() on loops.",
+    ]
+
+    audit = db.get_task_audit(task["id"])
+    assert audit is not None
+    assert len(audit["messages"]) == 2
+    assert audit["messages"][1]["content"] == "Python 3.13 changed Path.resolve() on loops."

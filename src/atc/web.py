@@ -19,7 +19,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from atc.config import ASSETS_DIR, RUNNER_LABEL_SPECS
-from atc.coordinator import Coordinator
+from atc.coordinator import Coordinator, CoordinatorConflictError
 from atc.db import Database
 from atc.providers import TaskProviderError
 
@@ -136,6 +136,15 @@ class RetryTaskRequest(BaseModel):
     guidance: str = ""
 
 
+class FollowUpRequest(BaseModel):
+    message: str
+    reverify: bool = False
+
+
+class CheckCIRequest(BaseModel):
+    auto_fix: bool = False
+
+
 def create_app(
     db: Database,
     coordinator: Coordinator | None = None,
@@ -195,8 +204,10 @@ def create_app(
             {
                 "task": audit["task"],
                 "turns": audit["turns"],
+                "messages": audit.get("messages", []),
                 "audit": audit,
                 "escalation": audit.get("escalation"),
+                "active_task_id": coord.active_task_id,
             },
         )
 
@@ -510,5 +521,44 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse({"task": task, "snapshot": coord.snapshot()})
+
+    @app.get("/api/tasks/{task_id}/messages")
+    async def get_task_messages(task_id: int) -> JSONResponse:
+        if not db.get_task(task_id):
+            raise HTTPException(status_code=404, detail="Task not found")
+        return JSONResponse({"messages": db.list_task_messages(task_id)})
+
+    @app.post("/api/tasks/{task_id}/followup")
+    async def followup_task(task_id: int, body: FollowUpRequest) -> JSONResponse:
+        try:
+            result = await coord.followup_task(
+                task_id,
+                body.message,
+                reverify=body.reverify,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CoordinatorConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(result)
+
+    @app.post("/api/tasks/{task_id}/check-ci")
+    async def check_task_ci(task_id: int, body: CheckCIRequest | None = None) -> JSONResponse:
+        try:
+            result = await coord.check_task_ci(
+                task_id,
+                auto_fix=body.auto_fix if body else False,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CoordinatorConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TaskProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return JSONResponse(result)
 
     return app

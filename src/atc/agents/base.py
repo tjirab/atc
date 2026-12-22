@@ -155,7 +155,7 @@ class AgentTurnRequest:
 
     workdir: Path
     prompt: str
-    schema_path: Path
+    schema_path: Path | None
     timeout: str
     mode: str = "auto"
     model: str = ""

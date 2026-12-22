@@ -332,3 +332,27 @@ async def test_github_provider_get_review_checks(
     mode = "bad_json"
     with pytest.raises(TaskProviderError, match="Invalid JSON"):
         await provider.get_review_checks(tmp_path, "556")
+
+
+async def test_mark_review_ready_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = GitHubTaskProvider()
+    mode = "already_ready"
+
+    async def fake_run(self, *args: str, cwd: Path | None = None) -> str:
+        if mode == "already_ready":
+            raise TaskProviderError("Pull request #556 is not a draft")
+        if mode == "already_ready_alt":
+            raise TaskProviderError("Pull request is already ready for review")
+        raise TaskProviderError("gh auth failed")
+
+    monkeypatch.setattr(GitHubTaskProvider, "_run", fake_run)
+
+    await provider.mark_review_ready(tmp_path, "556")
+    mode = "already_ready_alt"
+    await provider.mark_review_ready(tmp_path, "556")
+
+    mode = "other_error"
+    with pytest.raises(TaskProviderError, match="gh auth failed"):
+        await provider.mark_review_ready(tmp_path, "556")

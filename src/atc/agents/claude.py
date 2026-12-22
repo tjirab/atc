@@ -48,17 +48,17 @@ class ClaudeCodeAgentProvider:
         request: AgentTurnRequest,
         on_event: EventCallback | None = None,
     ) -> AgentTurnResult:
-        """Run `claude -p <prompt> --output-format json --json-schema <schema>`."""
-        schema_json = request.schema_path.read_text(encoding="utf-8")
+        """Run `claude -p <prompt> --output-format json [--json-schema <schema>]`."""
         cmd = [
             "claude",
             "-p",
             request.prompt,
             "--output-format",
             "json",
-            "--json-schema",
-            schema_json,
         ]
+        if request.schema_path is not None:
+            schema_json = request.schema_path.read_text(encoding="utf-8")
+            cmd.extend(["--json-schema", schema_json])
         if request.model:
             cmd.extend(["--model", request.model])
         if request.resume_conv_id:
