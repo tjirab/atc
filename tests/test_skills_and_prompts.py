@@ -166,6 +166,22 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     )
     assert "Commit and push to the existing PR branch" in fix_conflict_manual
 
+    fix_review_mentioning_conflict = build_fix_prompt(
+        22,
+        1,
+        "Review feedback about merge conflict detection in prompts.py",
+        ["Anchor the check"],
+        worktree_dir=tmp_path,
+        branch="fix/pr-conflict",
+        auto_git=True,
+    )
+    assert "Automated review round 1 for PR #22 returned REQUEST_CHANGES." in (
+        fix_review_mentioning_conflict
+    )
+    assert "merge conflicts that block remote CI" not in fix_review_mentioning_conflict
+    assert "rather than rebasing" not in fix_review_mentioning_conflict
+    assert "Do NOT run `git commit` or `git push`" in fix_review_mentioning_conflict
+
     worker_guided = build_worker_prompt(
         7,
         work_item=item,

@@ -133,6 +133,28 @@ def test_extract_error_highlights_filters_noise_and_surfaces_root_causes() -> No
             "Unexpected condition occurred",
             "unknown",
         ),
+        (
+            "needs_human",
+            "Automated checks failed on PR #22 after 3 rounds.\n"
+            "FAILED test_merge_conflict - PR #556 has merge conflicts",
+            "checks_failed",
+        ),
+        (
+            "needs_human",
+            "Automated review did not approve PR #22 after 3 rounds.\n"
+            "**Summary**: False-positive merge conflict matching",
+            "review_rounds_exhausted",
+        ),
+        (
+            "needs_human",
+            "CI checks failed on PR #22 (1 check(s) failed: test).\nFAILED test_merge_conflict",
+            "ci_checks_failed",
+        ),
+        (
+            "needs_human",
+            "Worker reported blocked during fix round 1: unsure about merge conflict fixture",
+            "worker_blocked",
+        ),
     ],
 )
 def test_analyze_escalation_classification_and_ctas(

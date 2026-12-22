@@ -242,9 +242,12 @@ def build_fix_prompt(
     pr_num = int(review_id or 0)
     guidance_text = human_guidance.strip()
     guidance_block = f"## Human Guidance\n{guidance_text}\n\n" if guidance_text else ""
-    is_merge_conflict = pr_num > 0 and "merge conflict" in review_summary.lower()
+    summary_lower = review_summary.strip().lower()
+    is_merge_conflict = pr_num > 0 and summary_lower.startswith(
+        f"pr #{pr_num} has merge conflicts"
+    )
 
-    if pr_num > 0 and review_summary.lower().startswith("ci checks failed"):
+    if pr_num > 0 and summary_lower.startswith("ci checks failed"):
         header = f"Remote CI checks failed on PR #{review_id} (round {round_num})."
         env_hint = (
             "Hint: If tests passed locally but failed in CI, check CI matrix differences "

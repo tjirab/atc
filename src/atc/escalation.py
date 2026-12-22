@@ -11,6 +11,7 @@ from atc.workflow import _tail
 _DIVIDER_RE = re.compile(r"^[=\-_~*]{3,}$")
 _PYTEST_DOTS_RE = re.compile(r"^[.FEssxX]+(?:\s+\[\s*\d+%\])?$")
 _VIRTUAL_ENV_WARN_RE = re.compile(r"^warning:\s*`?VIRTUAL_ENV=", re.IGNORECASE)
+_PR_MERGE_CONFLICT_RE = re.compile(r"^pr #\d+ has merge conflicts\b")
 
 _TIER1_RE = re.compile(
     r"(?:^|\b)(?:ModuleNotFoundError|ImportError|SyntaxError|AssertionError|TypeError|RuntimeError):|^E\s{2,}\S"
@@ -115,6 +116,7 @@ def extract_error_highlights(text: str, *, max_lines: int = 8) -> list[str]:
 def _classify_escalation(status: str, err_lower: str) -> str:
     if status == "cancelled":
         return "cancelled"
+    first_line = err_lower.splitlines()[0].strip() if err_lower else ""
     if "git push failed" in err_lower:
         if any(sig in err_lower for sig in _PUSH_REMOTE_SIGNALS):
             return "git_push_failed"
@@ -125,7 +127,7 @@ def _classify_escalation(status: str, err_lower: str) -> str:
         return "git_commit_failed"
     if "no commits ahead" in err_lower:
         return "no_changes"
-    if "merge conflict" in err_lower:
+    if _PR_MERGE_CONFLICT_RE.match(first_line):
         return "pr_merge_conflict"
     if "ci checks failed" in err_lower:
         return "ci_checks_failed"
