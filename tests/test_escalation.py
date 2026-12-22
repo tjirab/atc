@@ -80,6 +80,11 @@ def test_extract_error_highlights_filters_noise_and_surfaces_root_causes() -> No
         ),
         (
             "needs_human",
+            "PR #556 has merge conflicts with `main` (CI checks cannot run until resolved).",
+            "pr_merge_conflict",
+        ),
+        (
+            "needs_human",
             "CI checks timed out on PR #9: CI checks timed out after 600s",
             "ci_checks_timeout",
         ),
@@ -128,6 +133,28 @@ def test_extract_error_highlights_filters_noise_and_surfaces_root_causes() -> No
             "Unexpected condition occurred",
             "unknown",
         ),
+        (
+            "needs_human",
+            "Automated checks failed on PR #22 after 3 rounds.\n"
+            "FAILED test_merge_conflict - PR #556 has merge conflicts",
+            "checks_failed",
+        ),
+        (
+            "needs_human",
+            "Automated review did not approve PR #22 after 3 rounds.\n"
+            "**Summary**: False-positive merge conflict matching",
+            "review_rounds_exhausted",
+        ),
+        (
+            "needs_human",
+            "CI checks failed on PR #22 (1 check(s) failed: test).\nFAILED test_merge_conflict",
+            "ci_checks_failed",
+        ),
+        (
+            "needs_human",
+            "Worker reported blocked during fix round 1: unsure about merge conflict fixture",
+            "worker_blocked",
+        ),
     ],
 )
 def test_analyze_escalation_classification_and_ctas(
@@ -164,6 +191,9 @@ def test_analyze_escalation_classification_and_ctas(
     cmds = [a["command"] for a in diag["actions"] if a["kind"] == "command"]
     assert "agy --resume conv-1234" in cmds
     assert f"cd {wt}" in cmds
+    if expected_code == "pr_merge_conflict":
+        wt_action = next(a for a in diag["actions"] if a["label"] == "Open task worktree locally")
+        assert "without rebasing" in wt_action["description"]
 
 
 def test_analyze_escalation_returns_none_for_active_or_approved() -> None:

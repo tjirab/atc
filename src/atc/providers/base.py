@@ -43,6 +43,8 @@ class CICheckResult:
     checks: list[CICheckItem] = field(default_factory=list)
     summary: str = ""
     failed_logs: str = ""
+    merge_conflict: bool = False
+    base_branch: str = ""
 
 
 @runtime_checkable

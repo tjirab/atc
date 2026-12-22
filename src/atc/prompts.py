@@ -242,13 +242,27 @@ def build_fix_prompt(
     pr_num = int(review_id or 0)
     guidance_text = human_guidance.strip()
     guidance_block = f"## Human Guidance\n{guidance_text}\n\n" if guidance_text else ""
+    summary_lower = review_summary.strip().lower()
+    is_merge_conflict = pr_num > 0 and summary_lower.startswith(
+        f"pr #{pr_num} has merge conflicts"
+    )
 
-    if pr_num > 0 and review_summary.lower().startswith("ci checks failed"):
+    if pr_num > 0 and summary_lower.startswith("ci checks failed"):
         header = f"Remote CI checks failed on PR #{review_id} (round {round_num})."
         env_hint = (
             "Hint: If tests passed locally but failed in CI, check CI matrix differences "
             "(e.g. Python/Node version behavior, OS differences, strict typecheck/docs/build "
             "steps) shown in the CI logs above.\n\n"
+        )
+    elif is_merge_conflict:
+        header = (
+            f"PR #{review_id} has merge conflicts that block remote CI and merging "
+            f"(round {round_num})."
+        )
+        env_hint = (
+            "Hint: Resolve conflicts by fetching and merging the updated base branch "
+            "(`git fetch origin <base> && git merge origin/<base>`) rather than rebasing, "
+            "so pushing stays fast-forward without rewriting pushed history.\n\n"
         )
     elif pr_num > 0 and guidance_text and not blocking_issues:
         header = f"Human follow-up request on PR #{review_id} (round {round_num})."
@@ -281,6 +295,13 @@ def build_fix_prompt(
     summary_line = f"Review summary: {review_summary}\n\n" if include_summary else ""
 
     if auto_git and worktree_dir is not None:
+        git_step = (
+            "2. Do NOT run `git rebase` or `git push` — completing a merge commit locally "
+            "is fine, and `atc` will commit any remaining changes and push automatically.\n"
+            if is_merge_conflict
+            else "2. Do NOT run `git commit` or `git push` — `atc` will commit and push "
+            "automatically.\n"
+        )
         return (
             f"{header}\n\n"
             f"{summary_line}"
@@ -290,8 +311,7 @@ def build_fix_prompt(
             f"{env_hint}"
             "After fixing:\n"
             "1. Re-run the repository's lint, tests, and diff-coverage checks until all pass.\n"
-            "2. Do NOT run `git commit` or `git push` — `atc` will commit and push "
-            "automatically.\n"
+            f"{git_step}"
             "3. Return the updated JSON summary with `status` (\"done\" or \"blocked\"), "
             "`pr_number`, `pr_url`, `branch`, `worktree_dir`, `summary`, and optional "
             "`commit_message`.\n"

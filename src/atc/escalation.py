@@ -11,6 +11,7 @@ from atc.workflow import _tail
 _DIVIDER_RE = re.compile(r"^[=\-_~*]{3,}$")
 _PYTEST_DOTS_RE = re.compile(r"^[.FEssxX]+(?:\s+\[\s*\d+%\])?$")
 _VIRTUAL_ENV_WARN_RE = re.compile(r"^warning:\s*`?VIRTUAL_ENV=", re.IGNORECASE)
+_PR_MERGE_CONFLICT_RE = re.compile(r"^pr #\d+ has merge conflicts\b")
 
 _TIER1_RE = re.compile(
     r"(?:^|\b)(?:ModuleNotFoundError|ImportError|SyntaxError|AssertionError|TypeError|RuntimeError):|^E\s{2,}\S"
@@ -115,6 +116,7 @@ def extract_error_highlights(text: str, *, max_lines: int = 8) -> list[str]:
 def _classify_escalation(status: str, err_lower: str) -> str:
     if status == "cancelled":
         return "cancelled"
+    first_line = err_lower.splitlines()[0].strip() if err_lower else ""
     if "git push failed" in err_lower:
         if any(sig in err_lower for sig in _PUSH_REMOTE_SIGNALS):
             return "git_push_failed"
@@ -125,6 +127,8 @@ def _classify_escalation(status: str, err_lower: str) -> str:
         return "git_commit_failed"
     if "no commits ahead" in err_lower:
         return "no_changes"
+    if _PR_MERGE_CONFLICT_RE.match(first_line):
+        return "pr_merge_conflict"
     if "ci checks failed" in err_lower:
         return "ci_checks_failed"
     if "ci checks timed out" in err_lower or "ci checks could not be verified" in err_lower:
@@ -192,6 +196,12 @@ def _build_title_and_why(
             f"Remote CI checks{pr_note} failed even though automated code review approved the "
             f"diff, and the {round_num}/{max_rounds} round budget is exhausted. Inspect the CI "
             "logs below or provide guidance to retry.",
+        ),
+        "pr_merge_conflict": (
+            "Pull request has merge conflicts",
+            f"PR #{pr_number or '?'} has merge conflicts with its base branch, which prevents "
+            "remote CI workflows from running and blocks merging. Merge the latest base branch "
+            f"into `{branch or 'the PR branch'}`, resolve conflicts, and retry.",
         ),
         "ci_checks_timeout": (
             "Remote CI checks timed out or could not be verified",
@@ -305,6 +315,11 @@ def _build_actions(code: str, task: dict[str, Any]) -> list[dict[str, str]]:
             wt_desc = (
                 f"Inspect git remote/auth state on branch `{branch or 'feature'}` and push "
                 "manually, or fix credentials and click Retry."
+            )
+        elif code == "pr_merge_conflict":
+            wt_desc = (
+                f"Fetch and merge the latest base branch into `{branch or 'feature'}` to resolve "
+                "conflicts (without rebasing), or click Retry."
             )
         else:
             wt_desc = (

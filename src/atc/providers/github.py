@@ -215,7 +215,7 @@ class GitHubTaskProvider:
             "view",
             str(review_id),
             "--json",
-            "number,title,body,headRefName,baseRefName,files,url",
+            "number,title,body,headRefName,baseRefName,files,url,mergeable,mergeStateStatus",
             cwd=workspace,
         )
         meta = json.loads(meta_raw or "{}")
@@ -241,6 +241,8 @@ class GitHubTaskProvider:
             "url": str(meta.get("url") or ""),
             "files": files,
             "diff": diff,
+            "mergeable": str(meta.get("mergeable") or "").strip().upper(),
+            "merge_state_status": str(meta.get("mergeStateStatus") or "").strip().upper(),
         }
 
     async def create_followup_item(
@@ -350,7 +352,7 @@ class GitHubTaskProvider:
             "view",
             str(review_id),
             "--json",
-            "statusCheckRollup,headRefOid",
+            "statusCheckRollup,headRefOid,mergeable,mergeStateStatus,baseRefName",
             cwd=workspace,
         )
         try:
@@ -359,10 +361,14 @@ class GitHubTaskProvider:
             raise TaskProviderError(f"Invalid JSON from gh pr view: {exc}") from exc
 
         head_oid = str(data.get("headRefOid") or "").strip()
+        mergeable = str(data.get("mergeable") or "").strip().upper()
+        merge_state = str(data.get("mergeStateStatus") or "").strip().upper()
+        base_ref = str(data.get("baseRefName") or "main").strip() or "main"
         if expected_sha and head_oid and head_oid != expected_sha:
             return CICheckResult(
                 status="pending",
                 summary=f"Waiting for PR head {head_oid[:8]} to sync to {expected_sha[:8]}",
+                base_branch=base_ref,
             )
 
         rollup = data.get("statusCheckRollup") or []
@@ -411,8 +417,39 @@ class GitHubTaskProvider:
                     )
                 )
 
+        if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+            conflict_item = CICheckItem(
+                name=f"Merge conflict with {base_ref}",
+                status="fail",
+                workflow="GitHub",
+                conclusion="CONFLICTING",
+            )
+            return CICheckResult(
+                status="failed",
+                checks=[conflict_item, *checks],
+                summary=(
+                    f"PR has merge conflicts with `{base_ref}` "
+                    "(CI checks cannot run until resolved)"
+                ),
+                merge_conflict=True,
+                base_branch=base_ref,
+            )
+
+        if expected_sha and mergeable == "UNKNOWN":
+            return CICheckResult(
+                status="pending",
+                checks=checks,
+                summary="Waiting for GitHub to compute PR mergeability",
+                base_branch=base_ref,
+            )
+
         if not checks:
-            return CICheckResult(status="none", checks=[], summary="No CI checks reported")
+            return CICheckResult(
+                status="none",
+                checks=[],
+                summary="No CI checks reported",
+                base_branch=base_ref,
+            )
 
         pending = [c for c in checks if c.status == "pending"]
         failed = [c for c in checks if c.status == "fail"]
@@ -458,6 +495,7 @@ class GitHubTaskProvider:
             checks=checks,
             summary=summary,
             failed_logs=failed_logs,
+            base_branch=base_ref,
         )
 
     async def update_review(

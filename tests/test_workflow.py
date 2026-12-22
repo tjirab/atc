@@ -611,3 +611,78 @@ async def test_run_cmd_strips_foreign_virtual_env_and_push_error_stages(
         )
         is False
     )
+
+
+async def test_commit_and_push_after_merge_conflict_resolution(tmp_path: Path) -> None:
+    repo, remote = _init_repo_with_remote(tmp_path / "merge-repo")
+
+    # Create feature branch off initial commit and push it
+    wt = await provision_worktree(
+        repo, "feat/556-merge-test", base_dir=tmp_path / "wt-merge", sync_deps=False
+    )
+    _git(wt.worktree_dir, "config", "user.email", "dev@example.com")
+    _git(wt.worktree_dir, "config", "user.name", "Dev")
+    (wt.worktree_dir / "shared.txt").write_text("feature line\n", encoding="utf-8")
+    res_init = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/556-merge-test",
+        default_branch="main",
+        commit_message="feat: feature change",
+        push=True,
+    )
+    assert res_init.pushed is True
+
+    # Advance main with a conflicting edit on shared.txt and push to origin/main
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+    (repo / "shared.txt").write_text("main line\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "chore: advance main")
+    _git(repo, "push", "origin", "main")
+
+    # (a) Merge origin/main leaving resolved state uncommitted (MERGE_HEAD present)
+    _git(wt.worktree_dir, "fetch", "origin", "main")
+    merge_proc = subprocess.run(
+        ["git", "-C", str(wt.worktree_dir), "merge", "origin/main"],
+        capture_output=True,
+        text=True,
+    )
+    assert merge_proc.returncode != 0
+    (wt.worktree_dir / "shared.txt").write_text("merged line\n", encoding="utf-8")
+    _git(wt.worktree_dir, "add", "shared.txt")
+
+    res_a = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/556-merge-test",
+        default_branch="main",
+        commit_message="fix: resolve merge conflict",
+        push=True,
+    )
+    assert res_a.error == ""
+    assert res_a.committed is True
+    assert res_a.pushed is True
+    assert res_a.has_changes_ahead is True
+
+    # (b) Advance main again cleanly and commit merge locally before commit_and_push_worktree
+    (repo / "other.txt").write_text("another main file\n", encoding="utf-8")
+    _git(repo, "add", "other.txt")
+    _git(repo, "commit", "-m", "chore: another main change")
+    _git(repo, "push", "origin", "main")
+
+    _git(wt.worktree_dir, "fetch", "origin", "main")
+    _git(wt.worktree_dir, "merge", "--no-edit", "origin/main")
+
+    res_b = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/556-merge-test",
+        default_branch="main",
+        commit_message="fix: merge origin/main",
+        push=True,
+    )
+    assert res_b.error == ""
+    assert res_b.committed is False
+    assert res_b.pushed is True
+    assert res_b.has_changes_ahead is True
+    assert _git(wt.worktree_dir, "rev-parse", "HEAD") == _git(
+        wt.worktree_dir, "rev-parse", "origin/feat/556-merge-test"
+    )
