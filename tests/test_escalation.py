@@ -80,6 +80,11 @@ def test_extract_error_highlights_filters_noise_and_surfaces_root_causes() -> No
         ),
         (
             "needs_human",
+            "PR #556 has merge conflicts with `main` (CI checks cannot run until resolved).",
+            "pr_merge_conflict",
+        ),
+        (
+            "needs_human",
             "CI checks timed out on PR #9: CI checks timed out after 600s",
             "ci_checks_timeout",
         ),
@@ -164,6 +169,9 @@ def test_analyze_escalation_classification_and_ctas(
     cmds = [a["command"] for a in diag["actions"] if a["kind"] == "command"]
     assert "agy --resume conv-1234" in cmds
     assert f"cd {wt}" in cmds
+    if expected_code == "pr_merge_conflict":
+        wt_action = next(a for a in diag["actions"] if a["label"] == "Open task worktree locally")
+        assert "without rebasing" in wt_action["description"]
 
 
 def test_analyze_escalation_returns_none_for_active_or_approved() -> None:

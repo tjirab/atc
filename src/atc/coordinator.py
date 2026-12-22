@@ -62,12 +62,43 @@ def _utc_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _format_ci_blocking_issues(ci_res: CICheckResult) -> list[str]:
+def _merge_conflict_blocking_issue(pr_number: int, base_branch: str) -> str:
+    """Build actionable instructions to resolve PR merge conflicts without rebasing."""
+    base = base_branch.strip() or "main"
+    pr_ref = f"PR #{pr_number}" if pr_number > 0 else "This PR"
+    return (
+        f"{pr_ref} has merge conflicts with `{base}` so remote CI workflows cannot run. "
+        f"Run `git fetch origin {base} && git merge origin/{base}` inside the worktree, "
+        "resolve all conflicts cleanly (do NOT rebase or rewrite pushed history), "
+        "and verify repository checks pass."
+    )
+
+
+def _format_ci_failure_summary(pr_number: int, ci_res: CICheckResult) -> str:
+    """Format a concise summary for failed CI checks or merge conflicts."""
+    if ci_res.merge_conflict:
+        base = ci_res.base_branch or "main"
+        return (
+            f"PR #{pr_number} has merge conflicts with `{base}` "
+            "(CI checks cannot run until resolved)."
+        )
+    return f"CI checks failed on PR #{pr_number} ({ci_res.summary})."
+
+
+def _format_ci_blocking_issues(
+    ci_res: CICheckResult, *, pr_number: int = 0
+) -> list[str]:
     """Build actionable blocking issue entries from a failed CICheckResult."""
-    failed = [c for c in ci_res.checks if c.status == "fail"]
+    items: list[str] = []
+    if ci_res.merge_conflict:
+        items.append(_merge_conflict_blocking_issue(pr_number, ci_res.base_branch or "main"))
+    failed = [
+        c
+        for c in ci_res.checks
+        if c.status == "fail" and not (ci_res.merge_conflict and c.conclusion == "CONFLICTING")
+    ]
     cancelled = [c for c in ci_res.checks if c.status == "cancelled"]
     targets = failed if failed else cancelled
-    items: list[str] = []
     for chk in targets:
         prefix = f"{chk.workflow}: " if chk.workflow else ""
         conclusion = chk.conclusion or chk.status
@@ -594,6 +625,30 @@ class Coordinator:
             step_first_seen=step_first_seen,
             on_text_delta=on_text_delta,
         )
+        failed_steps: list[str] = []
+
+        async def wrapped_on_event(ev: dict[str, Any]) -> None:
+            if ev.get("event") == "step_update":
+                step = ev.get("step_update") or {}
+                state = str(step.get("state") or "")
+                if state in ("ERROR", "FAILED", "CANCELLED"):
+                    step_idx = int(step.get("step_index") or 0)
+                    tool = str(
+                        step.get("tool_name")
+                        or step.get("tool")
+                        or step.get("step_type")
+                        or "step"
+                    )
+                    label = _extract_step_label(step)
+                    err_text = str(step.get("error") or "").strip()
+                    detail = f"step {step_idx} {tool} [{state}]"
+                    if label and label != tool:
+                        detail += f": {label[:100]}"
+                    if err_text:
+                        detail += f" — {err_text[:160]}"
+                    failed_steps.append(detail)
+            await on_event(ev)
+
         prompt = build_followup_prompt(task, message, workdir=workdir)
         add_dirs = [repo_path] if (workdir != repo_path and is_git_repo(repo_path)) else []
         req = AgentTurnRequest(
@@ -610,17 +665,30 @@ class Coordinator:
         )
 
         try:
-            self._active_turn_task = asyncio.create_task(agent.run_turn(req, on_event=on_event))
+            self._active_turn_task = asyncio.create_task(
+                agent.run_turn(req, on_event=wrapped_on_event)
+            )
             result = await self._active_turn_task
             if result.conversation_id:
                 self.db.update_task(task_id, worker_conv_id=result.conversation_id)
-            reply = (
-                result.response_text.strip()
-                or "".join(streamed_chunks).strip()
-                or result.error.strip()
-                or "(no response text returned)"
-            )
-            turn_status = "success" if result.status == "SUCCESS" else "error"
+            raw_reply = result.response_text.strip() or "".join(streamed_chunks).strip()
+            turn_error = result.error.strip()
+            if result.status == "SUCCESS" and raw_reply:
+                turn_status = "success"
+                reply = raw_reply
+                turn_error = ""
+            else:
+                turn_status = "error"
+                if not turn_error:
+                    if failed_steps:
+                        turn_error = (
+                            f"Follow-up turn ended without a response after failed "
+                            f"{failed_steps[-1]} (e.g. tool error or non-interactive "
+                            "permission denial)."
+                        )
+                    else:
+                        turn_error = "Follow-up turn returned no response text."
+                reply = raw_reply or turn_error
             self.db.finish_turn(
                 turn_id,
                 status=turn_status,
@@ -633,7 +701,7 @@ class Coordinator:
                 total_tokens=result.usage.total_tokens,
                 num_turns=result.num_turns,
                 duration_seconds=result.duration_seconds,
-                error_message=result.error,
+                error_message=turn_error,
             )
             msg_role = "assistant" if turn_status == "success" else "system"
             saved_msg = self.db.add_task_message(
@@ -650,7 +718,7 @@ class Coordinator:
                     "turn_id": turn_id,
                     "status": turn_status,
                     "message": saved_msg,
-                    "error": result.error,
+                    "error": turn_error,
                 },
             )
             self._record_log(
@@ -866,6 +934,8 @@ class Coordinator:
             "status": ci_res.status,
             "summary": ci_res.summary,
             "failed_logs": ci_res.failed_logs,
+            "merge_conflict": ci_res.merge_conflict,
+            "base_branch": ci_res.base_branch,
             "checks": [
                 {
                     "name": c.name,
@@ -896,16 +966,20 @@ class Coordinator:
                     f"Task #{task_id} has no local worktree directory for CI self-heal"
                 )
 
-            ci_summary = f"CI checks failed on PR #{pr_number} ({ci_res.summary})."
-            ci_blocking = _format_ci_blocking_issues(ci_res)
+            ci_summary = _format_ci_failure_summary(pr_number, ci_res)
+            ci_blocking = _format_ci_blocking_issues(ci_res, pr_number=pr_number)
+            sys_msg = (
+                f"CI check detected merge conflicts on PR #{pr_number}: {ci_res.summary}. "
+                "Triggering conflict-resolution fix."
+                if ci_res.merge_conflict
+                else f"CI check detected failures on PR #{pr_number}: {ci_res.summary}. "
+                "Triggering self-heal fix."
+            )
             self.db.add_task_message(
                 task_id,
                 role="system",
                 mode="ci_check",
-                content=(
-                    f"CI check detected failures on PR #{pr_number}: {ci_res.summary}. "
-                    "Triggering self-heal fix."
-                ),
+                content=sys_msg,
             )
             max_rounds = int(task["max_rounds"] or 3)
             cur_round = int(task["round"] or 1)
@@ -1839,6 +1913,42 @@ class Coordinator:
             with contextlib.suppress(TaskProviderError):
                 pr_context = await get_ctx(repo_path, str(pr_number))
 
+        if pr_context and (
+            pr_context.get("mergeable") == "CONFLICTING"
+            or pr_context.get("merge_state_status") == "DIRTY"
+        ):
+            base_branch = str(pr_context.get("base_branch") or "main").strip() or "main"
+            conflict_summary = (
+                f"PR #{pr_number} has merge conflicts with `{base_branch}` "
+                "(CI checks cannot run until resolved)."
+            )
+            conflict_blocking = [_merge_conflict_blocking_issue(pr_number, base_branch)]
+            self._record_log(conflict_summary, task_id=task_id)
+            if round_num >= max_rounds:
+                await self._escalate_needs_human(
+                    task,
+                    repo,
+                    issue_num,
+                    pr_number,
+                    f"{conflict_summary}\n\n- {conflict_blocking[0]}",
+                    status="needs_human",
+                    extra_fields={
+                        "last_verdict": "REQUEST_CHANGES",
+                        "last_summary": conflict_summary,
+                        "blocking_issues": conflict_blocking,
+                    },
+                )
+                return True
+            self.db.update_task(
+                task_id,
+                status="fixing",
+                phase="fix",
+                last_verdict="REQUEST_CHANGES",
+                last_summary=conflict_summary,
+                blocking_issues=conflict_blocking,
+            )
+            return False
+
         update_review = getattr(provider, "update_review", None)
         if check_res is not None and pr_context and callable(update_review):
             existing_body = str(pr_context.get("body") or "")
@@ -1945,8 +2055,8 @@ class Coordinator:
             )
             if ci_res is not None:
                 if ci_res.status == "failed":
-                    ci_summary = f"CI checks failed on PR #{pr_number} ({ci_res.summary})."
-                    ci_blocking = _format_ci_blocking_issues(ci_res)
+                    ci_summary = _format_ci_failure_summary(pr_number, ci_res)
+                    ci_blocking = _format_ci_blocking_issues(ci_res, pr_number=pr_number)
                     self._record_log(ci_summary, task_id=task_id)
                     if round_num >= max_rounds:
                         bullets = "\n".join(f"- {item}" for item in ci_blocking)

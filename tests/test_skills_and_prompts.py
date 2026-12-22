@@ -139,6 +139,33 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     assert "Remote CI checks failed on PR #8 (round 1)." in fix_ci
     assert "CI matrix differences" in fix_ci
 
+    fix_conflict_auto = build_fix_prompt(
+        556,
+        2,
+        "PR #556 has merge conflicts with `main` (CI checks cannot run until resolved).",
+        ["PR #556 has merge conflicts with `main` so remote CI workflows cannot run."],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+    )
+    assert "PR #556 has merge conflicts that block remote CI and merging (round 2)." in (
+        fix_conflict_auto
+    )
+    assert "rather than rebasing" in fix_conflict_auto
+    assert "Do NOT run `git rebase` or `git push`" in fix_conflict_auto
+
+    fix_conflict_manual = build_fix_prompt(
+        556,
+        2,
+        "PR #556 has merge conflicts with `main` (CI checks cannot run until resolved).",
+        ["PR #556 has merge conflicts with `main` so remote CI workflows cannot run."],
+        auto_git=False,
+    )
+    assert "PR #556 has merge conflicts that block remote CI and merging (round 2)." in (
+        fix_conflict_manual
+    )
+    assert "Commit and push to the existing PR branch" in fix_conflict_manual
+
     worker_guided = build_worker_prompt(
         7,
         work_item=item,

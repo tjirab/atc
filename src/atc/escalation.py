@@ -125,6 +125,8 @@ def _classify_escalation(status: str, err_lower: str) -> str:
         return "git_commit_failed"
     if "no commits ahead" in err_lower:
         return "no_changes"
+    if "merge conflict" in err_lower:
+        return "pr_merge_conflict"
     if "ci checks failed" in err_lower:
         return "ci_checks_failed"
     if "ci checks timed out" in err_lower or "ci checks could not be verified" in err_lower:
@@ -192,6 +194,12 @@ def _build_title_and_why(
             f"Remote CI checks{pr_note} failed even though automated code review approved the "
             f"diff, and the {round_num}/{max_rounds} round budget is exhausted. Inspect the CI "
             "logs below or provide guidance to retry.",
+        ),
+        "pr_merge_conflict": (
+            "Pull request has merge conflicts",
+            f"PR #{pr_number or '?'} has merge conflicts with its base branch, which prevents "
+            "remote CI workflows from running and blocks merging. Merge the latest base branch "
+            f"into `{branch or 'the PR branch'}`, resolve conflicts, and retry.",
         ),
         "ci_checks_timeout": (
             "Remote CI checks timed out or could not be verified",
@@ -305,6 +313,11 @@ def _build_actions(code: str, task: dict[str, Any]) -> list[dict[str, str]]:
             wt_desc = (
                 f"Inspect git remote/auth state on branch `{branch or 'feature'}` and push "
                 "manually, or fix credentials and click Retry."
+            )
+        elif code == "pr_merge_conflict":
+            wt_desc = (
+                f"Fetch and merge the latest base branch into `{branch or 'feature'}` to resolve "
+                "conflicts (without rebasing), or click Retry."
             )
         else:
             wt_desc = (

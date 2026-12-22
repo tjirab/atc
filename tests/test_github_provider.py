@@ -105,6 +105,8 @@ async def test_github_provider_extended_methods(
     ctx = await provider.get_review_context(tmp_path, "14", max_diff_chars=30)
     assert ctx["number"] == 14
     assert ctx["files"] == ["src/atc/web.py"]
+    assert ctx["mergeable"] == ""
+    assert ctx["merge_state_status"] == ""
     assert "diff truncated at 30 chars" in ctx["diff"]
 
     # Followup issue strips excluded labels
@@ -273,6 +275,49 @@ async def test_github_provider_get_review_checks(
                         ],
                     }
                 )
+            if mode == "conflicting_with_rtd":
+                return json.dumps(
+                    {
+                        "headRefOid": "abc12345",
+                        "baseRefName": "main",
+                        "mergeable": "CONFLICTING",
+                        "mergeStateStatus": "DIRTY",
+                        "statusCheckRollup": [
+                            {
+                                "__typename": "StatusContext",
+                                "context": "docs/readthedocs.org:tff",
+                                "state": "SUCCESS",
+                                "targetUrl": "https://rtd.example/556",
+                            }
+                        ],
+                    }
+                )
+            if mode == "dirty_only":
+                return json.dumps(
+                    {
+                        "headRefOid": "abc12345",
+                        "baseRefName": "develop",
+                        "mergeable": "",
+                        "mergeStateStatus": "DIRTY",
+                        "statusCheckRollup": [],
+                    }
+                )
+            if mode == "unknown_mergeable":
+                return json.dumps(
+                    {
+                        "headRefOid": "abc12345",
+                        "baseRefName": "main",
+                        "mergeable": "UNKNOWN",
+                        "mergeStateStatus": "UNKNOWN",
+                        "statusCheckRollup": [
+                            {
+                                "__typename": "StatusContext",
+                                "context": "docs/readthedocs.org:tff",
+                                "state": "SUCCESS",
+                            }
+                        ],
+                    }
+                )
         if args[:2] == ("gh", "api"):
             if "203" in args[2]:
                 raise TaskProviderError("api unavailable")
@@ -332,6 +377,35 @@ async def test_github_provider_get_review_checks(
     mode = "bad_json"
     with pytest.raises(TaskProviderError, match="Invalid JSON"):
         await provider.get_review_checks(tmp_path, "556")
+
+    # 9) Merge conflict overrides passing StatusContext (e.g. Read the Docs)
+    mode = "conflicting_with_rtd"
+    res_conflict = await provider.get_review_checks(tmp_path, "556", expected_sha="abc12345")
+    assert res_conflict.status == "failed"
+    assert res_conflict.merge_conflict is True
+    assert res_conflict.base_branch == "main"
+    assert "merge conflicts" in res_conflict.summary
+    assert res_conflict.checks[0].name == "Merge conflict with main"
+    assert res_conflict.checks[0].status == "fail"
+    assert res_conflict.checks[0].conclusion == "CONFLICTING"
+    assert res_conflict.checks[1].name == "docs/readthedocs.org:tff"
+    assert res_conflict.checks[1].status == "pass"
+
+    # 10) mergeStateStatus == DIRTY also triggers conflict even with empty rollup
+    mode = "dirty_only"
+    res_dirty = await provider.get_review_checks(tmp_path, "556")
+    assert res_dirty.status == "failed"
+    assert res_dirty.merge_conflict is True
+    assert res_dirty.base_branch == "develop"
+
+    # 11) UNKNOWN mergeable waits when expected_sha is set, falls through otherwise
+    mode = "unknown_mergeable"
+    res_unk_wait = await provider.get_review_checks(tmp_path, "556", expected_sha="abc12345")
+    assert res_unk_wait.status == "pending"
+    assert "mergeability" in res_unk_wait.summary
+
+    res_unk_nowait = await provider.get_review_checks(tmp_path, "556", expected_sha="")
+    assert res_unk_nowait.status == "passed"
 
 
 async def test_mark_review_ready_is_idempotent(

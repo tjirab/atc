@@ -2798,4 +2798,396 @@ async def test_run_loop_busy_guards_and_execution_stop_quota_edges(
     await coord2._execute_task(db.get_task(t_fix2["id"]))
 
 
+async def test_prereview_merge_conflict_routes_to_fix_and_escalates_on_exhaustion(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-conflict"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=2)
+
+    class ConflictReviewProvider(CICheckTaskProvider):
+        def __init__(self, ctx_sequence: list[dict], ci_sequence: list[CICheckResult]) -> None:
+            super().__init__(ci_sequence=ci_sequence)
+            self.ctx_sequence = list(ctx_sequence)
+
+        async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            if len(self.ctx_sequence) > 1:
+                return self.ctx_sequence.pop(0)
+            return self.ctx_sequence[0]
+
+    # 1) Round 1 sees CONFLICTING PR -> skips review turn, routes straight to fix,
+    #    then round 2 review + CI pass and PR is marked ready.
+    provider = ConflictReviewProvider(
+        ctx_sequence=[
+            {
+                "number": 556,
+                "title": "fix(bruin): symlink loop",
+                "body": "Closes #542",
+                "head_branch": "feat/542",
+                "base_branch": "main",
+                "files": ["manifest.py"],
+                "diff": "+pass",
+                "mergeable": "CONFLICTING",
+                "merge_state_status": "DIRTY",
+            },
+            {
+                "number": 556,
+                "title": "fix(bruin): symlink loop",
+                "body": "Closes #542",
+                "head_branch": "feat/542",
+                "base_branch": "main",
+                "files": ["manifest.py"],
+                "diff": "+pass",
+                "mergeable": "MERGEABLE",
+                "merge_state_status": "CLEAN",
+            },
+        ],
+        ci_sequence=[
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 checks passed",
+            )
+        ],
+    )
+    agy = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            # Fix turn (round 1)
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-556",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/o/r/pull/556",
+                    "branch": "feat/542",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Merged origin/main and resolved conflict",
+                },
+                response_text="",
+                usage=TokenUsage(20, 10, 0, 0, 30),
+                duration_seconds=0.2,
+                num_turns=1,
+            ),
+            # Review turn (round 2)
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-2",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "LGTM"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag, tp = make_registries([agy], provider)
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+
+    task = db.create_task(
+        repo["id"], 542, issue_title="Conflict fix", status="queued", phase="review"
+    )
+    db.update_task(
+        task["id"],
+        pr_number=556,
+        pr_url="https://github.com/o/r/pull/556",
+        branch="feat/542",
+        worktree_dir=str(wt_dir),
+        worker_conv_id="w-556",
+    )
+    await coord._execute_task(db.get_task(task["id"]))
+
+    after = db.get_task(task["id"])
+    assert after is not None
+    assert after["status"] == "approved"
+    assert provider.ready_reviews == ["556"]
+    # Review turn in round 1 was skipped; only fix (round 1) and review (round 2) ran
+    assert len(agy.requests) == 2
+    assert "merge conflicts that block remote CI" in agy.requests[0].prompt
+    assert "git merge origin/main" in agy.requests[0].prompt
+
+    # 2) Round >= max_rounds skips review turn and escalates needs_human
+    provider_ex = ConflictReviewProvider(
+        ctx_sequence=[
+            {
+                "number": 557,
+                "title": "fix: conflict",
+                "body": "Closes #543",
+                "head_branch": "feat/543",
+                "base_branch": "main",
+                "files": [],
+                "diff": "",
+                "mergeable": "CONFLICTING",
+                "merge_state_status": "DIRTY",
+            }
+        ],
+        ci_sequence=[],
+    )
+    agy_ex = FakeAgentProvider("agy", make_quota(), [])
+    ag_ex, tp_ex = make_registries([agy_ex], provider_ex)
+    coord_ex = Coordinator(db, agents=ag_ex, task_providers=tp_ex)
+    task_ex = db.create_task(
+        repo["id"],
+        543,
+        issue_title="Exhausted conflict",
+        status="queued",
+        phase="review",
+        round_num=2,
+        max_rounds=2,
+    )
+    db.update_task(
+        task_ex["id"],
+        pr_number=557,
+        pr_url="https://github.com/o/r/pull/557",
+        branch="feat/543",
+        worktree_dir=str(wt_dir),
+    )
+    await coord_ex._execute_task(db.get_task(task_ex["id"]))
+    after_ex = db.get_task(task_ex["id"])
+    assert after_ex is not None
+    assert after_ex["status"] == "needs_human"
+    assert "merge conflicts" in after_ex["error_message"]
+    assert len(agy_ex.requests) == 0
+
+
+async def test_ci_gate_and_check_ci_handle_merge_conflicts(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-ci-conflict"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=2)
+
+    conflict_ci = CICheckResult(
+        status="failed",
+        checks=[
+            CICheckItem(
+                "Merge conflict with main", "fail", workflow="GitHub", conclusion="CONFLICTING"
+            ),
+            CICheckItem("docs/readthedocs.org:tff", "pass", conclusion="SUCCESS"),
+        ],
+        summary="PR has merge conflicts with `main` (CI checks cannot run until resolved)",
+        merge_conflict=True,
+        base_branch="main",
+    )
+    passed_ci = CICheckResult(
+        status="passed",
+        checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+        summary="1/1 checks passed",
+        base_branch="main",
+    )
+
+    # 1) check_task_ci(auto_fix=True) propagates merge_conflict and triggers conflict-resolution fix
+    provider = CICheckTaskProvider(ci_sequence=[conflict_ci, passed_ci])
+    agy = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-1",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/o/r/pull/556",
+                    "branch": "feat/542",
+                    "worktree_dir": str(wt_dir),
+                    "summary": "Resolved conflict with origin/main",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-1",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag, tp = make_registries([agy], provider)
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+    task = db.create_task(
+        repo["id"],
+        542,
+        issue_title="CI conflict",
+        status="approved",
+        phase="done",
+        round_num=2,
+        max_rounds=2,
+    )
+    db.update_task(
+        task["id"],
+        pr_number=556,
+        pr_url="https://github.com/o/r/pull/556",
+        branch="feat/542",
+        worktree_dir=str(wt_dir),
+    )
+
+    res = await coord.check_task_ci(task["id"], auto_fix=True)
+    assert res["triggered_fix"] is True
+    assert res["ci"]["merge_conflict"] is True
+    assert res["ci"]["base_branch"] == "main"
+    assert coord._manual_task is not None
+    await coord._manual_task
+
+    done = db.get_task(task["id"])
+    assert done is not None
+    assert done["status"] == "approved"
+    assert "merge conflicts that block remote CI" in agy.requests[0].prompt
+    msgs = db.list_task_messages(task["id"])
+    assert any("Triggering conflict-resolution fix" in m["content"] for m in msgs)
+
+    # 2) _wait_for_ci_checks receiving merge_conflict when rounds are exhausted escalates
+    db.set_setting("runner_enabled", "true")
+    provider_ex = CICheckTaskProvider(ci_sequence=[conflict_ci])
+    agy_ex = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-ex",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag_ex, tp_ex = make_registries([agy_ex], provider_ex)
+    coord_ex = Coordinator(db, agents=ag_ex, task_providers=tp_ex)
+    task_ex = db.create_task(
+        repo["id"],
+        544,
+        issue_title="CI conflict exhausted",
+        status="queued",
+        phase="review",
+        round_num=2,
+        max_rounds=2,
+    )
+    db.update_task(
+        task_ex["id"],
+        pr_number=558,
+        pr_url="https://github.com/o/r/pull/558",
+        branch="feat/544",
+        worktree_dir=str(wt_dir),
+    )
+    await coord_ex._execute_task(db.get_task(task_ex["id"]))
+    done_ex = db.get_task(task_ex["id"])
+    assert done_ex is not None
+    assert done_ex["status"] == "needs_human"
+    assert "merge conflicts with `main`" in done_ex["error_message"]
+
+
+async def test_followup_chat_empty_response_surfaces_step_error_or_empty_failure(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-empty-chat"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+    task = db.create_task(
+        repo["id"], 542, issue_title="Empty chat failure", status="approved", phase="done"
+    )
+    db.update_task(task["id"], worker_conv_id="conv-17db", worktree_dir=str(wt_dir))
+
+    class SilentFailureAgent(FakeAgentProvider):
+        def __init__(self) -> None:
+            super().__init__("agy", make_quota(), [])
+            self.emit_failed_step = True
+
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            if on_event and self.emit_failed_step:
+                await on_event(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 98,
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "state": "ERROR",
+                            "error": "permission check failed for unsandboxed command",
+                            "tool_info": {
+                                "parameters": {"CommandLine": "/usr/local/bin/python3.13 -c ..."}
+                            },
+                        },
+                    }
+                )
+            return AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-17db",
+                structured_output=None,
+                response_text="",
+                usage=TokenUsage(10, 0, 0, 0, 10),
+                duration_seconds=0.1,
+                num_turns=1,
+            )
+
+    agent = SilentFailureAgent()
+    ag, tp = make_registries([agent], FakeTaskProvider())
+    coord = Coordinator(db, agents=ag, task_providers=tp)
+
+    # 1) Empty SUCCESS after a failed tool step records turn as error and surfaces failed step
+    queue = coord.bus.subscribe()
+    try:
+        await coord.followup_task(task["id"], "Inspect CI", reverify=False)
+        assert coord._manual_task is not None
+        await coord._manual_task
+
+        events: list[dict] = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+    finally:
+        coord.bus.unsubscribe(queue)
+
+    turns = db.list_turns(task["id"])
+    assert turns[-1]["status"] == "error"
+    assert "step 98 run_command [ERROR]" in turns[-1]["error_message"]
+    assert "permission check failed" in turns[-1]["error_message"]
+
+    msgs = db.list_task_messages(task["id"])
+    assert msgs[-1]["role"] == "system"
+    assert "step 98 run_command [ERROR]" in msgs[-1]["content"]
+
+    finished_ev = next(e for e in events if e["type"] == "followup_finished")
+    assert finished_ev["status"] == "error"
+    assert "step 98 run_command [ERROR]" in finished_ev["error"]
+
+    # 2) Empty SUCCESS with no failed steps still surfaces an explicit error
+    agent.emit_failed_step = False
+    await coord.followup_task(task["id"], "Try again", reverify=False)
+    assert coord._manual_task is not None
+    await coord._manual_task
+
+    turns2 = db.list_turns(task["id"])
+    assert turns2[-1]["status"] == "error"
+    assert turns2[-1]["error_message"] == "Follow-up turn returned no response text."
+    msgs2 = db.list_task_messages(task["id"])
+    assert msgs2[-1]["role"] == "system"
+    assert msgs2[-1]["content"] == "Follow-up turn returned no response text."
+
+
 
