@@ -75,7 +75,12 @@ def _utc_iso() -> str:
 
 def _extract_conflict_base_branch(summary: str) -> str:
     match = _CONFLICT_BASE_RE.search(summary or "")
-    return match.group(1).strip() if match else ""
+    if not match:
+        return ""
+    candidate = match.group(1).strip()
+    if not candidate or candidate.startswith("-") or any(ch.isspace() for ch in candidate):
+        return ""
+    return candidate
 
 
 def _guidance_requests_base_merge(guidance: str, base_branch: str) -> bool:
@@ -2525,11 +2530,7 @@ class Coordinator:
                 else await detect_default_branch(repo_path)
             )
             if merge_prep is not None and merge_prep.status == "conflicts":
-                fallback_title = (
-                    f"merge {merge_prep.base_branch} into {branch}"
-                    if branch
-                    else f"resolve merge conflicts on PR #{pr_number}"
-                )
+                fallback_title = f"merge {merge_prep.base_branch} into {branch}"
             elif pr_number <= 0:
                 fallback_title = str(task.get("issue_title") or f"Issue {issue_num}")
             else:

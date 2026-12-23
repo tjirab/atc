@@ -90,6 +90,12 @@ def test_extract_error_highlights_filters_noise_and_surfaces_root_causes() -> No
         ),
         (
             "needs_human",
+            "Failed to commit/push fix round 2: "
+            "Unresolved merge conflict markers remain in: manifest.py",
+            "pr_merge_conflict",
+        ),
+        (
+            "needs_human",
             "CI checks timed out on PR #9: CI checks timed out after 600s",
             "ci_checks_timeout",
         ),

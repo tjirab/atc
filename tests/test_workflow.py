@@ -866,3 +866,60 @@ async def test_prepare_base_merge_and_conflict_marker_guards(tmp_path: Path) -> 
     )
     assert fetch_err.status == "error"
     assert "git fetch origin main failed" in fetch_err.error
+
+    # 10) Invalid base_branch names are rejected before invoking git fetch/merge
+    for bad_base in ("--upload-pack=evil", "main bad", "bad..name"):
+        bad_res = await prepare_base_merge(
+            wt.worktree_dir, branch="feat/20-merge-prep", base_branch=bad_base
+        )
+        assert bad_res.status == "error"
+        assert "Invalid base branch name" in bad_res.error
+
+    # 11) Non-git directory fails git rev-parse HEAD cleanly
+    not_git = tmp_path / "not-a-git-repo"
+    not_git.mkdir()
+    nongit_res = await prepare_base_merge(not_git, branch="feat/x", base_branch="main")
+    assert nongit_res.status == "error"
+    assert "git rev-parse HEAD failed" in nongit_res.error
+
+    # 12) Local-only repo (no origin) cleanly merges refs/heads/<base> when base advances
+    _git(local_repo, "checkout", "trunk")
+    (local_repo / "trunk_only.txt").write_text("from trunk\n", encoding="utf-8")
+    _git(local_repo, "add", "trunk_only.txt")
+    _git(local_repo, "commit", "-m", "chore: advance trunk")
+    _git(local_repo, "checkout", "feat/local")
+    local_clean = await prepare_base_merge(
+        local_repo, branch="feat/local", base_branch="trunk"
+    )
+    assert local_clean.status == "merged_cleanly"
+    assert (local_repo / "trunk_only.txt").read_text(encoding="utf-8") == "from trunk\n"
+
+    # 13) Delete/modify conflict where unmerged file is deleted skips conflict-marker scan cleanly
+    _git(local_repo, "checkout", "trunk")
+    (local_repo / "delmod.txt").write_text("base\n", encoding="utf-8")
+    _git(local_repo, "add", "delmod.txt")
+    _git(local_repo, "commit", "-m", "chore: add delmod")
+    _git(local_repo, "checkout", "-b", "feat/delmod")
+    (local_repo / "delmod.txt").write_text("modified on feature\n", encoding="utf-8")
+    _git(local_repo, "add", "delmod.txt")
+    _git(local_repo, "commit", "-m", "feat: modify delmod")
+    _git(local_repo, "checkout", "trunk")
+    _git(local_repo, "rm", "delmod.txt")
+    _git(local_repo, "commit", "-m", "chore: delete delmod on trunk")
+    _git(local_repo, "checkout", "feat/delmod")
+
+    delmod_prep = await prepare_base_merge(
+        local_repo, branch="feat/delmod", base_branch="trunk"
+    )
+    assert delmod_prep.status == "conflicts"
+    assert delmod_prep.conflicted_files == ["delmod.txt"]
+    (local_repo / "delmod.txt").unlink()
+    delmod_cp = await commit_and_push_worktree(
+        local_repo,
+        branch="feat/delmod",
+        default_branch="trunk",
+        commit_message="fix: accept deletion of delmod.txt",
+        push=False,
+    )
+    assert delmod_cp.error == ""
+    assert delmod_cp.committed is True

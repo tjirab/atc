@@ -255,14 +255,7 @@ def build_fix_prompt(
         else (base_match.group(1).strip() if base_match else "main")
     )
 
-    if pr_num > 0 and summary_lower.startswith("ci checks failed"):
-        header = f"Remote CI checks failed on PR #{review_id} (round {round_num})."
-        env_hint = (
-            "Hint: If tests passed locally but failed in CI, check CI matrix differences "
-            "(e.g. Python/Node version behavior, OS differences, strict typecheck/docs/build "
-            "steps) shown in the CI logs above.\n\n"
-        )
-    elif merge_prep is not None and merge_prep.status == "conflicts":
+    if merge_prep is not None and merge_prep.status == "conflicts":
         header = (
             f"PR #{review_id} has merge conflicts that block remote CI and merging "
             f"(round {round_num})."
@@ -301,6 +294,13 @@ def build_fix_prompt(
             "date.\n"
             "- Do NOT run `git merge` or `git rebase`.\n"
             "- Apply any remaining guidance and verify the repository checks pass.\n\n"
+        )
+    elif pr_num > 0 and summary_lower.startswith("ci checks failed"):
+        header = f"Remote CI checks failed on PR #{review_id} (round {round_num})."
+        env_hint = (
+            "Hint: If tests passed locally but failed in CI, check CI matrix differences "
+            "(e.g. Python/Node version behavior, OS differences, strict typecheck/docs/build "
+            "steps) shown in the CI logs above.\n\n"
         )
     elif is_merge_conflict:
         header = (

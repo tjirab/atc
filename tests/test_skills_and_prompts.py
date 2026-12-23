@@ -238,6 +238,27 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     assert "PR #556 is already up to date with `origin/main` (round 1)." in fix_prepped_uptodate
     assert "Do NOT run `git merge` or `git rebase`." in fix_prepped_uptodate
 
+    fix_ci_stale_with_merge_prep = build_fix_prompt(
+        556,
+        1,
+        "CI checks failed on PR #556 (1 check(s) failed).",
+        ["CI check failed"],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+        human_guidance="Resolve the merge conflict",
+        merge_prep=MergePrepResult(
+            status="conflicts",
+            base_branch="main",
+            conflicted_files=["manifest.py"],
+        ),
+    )
+    assert "PR #556 has merge conflicts that block remote CI and merging (round 1)." in (
+        fix_ci_stale_with_merge_prep
+    )
+    assert "- `manifest.py`" in fix_ci_stale_with_merge_prep
+    assert "Remote CI checks failed" not in fix_ci_stale_with_merge_prep
+
     fix_review_mentioning_conflict = build_fix_prompt(
         22,
         1,

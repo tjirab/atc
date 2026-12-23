@@ -20,6 +20,7 @@ from atc.agents import (
 from atc.coordinator import (
     Coordinator,
     CoordinatorConflictError,
+    _extract_conflict_base_branch,
     _guidance_requests_base_merge,
 )
 from atc.db import Database
@@ -3207,6 +3208,14 @@ def test_guidance_requests_base_merge_cases() -> None:
     assert _guidance_requests_base_merge("Do not merge origin/main", "main") is False
     assert _guidance_requests_base_merge("Don't merge main", "main") is False
 
+    assert _extract_conflict_base_branch("PR #556 has merge conflicts with `develop`") == "develop"
+    assert (
+        _extract_conflict_base_branch("PR #556 has merge conflicts with `--upload-pack=evil`")
+        == ""
+    )
+    assert _extract_conflict_base_branch("PR #556 has merge conflicts with `main evil`") == ""
+    assert _extract_conflict_base_branch("Other summary") == ""
+
 
 async def test_auto_git_followup_and_prereview_merge_prep_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3482,14 +3491,14 @@ async def test_auto_git_followup_and_prereview_merge_prep_end_to_end(
         capture_output=True,
         text=True,
     )
-    checks_called = False
+    checks_calls = 0
 
-    async def fail_if_checks_called(*args, **kwargs):
-        nonlocal checks_called
-        checks_called = True
+    async def count_repo_checks(*args, **kwargs):
+        nonlocal checks_calls
+        checks_calls += 1
         return None
 
-    monkeypatch.setattr("atc.coordinator.run_repo_checks", fail_if_checks_called)
+    monkeypatch.setattr("atc.coordinator.run_repo_checks", count_repo_checks)
     task_mh_exhausted = db.create_task(
         repo["id"],
         544,
@@ -3507,7 +3516,7 @@ async def test_auto_git_followup_and_prereview_merge_prep_end_to_end(
         worktree_dir=str(wt.worktree_dir),
     )
     await coord2._execute_task(db.get_task(task_mh_exhausted["id"]))
-    assert checks_called is False
+    assert checks_calls == 0
     mh_done = db.get_task(task_mh_exhausted["id"])
     assert mh_done is not None
     assert mh_done["status"] == "needs_human"
@@ -3547,6 +3556,113 @@ async def test_auto_git_followup_and_prereview_merge_prep_end_to_end(
         err_done["error_message"]
     )
     assert err_done["escalation_title"] == "Pull request has merge conflicts"
+
+    # Restore real prepare_base_merge for remaining end-to-end checks
+    monkeypatch.undo()
+    monkeypatch.setattr("atc.coordinator.run_repo_checks", count_repo_checks)
+
+    # 4) _run_review_phase with active MERGE_HEAD and round < max_rounds routes to fix and approves
+    git(wt.worktree_dir, "fetch", "origin", "main")
+    subprocess.run(
+        ["git", "-C", str(wt.worktree_dir), "merge", "origin/main"],
+        capture_output=True,
+        text=True,
+    )
+    agent_mh = ConflictResolvingAgent("agy", make_quota(), [])
+    ag_mh, tp_mh = make_registries([agent_mh], provider1)
+    coord_mh = Coordinator(db, agents=ag_mh, task_providers=tp_mh)
+    task_mh_fix = db.create_task(
+        repo["id"],
+        546,
+        issue_title="Active MERGE_HEAD routes to fix",
+        status="queued",
+        phase="review",
+        round_num=1,
+        max_rounds=3,
+    )
+    db.update_task(
+        task_mh_fix["id"],
+        pr_number=556,
+        pr_url="https://github.com/o/r/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt.worktree_dir),
+        worker_conv_id="w-542",
+    )
+    await coord_mh._execute_task(db.get_task(task_mh_fix["id"]))
+    mh_fix_done = db.get_task(task_mh_fix["id"])
+    assert mh_fix_done is not None
+    assert mh_fix_done["status"] == "approved"
+    # Round 1 review skipped run_repo_checks (MERGE_HEAD active); only round 2 review ran it
+    assert checks_calls == 1
+    assert "- `manifest.py`" in agent_mh.requests[0].prompt
+
+    # Restore real run_repo_checks before follow-up tests
+    monkeypatch.undo()
+
+    # 5) _run_fix_phase logs merged_cleanly and already_up_to_date branches
+    (repo_dir / "clean_doc.txt").write_text("clean\n", encoding="utf-8")
+    git(repo_dir, "add", "clean_doc.txt")
+    git(repo_dir, "commit", "-m", "chore: clean main doc")
+    git(repo_dir, "push", "origin", "main")
+
+    class CleanSyncAgent(FakeAgentProvider):
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            if "review round" in request.prompt or "Pre-fetched PR Context" in request.prompt:
+                return AgentTurnResult(
+                    status="SUCCESS",
+                    conversation_id="r-clean",
+                    structured_output={
+                        "verdict": "APPROVE",
+                        "blocking_issues": [],
+                        "summary": "OK",
+                    },
+                    response_text="",
+                    usage=TokenUsage(10, 5, 0, 0, 15),
+                    duration_seconds=0.1,
+                    num_turns=1,
+                )
+            return AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-542",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 556,
+                    "pr_url": "https://github.com/o/r/pull/556",
+                    "branch": "feat/542-symlinks",
+                    "worktree_dir": str(wt.worktree_dir),
+                    "summary": "Verified after sync",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            )
+
+    db.set_setting("runner_enabled", "false")
+    agent_sync = CleanSyncAgent("agy", make_quota(), [])
+    ag_sync, tp_sync = make_registries([agent_sync], provider1)
+    coord_sync = Coordinator(db, agents=ag_sync, task_providers=tp_sync)
+
+    await coord_sync.followup_task(task1["id"], "Sync with main", reverify=True)
+    assert coord_sync._manual_task is not None
+    await coord_sync._manual_task
+    assert "was cleanly merged with `origin/main`" in agent_sync.requests[0].prompt
+
+    await coord_sync.followup_task(task1["id"], "Sync with main", reverify=True)
+    assert coord_sync._manual_task is not None
+    await coord_sync._manual_task
+    assert "is already up to date with `origin/main`" in agent_sync.requests[2].prompt
+
+    # 6) _run_fix_phase handles conflicts with empty conflicted_files=[] cleanly
+    async def empty_conflicts_prepare(*args, **kwargs):
+        return MergePrepResult(status="conflicts", base_branch="main", conflicted_files=[])
+
+    monkeypatch.setattr("atc.coordinator.prepare_base_merge", empty_conflicts_prepare)
+    await coord_sync.followup_task(task1["id"], "Resolve the merge conflict", reverify=True)
+    assert coord_sync._manual_task is not None
+    await coord_sync._manual_task
+    assert "Inspect `git status` to identify any unmerged files." in agent_sync.requests[4].prompt
 
 
 

@@ -351,6 +351,18 @@ def _find_conflict_marker_files(worktree_path: Path, paths: list[str]) -> list[s
     return remaining
 
 
+async def _is_valid_branch_name(worktree_path: Path, name: str) -> bool:
+    """Return True if `name` is a safe, valid git branch name without leading `-` or spaces."""
+    if not name or name.startswith("-") or any(ch.isspace() for ch in name):
+        return False
+    rc, _ = await _run_cmd(
+        ["git", "check-ref-format", "--branch", name],
+        cwd=worktree_path,
+        timeout_seconds=10.0,
+    )
+    return rc == 0
+
+
 async def prepare_base_merge(
     worktree_path: Path,
     *,
@@ -359,6 +371,12 @@ async def prepare_base_merge(
 ) -> MergePrepResult:
     """Fetch `base_branch` and initiate a fast-forward-safe merge into the feature worktree."""
     base = base_branch.strip() or "main"
+    if not await _is_valid_branch_name(worktree_path, base):
+        return MergePrepResult(
+            status="error",
+            base_branch=base,
+            error=f"Invalid base branch name: '{base}'",
+        )
     protected = {base, "main", "master"}
     if not branch or branch in protected:
         return MergePrepResult(
@@ -396,7 +414,15 @@ async def prepare_base_merge(
 
     if await _has_origin_remote(worktree_path):
         rc_fetch, fetch_out = await _run_cmd(
-            ["git", "-C", str(worktree_path), "fetch", "origin", base],
+            [
+                "git",
+                "-C",
+                str(worktree_path),
+                "fetch",
+                "--",
+                "origin",
+                f"refs/heads/{base}:refs/remotes/origin/{base}",
+            ],
             cwd=worktree_path,
             timeout_seconds=60.0,
         )
@@ -406,15 +432,17 @@ async def prepare_base_merge(
                 base_branch=base,
                 error=f"git fetch origin {base} failed: {_tail(fetch_out)}",
             )
-        target_ref = f"origin/{base}"
+        target_ref = f"refs/remotes/origin/{base}"
+        display_ref = f"origin/{base}"
     else:
-        if not await _git_ref_exists(worktree_path, f"refs/heads/{base}"):
+        target_ref = f"refs/heads/{base}"
+        display_ref = base
+        if not await _git_ref_exists(worktree_path, target_ref):
             return MergePrepResult(
                 status="error",
                 base_branch=base,
                 error=f"Base branch '{base}' does not exist locally.",
             )
-        target_ref = base
 
     rc_anc, _ = await _run_cmd(
         ["git", "-C", str(worktree_path), "merge-base", "--is-ancestor", target_ref, "HEAD"],
@@ -425,7 +453,7 @@ async def prepare_base_merge(
         return MergePrepResult(
             status="already_up_to_date",
             base_branch=base,
-            output=f"Already up to date with {target_ref}.",
+            output=f"Already up to date with {display_ref}.",
         )
 
     rc_merge, merge_out = await _run_cmd(
@@ -449,7 +477,7 @@ async def prepare_base_merge(
     return MergePrepResult(
         status="error",
         base_branch=base,
-        error=f"git merge {target_ref} failed: {_tail(merge_out)}",
+        error=f"git merge {display_ref} failed: {_tail(merge_out)}",
     )
 
 
