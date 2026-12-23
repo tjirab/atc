@@ -17,7 +17,11 @@ from atc.agents import (
     QuotaReport,
     TokenUsage,
 )
-from atc.coordinator import Coordinator, CoordinatorConflictError
+from atc.coordinator import (
+    Coordinator,
+    CoordinatorConflictError,
+    _guidance_requests_base_merge,
+)
 from atc.db import Database
 from atc.providers import (
     CICheckItem,
@@ -3188,6 +3192,361 @@ async def test_followup_chat_empty_response_surfaces_step_error_or_empty_failure
     msgs2 = db.list_task_messages(task["id"])
     assert msgs2[-1]["role"] == "system"
     assert msgs2[-1]["content"] == "Follow-up turn returned no response text."
+
+
+def test_guidance_requests_base_merge_cases() -> None:
+    assert _guidance_requests_base_merge("Resolve the merge conflict", "main") is True
+    assert _guidance_requests_base_merge("Please fix conflicts with develop", "develop") is True
+    assert _guidance_requests_base_merge("Merge origin/main into this branch", "main") is True
+    assert _guidance_requests_base_merge("Sync with main", "main") is True
+    assert _guidance_requests_base_merge("Pull origin/develop before testing", "develop") is True
+
+    assert _guidance_requests_base_merge("", "main") is False
+    assert _guidance_requests_base_merge("Add a test for merge conflict handling", "main") is False
+    assert _guidance_requests_base_merge("Never merge to main", "main") is False
+    assert _guidance_requests_base_merge("Do not merge origin/main", "main") is False
+    assert _guidance_requests_base_merge("Don't merge main", "main") is False
+
+
+async def test_auto_git_followup_and_prereview_merge_prep_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from atc.workflow import MergePrepResult, commit_and_push_worktree, provision_worktree
+
+    def git(cwd: Path, *args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    remote = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True)
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    git(repo_dir, "init", "-b", "main")
+    git(repo_dir, "config", "user.email", "dev@example.com")
+    git(repo_dir, "config", "user.name", "Dev")
+    (repo_dir / "manifest.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git(repo_dir, "add", ".")
+    git(repo_dir, "commit", "-m", "chore: initial commit")
+    git(repo_dir, "remote", "add", "origin", str(remote))
+    git(repo_dir, "push", "-u", "origin", "main")
+
+    # Feature worktree edits manifest.py and pushes PR branch
+    wt = await provision_worktree(
+        repo_dir, "feat/542-symlinks", base_dir=tmp_path / "wt", sync_deps=False
+    )
+    git(wt.worktree_dir, "config", "user.email", "dev@example.com")
+    git(wt.worktree_dir, "config", "user.name", "Dev")
+    (wt.worktree_dir / "manifest.py").write_text("VALUE = 'feature'\n", encoding="utf-8")
+    init_cp = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/542-symlinks",
+        default_branch="main",
+        commit_message="feat: update manifest",
+        push=True,
+    )
+    assert init_cp.pushed is True
+
+    # Main advances with conflicting change on manifest.py
+    (repo_dir / "manifest.py").write_text("VALUE = 'main'\n", encoding="utf-8")
+    git(repo_dir, "add", "manifest.py")
+    git(repo_dir, "commit", "-m", "chore: main update")
+    git(repo_dir, "push", "origin", "main")
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "false")
+    db.set_setting("ci_poll_interval_sec", "0.01")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+
+    # 1) Follow-up reverify="Resolve the merge conflict": atc prepares merge, agent only edits file
+    class ConflictResolvingAgent(FakeAgentProvider):
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                # Only resolve the file — do NOT run git merge/add/commit/push
+                (wt.worktree_dir / "manifest.py").write_text(
+                    "VALUE = 'merged'\n", encoding="utf-8"
+                )
+                return AgentTurnResult(
+                    status="SUCCESS",
+                    conversation_id="w-542",
+                    structured_output={
+                        "status": "done",
+                        "pr_number": 556,
+                        "pr_url": "https://github.com/o/r/pull/556",
+                        "branch": "feat/542-symlinks",
+                        "worktree_dir": str(wt.worktree_dir),
+                        "summary": "Resolved conflict in manifest.py",
+                    },
+                    response_text="",
+                    usage=TokenUsage(20, 10, 0, 0, 30),
+                    duration_seconds=0.1,
+                    num_turns=1,
+                )
+            return AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-542",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            )
+
+    class PostMergeProvider(CICheckTaskProvider):
+        async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            return {
+                "number": 556,
+                "title": "feat: symlinks",
+                "body": "Closes #542",
+                "head_branch": "feat/542-symlinks",
+                "base_branch": "main",
+                "files": ["manifest.py"],
+                "diff": "+VALUE = 'merged'",
+                "mergeable": "MERGEABLE",
+                "merge_state_status": "CLEAN",
+            }
+
+    provider1 = PostMergeProvider(
+        ci_sequence=[
+            CICheckResult(
+                status="passed",
+                checks=[CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")],
+                summary="1/1 passed",
+            )
+        ]
+    )
+    agent1 = ConflictResolvingAgent("agy", make_quota(), [])
+    ag1, tp1 = make_registries([agent1], provider1)
+    coord1 = Coordinator(db, agents=ag1, task_providers=tp1)
+    task1 = db.create_task(
+        repo["id"], 542, issue_title="Symlinks", status="approved", phase="done", max_rounds=3
+    )
+    db.update_task(
+        task1["id"],
+        pr_number=556,
+        pr_url="https://github.com/o/r/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt.worktree_dir),
+        worker_conv_id="w-542",
+    )
+
+    await coord1.followup_task(task1["id"], "Resolve the merge conflict", reverify=True)
+    assert coord1._manual_task is not None
+    await coord1._manual_task
+
+    done1 = db.get_task(task1["id"])
+    assert done1 is not None
+    assert done1["status"] == "approved"
+    assert "- `manifest.py`" in agent1.requests[0].prompt
+    assert "Do NOT run `git fetch`, `git merge`, `git rebase`, `git commit`, or `git push`" in (
+        agent1.requests[0].prompt
+    )
+    parents = git(wt.worktree_dir, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert len(parents) == 3
+    assert git(wt.worktree_dir, "rev-parse", "HEAD") == git(
+        wt.worktree_dir, "rev-parse", "origin/feat/542-symlinks"
+    )
+
+    # 2) Pre-review conflict detection in auto_git mode + leftover conflict marker recovery
+    (repo_dir / "manifest.py").write_text("VALUE = 'main2'\n", encoding="utf-8")
+    git(repo_dir, "add", "manifest.py")
+    git(repo_dir, "commit", "-m", "chore: second main conflict")
+    git(repo_dir, "push", "origin", "main")
+
+    class MarkerThenResolveAgent(FakeAgentProvider):
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            idx = len(self.requests)
+            if idx == 1:
+                # Leave conflict markers untouched on first fix attempt
+                return AgentTurnResult(
+                    status="SUCCESS",
+                    conversation_id="w-542",
+                    structured_output={
+                        "status": "done",
+                        "pr_number": 556,
+                        "pr_url": "https://github.com/o/r/pull/556",
+                        "branch": "feat/542-symlinks",
+                        "worktree_dir": str(wt.worktree_dir),
+                        "summary": "Attempt 1",
+                    },
+                    response_text="",
+                    usage=TokenUsage(10, 5, 0, 0, 15),
+                    duration_seconds=0.1,
+                    num_turns=1,
+                )
+            if idx == 2:
+                # Resolve markers cleanly on retry fix round
+                (wt.worktree_dir / "manifest.py").write_text(
+                    "VALUE = 'merged2'\n", encoding="utf-8"
+                )
+                return AgentTurnResult(
+                    status="SUCCESS",
+                    conversation_id="w-542",
+                    structured_output={
+                        "status": "done",
+                        "pr_number": 556,
+                        "pr_url": "https://github.com/o/r/pull/556",
+                        "branch": "feat/542-symlinks",
+                        "worktree_dir": str(wt.worktree_dir),
+                        "summary": "Resolved conflict markers",
+                    },
+                    response_text="",
+                    usage=TokenUsage(10, 5, 0, 0, 15),
+                    duration_seconds=0.1,
+                    num_turns=1,
+                )
+            return AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="r-542",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "LGTM"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            )
+
+    class PrereviewConflictProvider(CICheckTaskProvider):
+        def __init__(self) -> None:
+            super().__init__(
+                ci_sequence=[
+                    CICheckResult(
+                        status="passed",
+                        checks=[
+                            CICheckItem("test (3.13)", "pass", workflow="CI", conclusion="SUCCESS")
+                        ],
+                        summary="1/1 passed",
+                    )
+                ]
+            )
+            self.calls = 0
+
+        async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            self.calls += 1
+            conflicting = self.calls == 1
+            return {
+                "number": 556,
+                "title": "feat: symlinks",
+                "body": "Closes #542",
+                "head_branch": "feat/542-symlinks",
+                "base_branch": "main",
+                "files": ["manifest.py"],
+                "diff": "+VALUE",
+                "mergeable": "CONFLICTING" if conflicting else "MERGEABLE",
+                "merge_state_status": "DIRTY" if conflicting else "CLEAN",
+            }
+
+    db.set_setting("runner_enabled", "true")
+    agent2 = MarkerThenResolveAgent("agy", make_quota(), [])
+    provider2 = PrereviewConflictProvider()
+    ag2, tp2 = make_registries([agent2], provider2)
+    coord2 = Coordinator(db, agents=ag2, task_providers=tp2)
+    task2 = db.create_task(
+        repo["id"], 543, issue_title="Conflict retry", status="queued", phase="review", max_rounds=3
+    )
+    db.update_task(
+        task2["id"],
+        pr_number=556,
+        pr_url="https://github.com/o/r/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt.worktree_dir),
+        worker_conv_id="w-542",
+    )
+    await coord2._execute_task(db.get_task(task2["id"]))
+    done2 = db.get_task(task2["id"])
+    assert done2 is not None
+    assert done2["status"] == "approved"
+    assert len(agent2.requests) == 3
+    assert "Unresolved merge conflict markers remain in: manifest.py" in agent2.requests[1].prompt
+    assert "`atc` will prepare the merge of `origin/main` into this worktree" in (
+        agent2.requests[0].prompt
+    )
+
+    # 3) _run_review_phase detects active MERGE_HEAD, skips run_repo_checks, routes to fix/escalates
+    (repo_dir / "manifest.py").write_text("VALUE = 'main3'\n", encoding="utf-8")
+    git(repo_dir, "add", "manifest.py")
+    git(repo_dir, "commit", "-m", "chore: third main conflict")
+    git(repo_dir, "push", "origin", "main")
+    git(wt.worktree_dir, "fetch", "origin", "main")
+    subprocess.run(
+        ["git", "-C", str(wt.worktree_dir), "merge", "origin/main"],
+        capture_output=True,
+        text=True,
+    )
+    checks_called = False
+
+    async def fail_if_checks_called(*args, **kwargs):
+        nonlocal checks_called
+        checks_called = True
+        return None
+
+    monkeypatch.setattr("atc.coordinator.run_repo_checks", fail_if_checks_called)
+    task_mh_exhausted = db.create_task(
+        repo["id"],
+        544,
+        issue_title="Active MERGE_HEAD",
+        status="queued",
+        phase="review",
+        round_num=2,
+        max_rounds=2,
+    )
+    db.update_task(
+        task_mh_exhausted["id"],
+        pr_number=556,
+        pr_url="https://github.com/o/r/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt.worktree_dir),
+    )
+    await coord2._execute_task(db.get_task(task_mh_exhausted["id"]))
+    assert checks_called is False
+    mh_done = db.get_task(task_mh_exhausted["id"])
+    assert mh_done is not None
+    assert mh_done["status"] == "needs_human"
+    assert "unresolved merge in worktree" in mh_done["error_message"]
+
+    # Clean up active merge before testing prepare_base_merge error escalation
+    git(wt.worktree_dir, "merge", "--abort")
+
+    async def err_prepare(*args, **kwargs):
+        return MergePrepResult(status="error", base_branch="main", error="git fetch failed")
+
+    monkeypatch.setattr("atc.coordinator.prepare_base_merge", err_prepare)
+    task_err = db.create_task(
+        repo["id"],
+        545,
+        issue_title="Prep error",
+        status="queued",
+        phase="fix",
+        round_num=1,
+        max_rounds=3,
+    )
+    db.update_task(
+        task_err["id"],
+        pr_number=556,
+        pr_url="https://github.com/o/r/pull/556",
+        branch="feat/542-symlinks",
+        worktree_dir=str(wt.worktree_dir),
+        last_summary=(
+            "PR #556 has merge conflicts with `main` (CI checks cannot run until resolved)."
+        ),
+    )
+    await coord2._execute_task(db.get_task(task_err["id"]))
+    err_done = db.get_task(task_err["id"])
+    assert err_done is not None
+    assert err_done["status"] == "needs_human"
+    assert "Failed to prepare merge of `origin/main` into `feat/542-symlinks`" in (
+        err_done["error_message"]
+    )
+    assert err_done["escalation_title"] == "Pull request has merge conflicts"
 
 
 

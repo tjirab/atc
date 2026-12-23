@@ -7,7 +7,7 @@ import json
 import os
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from atc.agents.base import subprocess_session_kwargs, terminate_process_group
@@ -45,6 +45,10 @@ _VERIFICATION_SECTION_RE = re.compile(
 )
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _MAKEFILE_CHECK_RE = re.compile(r"^check\s*:", re.MULTILINE)
+_CONFLICT_MARKER_RE = re.compile(
+    r"^<{7} .*\r?\n[\s\S]*?^={7}\r?$\r?\n[\s\S]*?^>{7} ",
+    re.MULTILINE,
+)
 _MAX_CMD_OUTPUT_CHARS = 4000
 
 
@@ -81,6 +85,17 @@ class CommitPushResult:
     has_changes_ahead: bool
     error: str = ""
     error_stage: str = ""
+
+
+@dataclass(slots=True)
+class MergePrepResult:
+    """Outcome of deterministically preparing a base-branch merge in a worktree."""
+
+    status: str  # "already_up_to_date" | "merged_cleanly" | "conflicts" | "error"
+    base_branch: str
+    conflicted_files: list[str] = field(default_factory=list)
+    output: str = ""
+    error: str = ""
 
 
 def _tail(text: str, limit: int = _MAX_CMD_OUTPUT_CHARS) -> str:
@@ -301,6 +316,143 @@ async def _git_ref_exists(repo_path: Path, ref: str) -> bool:
     return rc == 0
 
 
+async def is_merge_in_progress(worktree_path: Path) -> bool:
+    """Return True if a git merge is currently in progress (`MERGE_HEAD` exists)."""
+    rc, _ = await _run_cmd(
+        ["git", "-C", str(worktree_path), "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        cwd=worktree_path,
+        timeout_seconds=10.0,
+    )
+    return rc == 0
+
+
+async def list_unmerged_files(worktree_path: Path) -> list[str]:
+    """Return sorted unique paths with unmerged index entries in `worktree_path`."""
+    rc, out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "diff", "--name-only", "--diff-filter=U"],
+        cwd=worktree_path,
+        timeout_seconds=15.0,
+    )
+    if rc != 0 or not out:
+        return []
+    return sorted({line.strip() for line in out.splitlines() if line.strip()})
+
+
+def _find_conflict_marker_files(worktree_path: Path, paths: list[str]) -> list[str]:
+    """Return paths from `paths` whose file contents still contain git conflict markers."""
+    remaining: list[str] = []
+    for rel_path in paths:
+        file_path = worktree_path / rel_path
+        if not file_path.is_file():
+            continue
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+        if _CONFLICT_MARKER_RE.search(text):
+            remaining.append(rel_path)
+    return remaining
+
+
+async def prepare_base_merge(
+    worktree_path: Path,
+    *,
+    branch: str,
+    base_branch: str,
+) -> MergePrepResult:
+    """Fetch `base_branch` and initiate a fast-forward-safe merge into the feature worktree."""
+    base = base_branch.strip() or "main"
+    protected = {base, "main", "master"}
+    if not branch or branch in protected:
+        return MergePrepResult(
+            status="error",
+            base_branch=base,
+            error=f"Refusing to merge into protected branch '{branch}'",
+        )
+
+    rc_head, head_out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=worktree_path,
+        timeout_seconds=10.0,
+    )
+    if rc_head != 0:
+        return MergePrepResult(
+            status="error",
+            base_branch=base,
+            error=f"git rev-parse HEAD failed: {_tail(head_out)}",
+        )
+    checked_out = head_out.splitlines()[0].strip() if head_out else ""
+    if checked_out in protected:
+        return MergePrepResult(
+            status="error",
+            base_branch=base,
+            error=f"Refusing to merge into checked-out protected branch '{checked_out}'",
+        )
+
+    if await is_merge_in_progress(worktree_path):
+        return MergePrepResult(
+            status="conflicts",
+            base_branch=base,
+            conflicted_files=await list_unmerged_files(worktree_path),
+            output="Merge already in progress.",
+        )
+
+    if await _has_origin_remote(worktree_path):
+        rc_fetch, fetch_out = await _run_cmd(
+            ["git", "-C", str(worktree_path), "fetch", "origin", base],
+            cwd=worktree_path,
+            timeout_seconds=60.0,
+        )
+        if rc_fetch != 0:
+            return MergePrepResult(
+                status="error",
+                base_branch=base,
+                error=f"git fetch origin {base} failed: {_tail(fetch_out)}",
+            )
+        target_ref = f"origin/{base}"
+    else:
+        if not await _git_ref_exists(worktree_path, f"refs/heads/{base}"):
+            return MergePrepResult(
+                status="error",
+                base_branch=base,
+                error=f"Base branch '{base}' does not exist locally.",
+            )
+        target_ref = base
+
+    rc_anc, _ = await _run_cmd(
+        ["git", "-C", str(worktree_path), "merge-base", "--is-ancestor", target_ref, "HEAD"],
+        cwd=worktree_path,
+        timeout_seconds=15.0,
+    )
+    if rc_anc == 0:
+        return MergePrepResult(
+            status="already_up_to_date",
+            base_branch=base,
+            output=f"Already up to date with {target_ref}.",
+        )
+
+    rc_merge, merge_out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "merge", "--no-edit", target_ref],
+        cwd=worktree_path,
+        timeout_seconds=60.0,
+    )
+    if rc_merge == 0:
+        return MergePrepResult(
+            status="merged_cleanly",
+            base_branch=base,
+            output=_tail(merge_out),
+        )
+    if await is_merge_in_progress(worktree_path):
+        return MergePrepResult(
+            status="conflicts",
+            base_branch=base,
+            conflicted_files=await list_unmerged_files(worktree_path),
+            output=_tail(merge_out),
+        )
+    return MergePrepResult(
+        status="error",
+        base_branch=base,
+        error=f"git merge {target_ref} failed: {_tail(merge_out)}",
+    )
+
+
 async def bootstrap_worktree_deps(
     worktree_path: Path,
     *,
@@ -519,22 +671,37 @@ async def commit_and_push_worktree(
             error_stage="git_status",
         )
 
-    committed = False
-    if st_out.strip():
-        rc_add, add_out = await _run_cmd(
-            ["git", "-C", str(worktree_path), "add", "-A"],
-            cwd=worktree_path,
-            timeout_seconds=20.0,
-        )
-        if rc_add != 0:
+    merge_in_progress = await is_merge_in_progress(worktree_path)
+    if merge_in_progress:
+        unmerged = await list_unmerged_files(worktree_path)
+        still_conflicted = _find_conflict_marker_files(worktree_path, unmerged)
+        if still_conflicted:
             return CommitPushResult(
                 committed=False,
                 commit_sha="",
                 pushed=False,
                 has_changes_ahead=False,
-                error=f"git add failed: {_tail(add_out)}",
-                error_stage="git_add",
+                error=f"Unresolved merge conflict markers remain in: {', '.join(still_conflicted)}",
+                error_stage="git_commit",
             )
+
+    committed = False
+    if st_out.strip() or merge_in_progress:
+        if st_out.strip():
+            rc_add, add_out = await _run_cmd(
+                ["git", "-C", str(worktree_path), "add", "-A"],
+                cwd=worktree_path,
+                timeout_seconds=20.0,
+            )
+            if rc_add != 0:
+                return CommitPushResult(
+                    committed=False,
+                    commit_sha="",
+                    pushed=False,
+                    has_changes_ahead=False,
+                    error=f"git add failed: {_tail(add_out)}",
+                    error_stage="git_add",
+                )
         rc_ci, ci_out = await _run_cmd(
             ["git", "-C", str(worktree_path), "commit", "-m", commit_message],
             cwd=worktree_path,

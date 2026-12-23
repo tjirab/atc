@@ -27,7 +27,10 @@ from atc.workflow import (
     format_pr_title,
     get_head_sha,
     is_git_repo,
+    is_merge_in_progress,
     is_recoverable_commit_push_error,
+    list_unmerged_files,
+    prepare_base_merge,
     provision_worktree,
     run_repo_checks,
     update_pr_body_verification,
@@ -686,3 +689,180 @@ async def test_commit_and_push_after_merge_conflict_resolution(tmp_path: Path) -
     assert _git(wt.worktree_dir, "rev-parse", "HEAD") == _git(
         wt.worktree_dir, "rev-parse", "origin/feat/556-merge-test"
     )
+
+
+async def test_prepare_base_merge_and_conflict_marker_guards(tmp_path: Path) -> None:
+    repo, _remote = _init_repo_with_remote(tmp_path / "prep-repo")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+
+    wt = await provision_worktree(
+        repo, "feat/20-merge-prep", base_dir=tmp_path / "wt-prep", sync_deps=False
+    )
+    _git(wt.worktree_dir, "config", "user.email", "dev@example.com")
+    _git(wt.worktree_dir, "config", "user.name", "Dev")
+    (wt.worktree_dir / "shared.txt").write_text("feature line\n", encoding="utf-8")
+    init_cp = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/20-merge-prep",
+        default_branch="main",
+        commit_message="feat: add shared.txt",
+        push=True,
+    )
+    assert init_cp.pushed is True
+
+    # 1) Protected branch guards (both branch arg and checked-out HEAD)
+    err_arg = await prepare_base_merge(
+        wt.worktree_dir, branch="main", base_branch="main"
+    )
+    assert err_arg.status == "error"
+    assert "protected branch" in err_arg.error
+
+    err_checked_out = await prepare_base_merge(
+        repo, branch="feat/20-merge-prep", base_branch="main"
+    )
+    assert err_checked_out.status == "error"
+    assert "checked-out protected branch" in err_checked_out.error
+
+    # 2) Already up to date
+    up_to_date = await prepare_base_merge(
+        wt.worktree_dir, branch="feat/20-merge-prep", base_branch="main"
+    )
+    assert up_to_date.status == "already_up_to_date"
+    assert await is_merge_in_progress(wt.worktree_dir) is False
+
+    # 3) Advance main in a non-conflicting file -> merged_cleanly
+    (repo / "clean.txt").write_text("from main\n", encoding="utf-8")
+    _git(repo, "add", "clean.txt")
+    _git(repo, "commit", "-m", "chore: clean main change")
+    _git(repo, "push", "origin", "main")
+
+    clean_res = await prepare_base_merge(
+        wt.worktree_dir, branch="feat/20-merge-prep", base_branch="main"
+    )
+    assert clean_res.status == "merged_cleanly"
+    assert await is_merge_in_progress(wt.worktree_dir) is False
+    assert (wt.worktree_dir / "clean.txt").read_text(encoding="utf-8") == "from main\n"
+
+    # Push clean merge so remote feature branch stays in sync
+    push_clean = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/20-merge-prep",
+        default_branch="main",
+        commit_message="ignored",
+        push=True,
+    )
+    assert push_clean.pushed is True
+
+    # 4) Advance main with conflicting edit on shared.txt -> conflicts + MERGE_HEAD active
+    (repo / "shared.txt").write_text("main line\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "chore: conflict on shared.txt")
+    _git(repo, "push", "origin", "main")
+
+    conflict_res = await prepare_base_merge(
+        wt.worktree_dir, branch="feat/20-merge-prep", base_branch="main"
+    )
+    assert conflict_res.status == "conflicts"
+    assert conflict_res.conflicted_files == ["shared.txt"]
+    assert await is_merge_in_progress(wt.worktree_dir) is True
+    assert await list_unmerged_files(wt.worktree_dir) == ["shared.txt"]
+
+    # Re-entering prepare_base_merge while MERGE_HEAD is active is idempotent
+    re_prep = await prepare_base_merge(
+        wt.worktree_dir, branch="feat/20-merge-prep", base_branch="main"
+    )
+    assert re_prep.status == "conflicts"
+    assert re_prep.conflicted_files == ["shared.txt"]
+
+    # 5) commit_and_push_worktree refuses to commit while conflict markers remain
+    marker_cp = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/20-merge-prep",
+        default_branch="main",
+        commit_message="fix: merge main",
+        push=True,
+    )
+    assert marker_cp.committed is False
+    assert marker_cp.error_stage == "git_commit"
+    assert "Unresolved merge conflict markers remain in: shared.txt" in marker_cp.error
+    assert is_recoverable_commit_push_error(marker_cp) is True
+
+    # 6) Once agent edits file to remove markers (without running git add),
+    #    commit_and_push_worktree stages, creates a 2-parent merge commit, and pushes.
+    (wt.worktree_dir / "shared.txt").write_text("resolved both\n", encoding="utf-8")
+    resolved_cp = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/20-merge-prep",
+        default_branch="main",
+        commit_message="fix: merge main into feat/20-merge-prep",
+        push=True,
+    )
+    assert resolved_cp.error == ""
+    assert resolved_cp.committed is True
+    assert resolved_cp.pushed is True
+    assert await is_merge_in_progress(wt.worktree_dir) is False
+    parents = _git(wt.worktree_dir, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert len(parents) == 3  # commit + 2 merge parents
+
+    # 7) MERGE_HEAD active with clean/empty `git status --porcelain` (pre-staged merge)
+    (repo / "staged_only.txt").write_text("main staged\n", encoding="utf-8")
+    _git(repo, "add", "staged_only.txt")
+    _git(repo, "commit", "-m", "chore: staged_only main")
+    _git(repo, "push", "origin", "main")
+    _git(wt.worktree_dir, "fetch", "origin", "main")
+    _git(wt.worktree_dir, "merge", "--no-commit", "--no-ff", "origin/main")
+    # Unstage all diffs? No, --no-commit leaves staged; test empty porcelain via commit --no-commit
+    # actually `git status --porcelain` is non-empty with staged files, so also verify
+    # a no-op `--no-commit` merge where index == HEAD (e.g. after resolving to ours)
+    (wt.worktree_dir / "staged_only.txt").unlink()
+    _git(wt.worktree_dir, "rm", "--cached", "staged_only.txt")
+    assert _git(wt.worktree_dir, "status", "--porcelain") == ""
+    assert await is_merge_in_progress(wt.worktree_dir) is True
+    no_diff_merge_cp = await commit_and_push_worktree(
+        wt.worktree_dir,
+        branch="feat/20-merge-prep",
+        default_branch="main",
+        commit_message="chore: complete empty merge",
+        push=True,
+    )
+    assert no_diff_merge_cp.error == ""
+    assert no_diff_merge_cp.committed is True
+    assert no_diff_merge_cp.pushed is True
+
+    # 8) Non-conflict merge error (untracked file colliding with incoming main file)
+    (repo / "collide.txt").write_text("main collide\n", encoding="utf-8")
+    _git(repo, "add", "collide.txt")
+    _git(repo, "commit", "-m", "chore: add collide.txt")
+    _git(repo, "push", "origin", "main")
+    (wt.worktree_dir / "collide.txt").write_text("local untracked\n", encoding="utf-8")
+
+    dirty_err = await prepare_base_merge(
+        wt.worktree_dir, branch="feat/20-merge-prep", base_branch="main"
+    )
+    assert dirty_err.status == "error"
+    assert "git merge origin/main failed" in dirty_err.error
+
+    # 9) Local-only repo: missing base branch returns error; broken origin fetch returns error
+    local_repo = tmp_path / "local-no-origin"
+    local_repo.mkdir()
+    _git(local_repo, "init", "-b", "trunk")
+    _git(local_repo, "config", "user.email", "dev@example.com")
+    _git(local_repo, "config", "user.name", "Dev")
+    (local_repo / "a.txt").write_text("1\n", encoding="utf-8")
+    _git(local_repo, "add", "a.txt")
+    _git(local_repo, "commit", "-m", "init")
+    _git(local_repo, "checkout", "-b", "feat/local")
+
+    missing_base = await prepare_base_merge(
+        local_repo, branch="feat/local", base_branch="nonexistent"
+    )
+    assert missing_base.status == "error"
+    assert "does not exist locally" in missing_base.error
+
+    _git(wt.worktree_dir, "remote", "set-url", "origin", str(tmp_path / "missing-remote.git"))
+    fetch_err = await prepare_base_merge(
+        wt.worktree_dir, branch="feat/20-merge-prep", base_branch="main"
+    )
+    assert fetch_err.status == "error"
+    assert "git fetch origin main failed" in fetch_err.error
