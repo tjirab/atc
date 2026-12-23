@@ -10,9 +10,10 @@ from atc.config import SKILLS_DIR
 
 if TYPE_CHECKING:
     from atc.providers.base import WorkItem
-    from atc.workflow import CheckResult
+    from atc.workflow import CheckResult, MergePrepResult
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+_CONFLICT_BASE_RE = re.compile(r"has merge conflicts with `([^`]+)`")
 _MAX_ISSUE_BODY_CHARS = 12_000
 
 
@@ -237,6 +238,7 @@ def build_fix_prompt(
     auto_git: bool = False,
     issue_number: str | int | None = None,
     human_guidance: str = "",
+    merge_prep: MergePrepResult | None = None,
 ) -> str:
     """Build the resumed-worker fix prompt from reviewer findings or hook failures."""
     pr_num = int(review_id or 0)
@@ -246,8 +248,54 @@ def build_fix_prompt(
     is_merge_conflict = pr_num > 0 and summary_lower.startswith(
         f"pr #{pr_num} has merge conflicts"
     )
+    base_match = _CONFLICT_BASE_RE.search(review_summary)
+    conflict_base = (
+        merge_prep.base_branch.strip()
+        if merge_prep is not None and merge_prep.base_branch.strip()
+        else (base_match.group(1).strip() if base_match else "main")
+    )
 
-    if pr_num > 0 and summary_lower.startswith("ci checks failed"):
+    if merge_prep is not None and merge_prep.status == "conflicts":
+        header = (
+            f"PR #{review_id} has merge conflicts that block remote CI and merging "
+            f"(round {round_num})."
+        )
+        if merge_prep.conflicted_files:
+            files_block = "\n".join(f"- `{path}`" for path in merge_prep.conflicted_files)
+        else:
+            files_block = "- Inspect `git status` to identify any unmerged files."
+        env_hint = (
+            f"`atc` has ALREADY fetched `origin/{conflict_base}` and initiated the merge into "
+            "this worktree (`MERGE_HEAD` is active).\n\n"
+            f"Conflicted files:\n{files_block}\n\n"
+            "Instructions:\n"
+            "- Edit the conflicted files directly in the worktree to resolve all conflict markers "
+            "(`<<<<<<<`, `=======`, `>>>>>>>`).\n"
+            "- Do NOT run `git fetch`, `git merge`, `git rebase`, `git commit`, or `git push`.\n\n"
+        )
+    elif merge_prep is not None and merge_prep.status == "merged_cleanly":
+        header = (
+            f"PR #{review_id} was cleanly merged with `origin/{conflict_base}` "
+            f"(round {round_num})."
+        )
+        env_hint = (
+            f"`atc` has ALREADY fetched and cleanly merged `origin/{conflict_base}` into this "
+            "worktree.\n"
+            "- Do NOT run `git fetch`, `git merge`, `git rebase`, `git commit`, or `git push`.\n"
+            "- Verify the repository tests/checks pass and apply any remaining guidance.\n\n"
+        )
+    elif merge_prep is not None and merge_prep.status == "already_up_to_date":
+        header = (
+            f"PR #{review_id} is already up to date with `origin/{conflict_base}` "
+            f"(round {round_num})."
+        )
+        env_hint = (
+            f"`atc` fetched `origin/{conflict_base}` and confirmed this branch is already up to "
+            "date.\n"
+            "- Do NOT run `git merge` or `git rebase`.\n"
+            "- Apply any remaining guidance and verify the repository checks pass.\n\n"
+        )
+    elif pr_num > 0 and summary_lower.startswith("ci checks failed"):
         header = f"Remote CI checks failed on PR #{review_id} (round {round_num})."
         env_hint = (
             "Hint: If tests passed locally but failed in CI, check CI matrix differences "
@@ -261,8 +309,9 @@ def build_fix_prompt(
         )
         env_hint = (
             "Hint: Resolve conflicts by fetching and merging the updated base branch "
-            "(`git fetch origin <base> && git merge origin/<base>`) rather than rebasing, "
-            "so pushing stays fast-forward without rewriting pushed history.\n\n"
+            f"(`git fetch origin {conflict_base} && git merge origin/{conflict_base}`) "
+            "rather than rebasing, so pushing stays fast-forward without rewriting pushed "
+            "history.\n\n"
         )
     elif pr_num > 0 and guidance_text and not blocking_issues:
         header = f"Human follow-up request on PR #{review_id} (round {round_num})."
@@ -295,13 +344,22 @@ def build_fix_prompt(
     summary_line = f"Review summary: {review_summary}\n\n" if include_summary else ""
 
     if auto_git and worktree_dir is not None:
-        git_step = (
-            "2. Do NOT run `git rebase` or `git push` — completing a merge commit locally "
-            "is fine, and `atc` will commit any remaining changes and push automatically.\n"
-            if is_merge_conflict
-            else "2. Do NOT run `git commit` or `git push` — `atc` will commit and push "
-            "automatically.\n"
-        )
+        if merge_prep is not None:
+            git_step = (
+                "2. Do NOT run `git fetch`, `git merge`, `git rebase`, `git commit`, or "
+                "`git push` — `atc` will verify conflict markers are resolved, finalize the "
+                "merge commit, and push automatically.\n"
+            )
+        elif is_merge_conflict:
+            git_step = (
+                "2. Do NOT run `git rebase` or `git push` — completing a merge commit locally "
+                "is fine, and `atc` will commit any remaining changes and push automatically.\n"
+            )
+        else:
+            git_step = (
+                "2. Do NOT run `git commit` or `git push` — `atc` will commit and push "
+                "automatically.\n"
+            )
         return (
             f"{header}\n\n"
             f"{summary_line}"

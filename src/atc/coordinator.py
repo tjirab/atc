@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,7 @@ from atc.providers import (
 )
 from atc.workflow import (
     CheckResult,
+    MergePrepResult,
     WorktreeSetup,
     _tail,
     commit_and_push_worktree,
@@ -51,21 +53,74 @@ from atc.workflow import (
     format_pr_title,
     get_head_sha,
     is_git_repo,
+    is_merge_in_progress,
     is_recoverable_commit_push_error,
+    prepare_base_merge,
     provision_worktree,
     run_repo_checks,
     update_pr_body_verification,
 )
+
+_CONFLICT_BASE_RE = re.compile(r"has merge conflicts with `([^`]+)`")
+_CONFLICT_GUIDANCE_RE = re.compile(
+    r"\b(?:resolve|fix|handle|address|clear|unblock)\b[^.!?\n]{0,40}\b(?:merge\s+)?conflicts?\b",
+    re.IGNORECASE,
+)
+_NEGATED_MERGE_PREFIX_RE = re.compile(r"\b(?:do\s+not|don't|never)\s+$", re.IGNORECASE)
 
 
 def _utc_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _merge_conflict_blocking_issue(pr_number: int, base_branch: str) -> str:
+def _extract_conflict_base_branch(summary: str) -> str:
+    match = _CONFLICT_BASE_RE.search(summary or "")
+    if not match:
+        return ""
+    candidate = match.group(1).strip()
+    if not candidate or candidate.startswith("-") or any(ch.isspace() for ch in candidate):
+        return ""
+    return candidate
+
+
+def _guidance_requests_base_merge(guidance: str, base_branch: str) -> bool:
+    """Return True when human guidance explicitly asks to resolve conflicts or merge base."""
+    text = (guidance or "").strip()
+    if not text:
+        return False
+    for match in _CONFLICT_GUIDANCE_RE.finditer(text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if not _NEGATED_MERGE_PREFIX_RE.search(prefix):
+            return True
+    base = base_branch.strip() or "main"
+    branch_alts = "|".join(sorted({re.escape(b) for b in ("main", "master", base) if b}))
+    merge_re = re.compile(
+        rf"\b(?:merge|sync|update|pull)\b[^.!?\n]{{0,40}}\b(?:origin/)?(?:{branch_alts})\b",
+        re.IGNORECASE,
+    )
+    for match in merge_re.finditer(text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if not _NEGATED_MERGE_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+def _merge_conflict_blocking_issue(
+    pr_number: int,
+    base_branch: str,
+    *,
+    auto_git: bool = False,
+) -> str:
     """Build actionable instructions to resolve PR merge conflicts without rebasing."""
     base = base_branch.strip() or "main"
     pr_ref = f"PR #{pr_number}" if pr_number > 0 else "This PR"
+    if auto_git:
+        return (
+            f"{pr_ref} has merge conflicts with `{base}` so remote CI workflows cannot run. "
+            f"`atc` will prepare the merge of `origin/{base}` into this worktree before your "
+            "fix turn; resolve all conflicts cleanly (do NOT run `git merge` or `git rebase`), "
+            "and verify repository checks pass."
+        )
     return (
         f"{pr_ref} has merge conflicts with `{base}` so remote CI workflows cannot run. "
         f"Run `git fetch origin {base} && git merge origin/{base}` inside the worktree, "
@@ -86,12 +141,19 @@ def _format_ci_failure_summary(pr_number: int, ci_res: CICheckResult) -> str:
 
 
 def _format_ci_blocking_issues(
-    ci_res: CICheckResult, *, pr_number: int = 0
+    ci_res: CICheckResult,
+    *,
+    pr_number: int = 0,
+    auto_git: bool = False,
 ) -> list[str]:
     """Build actionable blocking issue entries from a failed CICheckResult."""
     items: list[str] = []
     if ci_res.merge_conflict:
-        items.append(_merge_conflict_blocking_issue(pr_number, ci_res.base_branch or "main"))
+        items.append(
+            _merge_conflict_blocking_issue(
+                pr_number, ci_res.base_branch or "main", auto_git=auto_git
+            )
+        )
     failed = [
         c
         for c in ci_res.checks
@@ -966,8 +1028,14 @@ class Coordinator:
                     f"Task #{task_id} has no local worktree directory for CI self-heal"
                 )
 
+            auto_git = (
+                self.db.get_settings().get("auto_worktree", "true") == "true"
+                and is_git_repo(repo_path)
+            )
             ci_summary = _format_ci_failure_summary(pr_number, ci_res)
-            ci_blocking = _format_ci_blocking_issues(ci_res, pr_number=pr_number)
+            ci_blocking = _format_ci_blocking_issues(
+                ci_res, pr_number=pr_number, auto_git=auto_git
+            )
             sys_msg = (
                 f"CI check detected merge conflicts on PR #{pr_number}: {ci_res.summary}. "
                 "Triggering conflict-resolution fix."
@@ -1859,6 +1927,42 @@ class Coordinator:
         settings = self.db.get_settings()
         review_cmd = settings.get("review_command", "")
         repo_is_git = is_git_repo(repo_path)
+        auto_git = settings.get("auto_worktree", "true") == "true" and repo_is_git
+
+        if worktree_path.is_dir() and repo_is_git and await is_merge_in_progress(worktree_path):
+            base_branch = await detect_default_branch(repo_path)
+            conflict_summary = (
+                f"PR #{pr_number} has merge conflicts with `{base_branch}` "
+                "(unresolved merge in worktree)."
+            )
+            conflict_blocking = [
+                _merge_conflict_blocking_issue(pr_number, base_branch, auto_git=auto_git)
+            ]
+            self._record_log(conflict_summary, task_id=task_id)
+            if round_num >= max_rounds:
+                await self._escalate_needs_human(
+                    task,
+                    repo,
+                    issue_num,
+                    pr_number,
+                    f"{conflict_summary}\n\n- {conflict_blocking[0]}",
+                    status="needs_human",
+                    extra_fields={
+                        "last_verdict": "REQUEST_CHANGES",
+                        "last_summary": conflict_summary,
+                        "blocking_issues": conflict_blocking,
+                    },
+                )
+                return True
+            self.db.update_task(
+                task_id,
+                status="fixing",
+                phase="fix",
+                last_verdict="REQUEST_CHANGES",
+                last_summary=conflict_summary,
+                blocking_issues=conflict_blocking,
+            )
+            return False
 
         check_res: CheckResult | None = None
         if worktree_path.is_dir():
@@ -1922,7 +2026,9 @@ class Coordinator:
                 f"PR #{pr_number} has merge conflicts with `{base_branch}` "
                 "(CI checks cannot run until resolved)."
             )
-            conflict_blocking = [_merge_conflict_blocking_issue(pr_number, base_branch)]
+            conflict_blocking = [
+                _merge_conflict_blocking_issue(pr_number, base_branch, auto_git=auto_git)
+            ]
             self._record_log(conflict_summary, task_id=task_id)
             if round_num >= max_rounds:
                 await self._escalate_needs_human(
@@ -2056,7 +2162,9 @@ class Coordinator:
             if ci_res is not None:
                 if ci_res.status == "failed":
                     ci_summary = _format_ci_failure_summary(pr_number, ci_res)
-                    ci_blocking = _format_ci_blocking_issues(ci_res, pr_number=pr_number)
+                    ci_blocking = _format_ci_blocking_issues(
+                        ci_res, pr_number=pr_number, auto_git=auto_git
+                    )
                     self._record_log(ci_summary, task_id=task_id)
                     if round_num >= max_rounds:
                         bullets = "\n".join(f"- {item}" for item in ci_blocking)
@@ -2294,17 +2402,78 @@ class Coordinator:
         auto_git = settings.get("auto_worktree", "true") == "true" and repo_is_git
         branch = str(task.get("branch") or "")
         human_guidance = str(task.get("human_guidance") or "")
+        last_summary = str(task.get("last_summary") or "")
+
+        merge_prep: MergePrepResult | None = None
+        if auto_git and pr_number > 0 and worktree_path.is_dir():
+            merge_active = await is_merge_in_progress(worktree_path)
+            summary_is_conflict = last_summary.strip().lower().startswith(
+                f"pr #{pr_number} has merge conflicts"
+            )
+            base_branch = (
+                _extract_conflict_base_branch(last_summary)
+                or await detect_default_branch(repo_path)
+            )
+            if (
+                merge_active
+                or summary_is_conflict
+                or _guidance_requests_base_merge(human_guidance, base_branch)
+            ):
+                merge_prep = await prepare_base_merge(
+                    worktree_path,
+                    branch=branch,
+                    base_branch=base_branch,
+                )
+                if merge_prep.status == "error":
+                    await self._escalate_needs_human(
+                        task,
+                        repo,
+                        issue_num,
+                        pr_number,
+                        f"Failed to prepare merge of `origin/{base_branch}` into "
+                        f"`{branch}`: {merge_prep.error}",
+                        status="needs_human",
+                        extra_fields={
+                            "last_summary": last_summary,
+                            "blocking_issues": [merge_prep.error],
+                            "human_guidance": "",
+                        },
+                    )
+                    return False
+                if merge_prep.status == "conflicts":
+                    files_note = (
+                        f" ({len(merge_prep.conflicted_files)} conflicted file(s))"
+                        if merge_prep.conflicted_files
+                        else ""
+                    )
+                    self._record_log(
+                        f"Prepared merge of origin/{merge_prep.base_branch} into {branch}"
+                        f"{files_note}; handing conflicts to worker.",
+                        task_id=task_id,
+                    )
+                elif merge_prep.status == "merged_cleanly":
+                    self._record_log(
+                        f"Cleanly merged origin/{merge_prep.base_branch} into {branch}.",
+                        task_id=task_id,
+                    )
+                elif merge_prep.status == "already_up_to_date":
+                    self._record_log(
+                        f"Branch {branch} is already up to date with "
+                        f"origin/{merge_prep.base_branch}.",
+                        task_id=task_id,
+                    )
 
         prompt = build_fix_prompt(
             pr_number,
             round_num,
-            task.get("last_summary") or "",
+            last_summary,
             task.get("blocking_issues") or [],
             worktree_dir=worktree_path if auto_git else None,
             branch=branch,
             auto_git=auto_git,
             issue_number=issue_num,
             human_guidance=human_guidance,
+            merge_prep=merge_prep,
         )
         result = await self._run_turn_with_retries(
             task_id=task_id,
@@ -2355,12 +2524,17 @@ class Coordinator:
             return False
 
         if auto_git and worktree_path.is_dir():
-            default_branch = await detect_default_branch(repo_path)
-            fallback_title = (
-                str(task.get("issue_title") or f"Issue {issue_num}")
-                if pr_number <= 0
-                else f"address PR #{pr_number} review round {round_num}"
+            default_branch = (
+                merge_prep.base_branch
+                if merge_prep is not None
+                else await detect_default_branch(repo_path)
             )
+            if merge_prep is not None and merge_prep.status == "conflicts":
+                fallback_title = f"merge {merge_prep.base_branch} into {branch}"
+            elif pr_number <= 0:
+                fallback_title = str(task.get("issue_title") or f"Issue {issue_num}")
+            else:
+                fallback_title = f"address PR #{pr_number} review round {round_num}"
             commit_msg = format_commit_message(
                 str(out.get("commit_message") or ""),
                 fallback_prefix="fix",

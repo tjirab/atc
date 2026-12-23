@@ -127,7 +127,11 @@ def _classify_escalation(status: str, err_lower: str) -> str:
         return "git_commit_failed"
     if "no commits ahead" in err_lower:
         return "no_changes"
-    if _PR_MERGE_CONFLICT_RE.match(first_line):
+    if (
+        _PR_MERGE_CONFLICT_RE.match(first_line)
+        or "failed to prepare merge" in err_lower
+        or "unresolved merge conflict markers remain" in err_lower
+    ):
         return "pr_merge_conflict"
     if "ci checks failed" in err_lower:
         return "ci_checks_failed"

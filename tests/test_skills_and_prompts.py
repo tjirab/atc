@@ -8,7 +8,13 @@ import pytest
 
 from atc.cli import _resolve_skills_target, main
 from atc.config import DEFAULT_SETTINGS, SKILLS_DIR
-from atc.prompts import build_review_prompt, build_worker_prompt, load_builtin_skill
+from atc.prompts import (
+    build_fix_prompt,
+    build_review_prompt,
+    build_worker_prompt,
+    load_builtin_skill,
+)
+from atc.workflow import MergePrepResult
 
 FORBIDDEN_PERSONAL_STRINGS = (
     "tff#",
@@ -62,7 +68,6 @@ def test_prompt_builders_embed_builtin_or_delegate_to_custom_command() -> None:
 
 
 def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
-    from atc.prompts import build_fix_prompt
     from atc.providers.base import WorkItem
     from atc.workflow import CheckResult
 
@@ -157,14 +162,102 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     fix_conflict_manual = build_fix_prompt(
         556,
         2,
-        "PR #556 has merge conflicts with `main` (CI checks cannot run until resolved).",
-        ["PR #556 has merge conflicts with `main` so remote CI workflows cannot run."],
+        "PR #556 has merge conflicts with `develop` (CI checks cannot run until resolved).",
+        ["PR #556 has merge conflicts with `develop` so remote CI workflows cannot run."],
         auto_git=False,
     )
     assert "PR #556 has merge conflicts that block remote CI and merging (round 2)." in (
         fix_conflict_manual
     )
+    assert "git fetch origin develop && git merge origin/develop" in fix_conflict_manual
     assert "Commit and push to the existing PR branch" in fix_conflict_manual
+
+    fix_prepped_conflicts = build_fix_prompt(
+        556,
+        1,
+        "PR #556 has merge conflicts with `main` (CI checks cannot run until resolved).",
+        ["Resolve conflicts"],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+        merge_prep=MergePrepResult(
+            status="conflicts",
+            base_branch="main",
+            conflicted_files=["manifest.py", "tests/test_bruin.py"],
+        ),
+    )
+    assert (
+        "`atc` has ALREADY fetched `origin/main` and initiated the merge" in fix_prepped_conflicts
+    )
+    assert "- `manifest.py`" in fix_prepped_conflicts
+    assert "- `tests/test_bruin.py`" in fix_prepped_conflicts
+    assert "Do NOT run `git fetch`, `git merge`, `git rebase`, `git commit`, or `git push`" in (
+        fix_prepped_conflicts
+    )
+
+    fix_prepped_conflicts_empty = build_fix_prompt(
+        556,
+        1,
+        "",
+        [],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+        human_guidance="Resolve the merge conflict",
+        merge_prep=MergePrepResult(status="conflicts", base_branch="main", conflicted_files=[]),
+    )
+    assert "Inspect `git status` to identify any unmerged files." in fix_prepped_conflicts_empty
+
+    fix_prepped_clean = build_fix_prompt(
+        556,
+        1,
+        "",
+        [],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+        human_guidance="Resolve the merge conflict",
+        merge_prep=MergePrepResult(status="merged_cleanly", base_branch="main"),
+    )
+    assert "PR #556 was cleanly merged with `origin/main` (round 1)." in fix_prepped_clean
+    assert "Do NOT run `git fetch`, `git merge`, `git rebase`, `git commit`, or `git push`" in (
+        fix_prepped_clean
+    )
+
+    fix_prepped_uptodate = build_fix_prompt(
+        556,
+        1,
+        "",
+        [],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+        human_guidance="Resolve the merge conflict",
+        merge_prep=MergePrepResult(status="already_up_to_date", base_branch="main"),
+    )
+    assert "PR #556 is already up to date with `origin/main` (round 1)." in fix_prepped_uptodate
+    assert "Do NOT run `git merge` or `git rebase`." in fix_prepped_uptodate
+
+    fix_ci_stale_with_merge_prep = build_fix_prompt(
+        556,
+        1,
+        "CI checks failed on PR #556 (1 check(s) failed).",
+        ["CI check failed"],
+        worktree_dir=tmp_path,
+        branch="feat/542-symlinks",
+        auto_git=True,
+        human_guidance="Resolve the merge conflict",
+        merge_prep=MergePrepResult(
+            status="conflicts",
+            base_branch="main",
+            conflicted_files=["manifest.py"],
+        ),
+    )
+    assert "PR #556 has merge conflicts that block remote CI and merging (round 1)." in (
+        fix_ci_stale_with_merge_prep
+    )
+    assert "- `manifest.py`" in fix_ci_stale_with_merge_prep
+    assert "Remote CI checks failed" not in fix_ci_stale_with_merge_prep
 
     fix_review_mentioning_conflict = build_fix_prompt(
         22,
