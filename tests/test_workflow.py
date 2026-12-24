@@ -923,3 +923,148 @@ async def test_prepare_base_merge_and_conflict_marker_guards(tmp_path: Path) -> 
     )
     assert delmod_cp.error == ""
     assert delmod_cp.committed is True
+
+
+def test_format_pr_body_extracts_checklist_from_multisection_template(tmp_path: Path) -> None:
+    # 1) Full multi-section PR template (matching tjirab/tff layout)
+    full_repo = tmp_path / "full_repo"
+    (full_repo / ".github").mkdir(parents=True)
+    (full_repo / ".github" / "pull_request_template.md").write_text(
+        "## Summary\n\n"
+        "<!-- Concise description of the changes introduced by this pull request. -->\n\n"
+        "## Motivation & Context\n\n"
+        "<!-- Problem statement, architectural justification, or feature driver. -->\n\n"
+        "## Structural Changes\n\n"
+        "<!-- Itemized list of functional, architectural, and structural modifications. -->\n"
+        "- \n\n"
+        "## Verification & Quality Gates\n\n"
+        "<!-- Validation checklist enforcing automated testing, linter checks. -->\n"
+        "- [ ] Automated Test Suite: `uv run pytest`\n"
+        "- [ ] Linter & Formatter: `uv run ruff check .`\n"
+        "- [ ] Diff Test Coverage (100%): `uv run diff-cover coverage.xml`\n\n"
+        "## Traceability\n\n"
+        "<!-- Link related issues or architectural decisions (e.g. Closes #123). -->\n"
+        "- Closes #\n",
+        encoding="utf-8",
+    )
+    fail_chk = CheckResult(
+        passed=False,
+        commands=["uv run ruff check .", "uv run pytest -v"],
+        output="boom",
+        duration_seconds=4.2,
+        failed_command="uv run pytest -v",
+    )
+    pass_chk = CheckResult(
+        passed=True,
+        commands=["uv run ruff check .", "uv run pytest -v"],
+        output="ok",
+        duration_seconds=3.1,
+    )
+
+    body = format_pr_body(
+        full_repo,
+        issue_id=526,
+        summary="Fallback summary",
+        changes=["- Updated `health.py`", "**Breaking**: none"],
+        verification_notes=["**Manual**: verified locally", "uv run ty check — PASS"],
+        check_result=fail_chk,
+    )
+    assert body.count("## Summary") == 1
+    assert "## Motivation & Context" not in body
+    assert "## Structural Changes" not in body
+    assert "## Traceability" not in body
+    assert "<!--" not in body
+    assert "- Closes #" not in body
+    assert "- **Breaking**: none" in body
+    assert "- **Manual**: verified locally" in body
+    assert (
+        "## Checklist\n\n"
+        "- [ ] Automated Test Suite: `uv run pytest`\n"
+        "- [ ] Linter & Formatter: `uv run ruff check .`\n"
+        "- [ ] Diff Test Coverage (100%): `uv run diff-cover coverage.xml`\n\n"
+        "Closes #526\n"
+    ) in body
+
+    updated = update_pr_body_verification(body, pass_chk)
+    assert "**PASS** (3.1s)" in updated
+    assert "**FAIL**" not in updated
+    assert "- **Manual**: verified locally" in updated
+    assert (
+        "## Checklist\n\n"
+        "- [ ] Automated Test Suite: `uv run pytest`\n"
+        "- [ ] Linter & Formatter: `uv run ruff check .`\n"
+        "- [ ] Diff Test Coverage (100%): `uv run diff-cover coverage.xml`\n\n"
+        "Closes #526\n"
+    ) in updated
+
+    # 2) Non-checklist checkbox section excluded while checklist section is kept
+    mixed_repo = tmp_path / "mixed_repo"
+    (mixed_repo / ".github").mkdir(parents=True)
+    (mixed_repo / ".github" / "PULL_REQUEST_TEMPLATE.md").write_text(
+        "## Type of Change\n\n"
+        "- [ ] Bug fix\n"
+        "- [ ] New feature\n\n"
+        "## Checklist\n\n"
+        "- [ ] Tests pass\n",
+        encoding="utf-8",
+    )
+    mixed_body = format_pr_body(mixed_repo, issue_id=7, summary="Fix X")
+    assert "Bug fix" not in mixed_body
+    assert "New feature" not in mixed_body
+    assert "## Checklist\n\n- [ ] Tests pass\n\nCloses #7\n" in mixed_body
+
+    # 3) Multi-section template with no checklist sections omits ## Checklist
+    no_check_repo = tmp_path / "no_check_repo"
+    (no_check_repo / ".github").mkdir(parents=True)
+    (no_check_repo / ".github" / "pull_request_template.md").write_text(
+        "## Description\n\nDescribe changes.\n\n## Related Issues\n\n- Closes #\n",
+        encoding="utf-8",
+    )
+    no_check_body = format_pr_body(no_check_repo, issue_id=8, summary="Clean docs")
+    assert "## Checklist" not in no_check_body
+    assert no_check_body == "## Summary\n\nClean docs\n\nCloses #8\n"
+
+    # 4) Comments, code fences (backticks & tildes), empty checkboxes, and nested normalization
+    edge_repo = tmp_path / "edge_repo"
+    (edge_repo / ".github").mkdir(parents=True)
+    (edge_repo / ".github" / "pull_request_template.md").write_text(
+        "<!--\n- [ ] ignored inside comment\n-->\n"
+        "## Checklist\n\n"
+        "```markdown\n"
+        "- [ ] ignored inside backtick fence\n"
+        "```\n"
+        "~~~markdown\n"
+        "- [ ] ignored inside tilde fence\n"
+        "~~~\n"
+        "- [ ] \n"
+        "  * [X] Top item\n"
+        "    + [ ] Nested item\n",
+        encoding="utf-8",
+    )
+    edge_body = format_pr_body(edge_repo, issue_id=9, summary="Edge cases")
+    assert "ignored inside comment" not in edge_body
+    assert "ignored inside backtick fence" not in edge_body
+    assert "ignored inside tilde fence" not in edge_body
+    assert (
+        "## Checklist\n\n"
+        "- [x] Top item\n"
+        "  - [ ] Nested item\n\n"
+        "Closes #9\n"
+    ) in edge_body
+
+    # 5) Empty/bullet-only changes fall back to summary and preserve bold markdown
+    bold_repo = tmp_path / "bold_repo"
+    bold_repo.mkdir()
+    bold_body = format_pr_body(
+        bold_repo,
+        issue_id=10,
+        summary="Fallback",
+        changes=["-", "  *  ", "**Note**: keep bold", "- **Item**: keep nested bold"],
+    )
+    assert bold_body == (
+        "## Summary\n\n"
+        "- **Note**: keep bold\n"
+        "- **Item**: keep nested bold\n\n"
+        "Closes #10\n"
+    )
+
