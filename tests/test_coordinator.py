@@ -3665,4 +3665,187 @@ async def test_auto_git_followup_and_prereview_merge_prep_end_to_end(
     assert "Inspect `git status` to identify any unmerged files." in agent_sync.requests[4].prompt
 
 
+@pytest.mark.asyncio
+async def test_live_stage_progression_during_execution(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    wt_dir = tmp_path / "wt-1"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "stage_live.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("auto_worktree", "false")
+    db.set_setting("ci_checks_enabled", "false")
+    repo = db.add_repo("alpha", str(repo_dir), max_rounds=3)
+
+    observed_stages: list[str] = []
+
+    class StageEmittingAgent(FakeAgentProvider):
+        async def run_turn(self, request, on_event=None):
+            self.requests.append(request)
+            is_review = request.schema_path == coord.review_schema_path
+            if not is_review:
+                steps = [
+                    (1, "tool", "read_file", {"Path": "README.md"}),
+                    (2, "tool", "read_file", {"Path": "src/main.py"}),
+                    (3, "tool", "edit_file", {"Path": "src/main.py"}),
+                    (4, "tool", "run_command", {"CommandLine": "uv run pytest -q"}),
+                ]
+                for idx, stype, tool, params in steps:
+                    if on_event:
+                        await on_event(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_index": idx,
+                                    "step_type": stype,
+                                    "tool_name": tool,
+                                    "state": "DONE",
+                                    "duration_seconds": 0.1,
+                                    "tool_info": {"parameters": params},
+                                },
+                            }
+                        )
+                    cur = db.get_task(task["id"])
+                    assert cur is not None
+                    observed_stages.append(cur["stage"])
+                return AgentTurnResult(
+                    status="SUCCESS",
+                    conversation_id="conv-stage",
+                    structured_output={
+                        "status": "done",
+                        "pr_number": 7,
+                        "pr_url": "https://github.com/o/r/pull/7",
+                        "branch": "feat/7-stage",
+                        "worktree_dir": str(wt_dir),
+                        "summary": "Implemented with tests",
+                    },
+                    response_text="",
+                    usage=TokenUsage(10, 5, 0, 0, 15),
+                    duration_seconds=0.2,
+                    num_turns=4,
+                )
+            cur = db.get_task(task["id"])
+            assert cur is not None
+            observed_stages.append(cur["stage"])
+            return AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="conv-rev",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "summary": "LGTM",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.1,
+                num_turns=1,
+            )
+
+    provider = FakeTaskProvider([WorkItem(id="7", title="Stage tracking", url="")])
+    agent = StageEmittingAgent("agy", make_quota(), [])
+    agents, providers = make_registries([agent], provider)
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+
+    task = await coord.trigger_issue(repo["id"], 7)
+    assert task["stage"] == "triage"
+    await coord._execute_task(task)
+
+    assert observed_stages == ["triage", "plan", "implement", "test", "review"]
+    final_task = db.get_task(task["id"])
+    assert final_task is not None
+    assert final_task["status"] == "approved"
+    assert final_task["phase"] == "done"
+    assert final_task["stage"] == "done"
+    assert final_task["progress"]["percent"] == 100
+
+
+@pytest.mark.asyncio
+async def test_mark_task_done_cleanup_and_guards(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "mark_done.db")
+    repo = db.add_repo("alpha", str(repo_dir), max_rounds=3)
+
+    provider = FakeTaskProvider([WorkItem(id="26", title="Skip me", url="")])
+    agent = FakeAgentProvider("agy", make_quota(), [])
+    agents, providers = make_registries([agent], provider)
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+
+    # 1) Mark a needs_human task done with a note
+    t_nh = db.create_task(
+        repo["id"],
+        26,
+        issue_title="Skip me",
+        status="needs_human",
+        phase="implement",
+        stage="test",
+    )
+    db.update_task(
+        t_nh["id"],
+        error_message="Hook failed",
+        blocking_issues=["Fix lint"],
+        human_guidance="Try again",
+    )
+    coord.repo_queues[str(repo["id"])] = [{"number": 26, "title": "Skip me"}]
+
+    updated = await coord.mark_task_done(t_nh["id"], note="Superseded by PR #29")
+    assert updated["status"] == "done"
+    assert updated["phase"] == "done"
+    assert updated["stage"] == "done"
+    assert updated["error_message"] == ""
+    assert updated["blocking_issues"] == []
+    assert updated["human_guidance"] == ""
+    assert updated["last_summary"] == "Manually marked as done: Superseded by PR #29"
+    assert updated["finished_at"] is not None
+    assert updated["progress"]["detail"] == "Done · Marked manually"
+    assert coord.repo_queues[str(repo["id"])] == []
+    assert ("26", "auto-needs-human", None) in provider.transitions
+    assert ("26", "auto-in-progress", None) in provider.transitions
+
+    msgs = db.list_task_messages(t_nh["id"])
+    assert len(msgs) == 1
+    assert msgs[0]["role"] == "system"
+    assert msgs[0]["mode"] == "done"
+    assert "Superseded by PR #29" in msgs[0]["content"]
+
+    assert db.find_resumable_task() is None
+    assert db.find_queued_task() is None
+    assert db.has_active_task_for_issue(repo["id"], 26) is False
+
+    # 2) Mark a queued task done without a note (cleans queue_label)
+    t_q = db.create_task(repo["id"], 27, issue_title="Drop queued", status="queued")
+    provider.transitions.clear()
+    updated_q = await coord.mark_task_done(t_q["id"])
+    assert updated_q["status"] == "done"
+    assert updated_q["last_summary"] == "Manually marked as done."
+    assert ("27", "auto-ready", None) in provider.transitions
+
+    # 3) Mark a waiting_quota task done (cleans in_progress_label & queue_label)
+    t_wq = db.create_task(repo["id"], 28, issue_title="Drop quota", status="waiting_quota")
+    provider.transitions.clear()
+    updated_wq = await coord.mark_task_done(t_wq["id"])
+    assert updated_wq["status"] == "done"
+    assert ("28", "auto-in-progress", None) in provider.transitions
+    assert ("28", "auto-ready", None) in provider.transitions
+
+    # 4) Guards: missing -> LookupError, already done/approved -> ValueError, active -> Conflict
+    with pytest.raises(LookupError):
+        await coord.mark_task_done(999999)
+
+    with pytest.raises(ValueError, match="already done"):
+        await coord.mark_task_done(t_nh["id"])
+
+    t_app = db.create_task(repo["id"], 29, status="approved", phase="done")
+    with pytest.raises(ValueError, match="already approved"):
+        await coord.mark_task_done(t_app["id"])
+
+    t_act = db.create_task(repo["id"], 30, status="implementing", phase="implement")
+    coord.active_task_id = t_act["id"]
+    with pytest.raises(CoordinatorConflictError, match="currently running"):
+        await coord.mark_task_done(t_act["id"])
+    coord.active_task_id = None
+
+
 

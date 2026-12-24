@@ -21,9 +21,37 @@
     {% if task.status in ['needs_human', 'failed', 'cancelled'] %}
       <button class="btn-primary" onclick="retryTask({{ task.id }})">Retry Task</button>
     {% endif %}
+    {% if task.status not in ['approved', 'done'] %}
+      <button type="button" class="btn-sm" id="mark-done-btn" onclick="markTaskDone({{ task.id }})"{% if active_task_id == task.id %} disabled{% endif %}>Mark as Done</button>
+    {% endif %}
     {% include "_theme_switcher.html" %}
   </div>
 </div>
+
+{% if task.progress %}
+{% set prog = task.progress %}
+<div class="card" id="task-progress-card">
+  <div class="row-flex" style="margin-bottom:4px;">
+    <h2 class="card-title" style="margin:0;">Task Progress</h2>
+    <span class="mono muted" id="task-progress-detail" style="font-size:12px;">{{ prog.detail }}</span>
+    <div class="spacer"></div>
+    <span class="mono muted" id="task-progress-counter" style="font-size:12px;">Step {{ prog.current_index + 1 }}/{{ prog.total_stages }} · {{ prog.percent }}%</span>
+  </div>
+  <div id="task-progress-stepper">
+    <div class="phase-stepper" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ prog.percent }}" aria-label="{{ prog.detail }}">
+      {% for st in prog.steps %}
+      <div class="phase-step phase-step-{{ st.state }}" data-stage="{{ st.key }}" title="{{ st.label }}: {{ st.state }}">
+        <div class="phase-step-bar"></div>
+        <div class="phase-step-meta">
+          <span class="phase-step-icon" aria-hidden="true">{% if st.state == 'completed' %}✓{% elif st.state == 'active' %}●{% elif st.state == 'halted' %}!{% elif st.state == 'cancelled' %}×{% elif st.state == 'paused' %}⏸{% elif st.state == 'queued' %}○{% else %}·{% endif %}</span>
+          <span class="phase-step-label">{{ st.label }}</span>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+{% endif %}
 
 {% if escalation %}
 <div class="card escalation-card escalation-card-{{ escalation.severity }}">
@@ -54,6 +82,14 @@
       <div class="cta-retry-row">
         <input id="retry-guidance" type="text" placeholder="Optional instructions for the agent (e.g. 'Sync extras with uv sync --all-extras and re-run tests')..." />
         <button type="button" class="btn-primary" onclick="retryTask({{ task.id }}, document.getElementById('retry-guidance').value)">Retry Task</button>
+      </div>
+    </div>
+
+    <div class="cta-retry-box">
+      <div style="font-size:13px;"><strong>No further action needed?</strong> <span class="muted">Mark this task manually as done so it is clear no further attention is required.</span></div>
+      <div class="cta-retry-row">
+        <input id="mark-done-note" type="text" placeholder="Optional closing note (e.g. 'Merged manually' or 'Superseded')..." />
+        <button type="button" onclick="markTaskDone({{ task.id }}, document.getElementById('mark-done-note').value)">Mark as Done</button>
       </div>
     </div>
 
@@ -655,6 +691,27 @@
       showToast(err.message, true);
     }
   }
+  async function markTaskDone(taskId, note = '') {
+    try {
+      const payload = note && note.trim() ? { note: note.trim() } : {};
+      await apiPost(`/api/tasks/${taskId}/done`, payload);
+      showToast(`Marked task #${taskId} as done`);
+      setTimeout(() => window.location.reload(), 350);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+  function updateTaskProgressUI(progress) {
+    if (!progress || !Array.isArray(progress.steps)) return;
+    const detailEl = document.getElementById('task-progress-detail');
+    const counterEl = document.getElementById('task-progress-counter');
+    const stepperEl = document.getElementById('task-progress-stepper');
+    if (detailEl) detailEl.textContent = progress.detail || '';
+    if (counterEl) {
+      counterEl.textContent = `Step ${Number(progress.current_index || 0) + 1}/${Number(progress.total_stages || 6)} · ${Number(progress.percent || 0)}%`;
+    }
+    if (stepperEl) stepperEl.innerHTML = renderPhaseStepperHtml(progress);
+  }
   function setTurnView(turnId, mode) {
     const wf = document.getElementById(`wf-panel-${turnId}`);
     const tbl = document.getElementById(`tbl-panel-${turnId}`);
@@ -883,7 +940,15 @@
         if (liveStatus && ev.message) liveStatus.textContent = ev.message;
         if (liveTokens && ev.tokens) liveTokens.textContent = `${fmtNum(ev.tokens.total_tokens)} tok`;
       } else if (ev.type === 'state' && ev.snapshot) {
+        const snapTask = (ev.snapshot.active_task && ev.snapshot.active_task.id === TASK_ID)
+          ? ev.snapshot.active_task
+          : (ev.snapshot.tasks || []).find(t => t.id === TASK_ID);
+        if (snapTask && snapTask.progress) {
+          updateTaskProgressUI(snapTask.progress);
+        }
         const activeNow = ev.snapshot.active_task_id === TASK_ID;
+        const markDoneBtn = document.getElementById('mark-done-btn');
+        if (markDoneBtn) markDoneBtn.disabled = activeNow;
         if (isTaskActive && !activeNow && reloadOnFinish) {
           isTaskActive = false;
           reloadOnFinish = false;

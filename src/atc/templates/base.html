@@ -175,7 +175,7 @@
     .badge-running, .badge-implementing, .badge-reviewing, .badge-fixing {
       background: var(--sky-bg); color: var(--sky); border-color: var(--sky-border);
     }
-    .badge-approved, .badge-idle, .badge-success {
+    .badge-approved, .badge-done, .badge-idle, .badge-success {
       background: var(--sage-bg); color: var(--sage); border-color: var(--sage-border);
     }
     .badge-waiting_quota, .badge-draining, .badge-queued, .badge-paused {
@@ -430,9 +430,161 @@
     .badge-skipped {
       background: var(--lilac-bg); color: var(--lilac); border-color: var(--lilac-border);
     }
+    /* 6-phase task progress stepper & compact mini progress bar */
+    @keyframes phasePulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.52; }
+    }
+    .phase-stepper {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 6px;
+      margin: 10px 0;
+    }
+    .phase-step {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .phase-step-bar {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--track-bg);
+      border: 1px solid var(--track-border);
+      transition: background 0.25s ease, border-color 0.25s ease;
+    }
+    .phase-step-meta {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .phase-step-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 14px;
+      border-radius: 999px;
+      font-size: 9px;
+      line-height: 1;
+      flex-shrink: 0;
+      border: 1px solid var(--track-border);
+      background: var(--track-bg);
+      color: var(--muted);
+    }
+    .phase-step-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .phase-step-completed .phase-step-bar {
+      background: var(--sage);
+      border-color: var(--sage-border);
+    }
+    .phase-step-completed .phase-step-icon {
+      background: var(--sage-bg);
+      border-color: var(--sage-border);
+      color: var(--sage);
+    }
+    .phase-step-completed .phase-step-label {
+      color: var(--text);
+    }
+    .phase-step-active .phase-step-bar {
+      background: var(--sky);
+      border-color: var(--sky-border);
+      animation: phasePulse 1.8s ease-in-out infinite;
+    }
+    .phase-step-active .phase-step-icon {
+      background: var(--sky-bg);
+      border-color: var(--sky-border);
+      color: var(--sky);
+    }
+    .phase-step-active .phase-step-label {
+      color: var(--sky);
+      font-weight: 600;
+    }
+    .phase-step-queued .phase-step-bar,
+    .phase-step-paused .phase-step-bar,
+    .phase-step-cancelled .phase-step-bar {
+      background: var(--apricot);
+      border-color: var(--apricot-border);
+    }
+    .phase-step-queued .phase-step-icon,
+    .phase-step-paused .phase-step-icon,
+    .phase-step-cancelled .phase-step-icon {
+      background: var(--apricot-bg);
+      border-color: var(--apricot-border);
+      color: var(--apricot);
+    }
+    .phase-step-queued .phase-step-label,
+    .phase-step-paused .phase-step-label,
+    .phase-step-cancelled .phase-step-label {
+      color: var(--apricot);
+      font-weight: 600;
+    }
+    .phase-step-halted .phase-step-bar {
+      background: var(--danger);
+      border-color: var(--danger-border);
+    }
+    .phase-step-halted .phase-step-icon {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+    .phase-step-halted .phase-step-label {
+      color: var(--danger);
+      font-weight: 600;
+    }
+    .phase-mini {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 132px;
+      max-width: 190px;
+    }
+    .phase-mini-track {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 3px;
+    }
+    .phase-mini-seg {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--track-bg);
+      border: 1px solid var(--track-border);
+    }
+    .phase-mini-seg-completed { background: var(--sage); border-color: var(--sage-border); }
+    .phase-mini-seg-active {
+      background: var(--sky);
+      border-color: var(--sky-border);
+      animation: phasePulse 1.8s ease-in-out infinite;
+    }
+    .phase-mini-seg-queued,
+    .phase-mini-seg-paused,
+    .phase-mini-seg-cancelled { background: var(--apricot); border-color: var(--apricot-border); }
+    .phase-mini-seg-halted { background: var(--danger); border-color: var(--danger-border); }
+    .phase-mini-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .phase-step-active .phase-step-bar,
+      .phase-mini-seg-active { animation: none; }
+    }
     @media (max-width: 780px) {
       .wf-axis, .wf-row { grid-template-columns: 1fr; gap: 4px; }
       .wf-val { text-align: left; }
+      .phase-stepper { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
   </style>
 </head>
@@ -536,6 +688,51 @@
       if (s < 60) return s + 's';
       const m = Math.floor(s / 60), rem = s % 60;
       return m + 'm ' + rem + 's';
+    }
+    function phaseStepGlyph(state) {
+      switch (state) {
+        case 'completed': return '✓';
+        case 'active': return '●';
+        case 'halted': return '!';
+        case 'cancelled': return '×';
+        case 'paused': return '⏸';
+        case 'queued': return '○';
+        default: return '·';
+      }
+    }
+    function renderPhaseStepperHtml(progress) {
+      if (!progress || !Array.isArray(progress.steps)) return '';
+      const stepsHtml = progress.steps.map(st => {
+        const state = st.state || 'pending';
+        return `
+          <div class="phase-step phase-step-${escHtml(state)}" data-stage="${escHtml(st.key)}" title="${escHtml(st.label)}: ${escHtml(state)}">
+            <div class="phase-step-bar"></div>
+            <div class="phase-step-meta">
+              <span class="phase-step-icon" aria-hidden="true">${phaseStepGlyph(state)}</span>
+              <span class="phase-step-label">${escHtml(st.label)}</span>
+            </div>
+          </div>`;
+      }).join('');
+      return `<div class="phase-stepper" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Number(progress.percent || 0)}" aria-label="${escHtml(progress.detail || progress.current_label || 'Task progress')}">${stepsHtml}</div>`;
+    }
+    function renderPhaseMiniHtml(progress, task) {
+      if (!progress || !Array.isArray(progress.steps)) {
+        const fallbackPhase = task ? `${task.phase || '-'} (${task.round || 1}/${task.max_rounds || 3})` : '-';
+        return `<span class="mono">${escHtml(fallbackPhase)}</span>`;
+      }
+      const segsHtml = progress.steps.map(st => {
+        const state = st.state || 'pending';
+        return `<span class="phase-mini-seg phase-mini-seg-${escHtml(state)}" title="${escHtml(st.label)}: ${escHtml(state)}"></span>`;
+      }).join('');
+      const lbl = progress.detail || progress.current_label || '';
+      const roundNote = (task && progress.state !== 'completed' && !lbl.includes('Round'))
+        ? ` · r${task.round}/${task.max_rounds}`
+        : '';
+      return `
+        <div class="phase-mini" title="${escHtml(lbl)} (${Number(progress.percent || 0)}%)">
+          <div class="phase-mini-track">${segsHtml}</div>
+          <div class="phase-mini-label">${escHtml(progress.current_label || '')}${escHtml(roundNote)} <span class="muted">(${Number(progress.percent || 0)}%)</span></div>
+        </div>`;
     }
     async function apiPost(url, body = {}) {
       const res = await fetch(url, {
