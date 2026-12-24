@@ -3848,4 +3848,71 @@ async def test_mark_task_done_cleanup_and_guards(tmp_path: Path) -> None:
     coord.active_task_id = None
 
 
+@pytest.mark.asyncio
+async def test_mark_task_done_atomic_before_provider_await_and_retry_review_stage(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "alpha"
+    wt_dir = tmp_path / "wt-12"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingTransitionProvider(FakeTaskProvider):
+        async def transition_item(
+            self, workspace: Path, item_id: str, remove_tag: str | None, add_tag: str | None
+        ) -> None:
+            started.set()
+            await release.wait()
+            await super().transition_item(workspace, item_id, remove_tag, add_tag)
+
+    db = Database(tmp_path / "atomic_done.db")
+    repo = db.add_repo("alpha", str(repo_dir), max_rounds=3)
+    provider = BlockingTransitionProvider([WorkItem(id="40", title="Race me", url="")])
+    agent = FakeAgentProvider("agy", make_quota(), [])
+    agents, providers = make_registries([agent], provider)
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+
+    # 1) TOCTOU prevention: DB update and queue pruning commit before provider await
+    queued_task = db.create_task(repo["id"], 40, issue_title="Race me", status="queued")
+    coord.repo_queues[str(repo["id"])] = [{"number": 40, "title": "Race me"}]
+
+    first = asyncio.create_task(coord.mark_task_done(queued_task["id"], note="No longer needed"))
+    await started.wait()
+
+    mid_state = db.get_task(queued_task["id"])
+    assert mid_state is not None
+    assert mid_state["status"] == "done"
+    assert db.find_queued_task() is None
+    assert coord.repo_queues[str(repo["id"])] == []
+
+    with pytest.raises(ValueError, match="already done"):
+        await coord.mark_task_done(queued_task["id"])
+
+    release.set()
+    res = await first
+    assert res["status"] == "done"
+    assert ("40", "auto-ready", None) in provider.transitions
+    assert len(db.list_task_messages(queued_task["id"])) == 1
+
+    # 2) retry_task with existing PR and no guidance sets next_phase='review' and stage='review'
+    pr_task = db.create_task(
+        repo["id"],
+        41,
+        issue_title="Retry review stage",
+        status="needs_human",
+        phase="review",
+        stage="test",
+        round_num=1,
+        max_rounds=3,
+    )
+    db.update_task(pr_task["id"], pr_number=12, worktree_dir=str(wt_dir))
+    retried = await coord.retry_task(pr_task["id"])
+    assert retried["status"] == "queued"
+    assert retried["phase"] == "review"
+    assert retried["stage"] == "review"
+
+
 

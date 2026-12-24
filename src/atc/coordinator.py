@@ -68,6 +68,16 @@ _CONFLICT_GUIDANCE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_MERGE_PREFIX_RE = re.compile(r"\b(?:do\s+not|don't|never)\s+$", re.IGNORECASE)
+_DONE_CLEANUP_LABEL_FIELDS: dict[str, tuple[str, ...]] = {
+    "queued": ("queue_label",),
+    "implementing": ("in_progress_label", "queue_label"),
+    "reviewing": ("in_progress_label", "queue_label"),
+    "fixing": ("in_progress_label", "queue_label"),
+    "waiting_quota": ("in_progress_label", "queue_label"),
+    "needs_human": ("needs_human_label", "in_progress_label"),
+    "failed": ("needs_human_label", "in_progress_label"),
+    "cancelled": ("needs_human_label", "in_progress_label"),
+}
 
 
 def _utc_iso() -> str:
@@ -630,19 +640,56 @@ class Coordinator:
 
         repo = self.db.get_repo(int(task["repo_id"]))
         prev_status = str(task["status"])
-        if repo and Path(str(repo["path"])).is_dir():
-            if prev_status == "queued":
-                raw_labels = [repo.get("queue_label")]
-            elif prev_status in ("implementing", "reviewing", "fixing", "waiting_quota"):
-                raw_labels = [repo.get("in_progress_label"), repo.get("queue_label")]
-            elif prev_status in ("needs_human", "failed", "cancelled"):
-                raw_labels = [repo.get("needs_human_label"), repo.get("in_progress_label")]
-            else:
-                raw_labels = []
+        clean_note = note.strip()
+        summary = (
+            f"Manually marked as done: {clean_note}"
+            if clean_note
+            else (str(task.get("last_summary") or "").strip() or "Manually marked as done.")
+        )
+        msg_text = (
+            f"Manually marked as done: {clean_note}"
+            if clean_note
+            else "Manually marked as done — no further attention required."
+        )
 
+        # Persist the terminal transition and prune caches before any await so
+        # _run_loop() and concurrent callers cannot race on this task.
+        updated = self.db.update_task(
+            task_id,
+            status="done",
+            phase="done",
+            stage="done",
+            error_message="",
+            blocking_issues=[],
+            human_guidance="",
+            last_summary=summary,
+            finished_at=_utc_iso(),
+        )
+        assert updated is not None
+        self.db.add_task_message(task_id, role="system", content=msg_text, mode="done")
+        if repo:
+            queue_key = str(repo["id"])
+            if queue_key in self.repo_queues:
+                issue_num = int(task["issue_number"])
+                self.repo_queues[queue_key] = [
+                    item
+                    for item in self.repo_queues[queue_key]
+                    if int(item.get("number") or 0) != issue_num
+                ]
+
+        self._record_log(
+            f"Manually marked task #{task_id} ({updated['repo_name']}#"
+            f"{updated['issue_number']}) as done.",
+            task_id=task_id,
+            update_activity=False,
+        )
+        self._broadcast_state()
+
+        if repo and Path(str(repo["path"])).is_dir():
+            label_fields = _DONE_CLEANUP_LABEL_FIELDS.get(prev_status, ())
             labels_to_remove: list[str] = []
-            for lbl in raw_labels:
-                clean_lbl = str(lbl or "").strip()
+            for field in label_fields:
+                clean_lbl = str(repo.get(field) or "").strip()
                 if clean_lbl and clean_lbl not in labels_to_remove:
                     labels_to_remove.append(clean_lbl)
 
@@ -656,46 +703,6 @@ class Coordinator:
                                 repo_path, str(task["issue_number"]), lbl, None
                             )
 
-            queue_key = str(repo["id"])
-            if queue_key in self.repo_queues:
-                issue_num = int(task["issue_number"])
-                self.repo_queues[queue_key] = [
-                    item
-                    for item in self.repo_queues[queue_key]
-                    if int(item.get("number") or 0) != issue_num
-                ]
-
-        clean_note = note.strip()
-        summary = (
-            f"Manually marked as done: {clean_note}"
-            if clean_note
-            else (str(task.get("last_summary") or "").strip() or "Manually marked as done.")
-        )
-        updated = self.db.update_task(
-            task_id,
-            status="done",
-            phase="done",
-            stage="done",
-            error_message="",
-            blocking_issues=[],
-            human_guidance="",
-            last_summary=summary,
-            finished_at=_utc_iso(),
-        )
-        assert updated is not None
-        msg_text = (
-            f"Manually marked as done: {clean_note}"
-            if clean_note
-            else "Manually marked as done — no further attention required."
-        )
-        self.db.add_task_message(task_id, role="system", content=msg_text, mode="done")
-        self._record_log(
-            f"Manually marked task #{task_id} ({updated['repo_name']}#"
-            f"{updated['issue_number']}) as done.",
-            task_id=task_id,
-            update_activity=False,
-        )
-        self._broadcast_state()
         return updated
 
     async def _run_manual_task_wrapper(self, task: dict[str, Any]) -> None:
