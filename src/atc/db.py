@@ -12,6 +12,7 @@ from typing import Any
 
 from atc.config import DEFAULT_SETTINGS
 from atc.escalation import analyze_escalation
+from atc.progress import build_task_progress
 
 RESUMABLE_STATUSES = ("implementing", "reviewing", "fixing", "waiting_quota")
 ACTIVE_TASK_STATUSES = ("queued", "implementing", "reviewing", "fixing", "waiting_quota")
@@ -102,6 +103,7 @@ class Database:
                     issue_url TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL,
                     phase TEXT NOT NULL,
+                    stage TEXT NOT NULL DEFAULT '',
                     round INTEGER NOT NULL DEFAULT 1,
                     max_rounds INTEGER NOT NULL DEFAULT 3,
                     worker_conv_id TEXT NOT NULL DEFAULT '',
@@ -208,6 +210,7 @@ class Database:
             "tasks": [
                 ("source_provider", "TEXT NOT NULL DEFAULT 'github'"),
                 ("human_guidance", "TEXT NOT NULL DEFAULT ''"),
+                ("stage", "TEXT NOT NULL DEFAULT ''"),
             ],
             "turns": [
                 ("agent_provider", "TEXT NOT NULL DEFAULT 'agy'"),
@@ -443,18 +446,28 @@ class Database:
         issue_url: str = "",
         status: str = "queued",
         phase: str = "implement",
+        stage: str = "",
         round_num: int = 1,
         max_rounds: int = 3,
     ) -> dict[str, Any]:
         """Insert a task row and return the enriched task dict."""
         now = utc_now_iso()
+        resolved_stage = stage or (
+            "review"
+            if phase == "review"
+            else (
+                "done"
+                if status in ("approved", "done")
+                else ("implement" if phase == "fix" else "triage")
+            )
+        )
         with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO tasks (
                     repo_id, source_provider, issue_number, issue_title, issue_url,
-                    status, phase, round, max_rounds, started_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, phase, stage, round, max_rounds, started_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     repo_id,
@@ -464,6 +477,7 @@ class Database:
                     issue_url,
                     status,
                     phase,
+                    resolved_stage,
                     round_num,
                     max_rounds,
                     now,
@@ -516,6 +530,7 @@ class Database:
             item["escalation_title"] = esc["title"] if esc else ""
         else:
             item["escalation_title"] = ""
+        item["progress"] = build_task_progress(item)
         return item
 
     def update_task(self, task_id: int, **fields: Any) -> dict[str, Any] | None:
@@ -525,6 +540,7 @@ class Database:
             "issue_url",
             "status",
             "phase",
+            "stage",
             "round",
             "max_rounds",
             "worker_conv_id",
@@ -1544,6 +1560,8 @@ class Database:
 
         task_waterfall = self._build_task_waterfall(task, enriched_turns)
         diagnostics = self._build_task_diagnostics(task, enriched_turns, task_waterfall)
+        if not task.get("stage") and steps:
+            task["progress"] = build_task_progress(task, steps=steps)
 
         return {
             "task": task,
@@ -2269,6 +2287,7 @@ class Database:
                 SELECT
                     COUNT(*) AS total_tasks,
                     SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
+                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_count,
                     SUM(CASE WHEN status = 'needs_human' THEN 1 ELSE 0 END) AS needs_human_count,
                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
                     SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
@@ -2320,6 +2339,7 @@ class Database:
         return {
             "total_tasks": int(task_counts["total_tasks"] or 0),
             "approved_count": int(task_counts["approved_count"] or 0),
+            "done_count": int(task_counts["done_count"] or 0),
             "needs_human_count": int(task_counts["needs_human_count"] or 0),
             "failed_count": int(task_counts["failed_count"] or 0),
             "cancelled_count": int(task_counts["cancelled_count"] or 0),

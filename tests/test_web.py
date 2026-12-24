@@ -502,3 +502,95 @@ def test_task_detail_followup_chat_and_check_ci_endpoints(tmp_path: Path) -> Non
             coord._manual_task.cancel()
 
 
+def test_task_progress_bar_and_manual_mark_done_api(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir), max_rounds=3)
+    task = db.create_task(
+        repo["id"],
+        26,
+        issue_title="Task no longer needed",
+        status="needs_human",
+        phase="implement",
+        stage="test",
+        round_num=1,
+        max_rounds=3,
+    )
+    db.update_task(task["id"], error_message="Pre-push hook failed")
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # Dashboard template includes progress helpers, done filter, and markTaskDone action
+        r_home = client.get("/")
+        assert r_home.status_code == 200
+        assert "renderPhaseStepperHtml" in r_home.text
+        assert "renderPhaseMiniHtml" in r_home.text
+        assert "markTaskDone" in r_home.text
+        assert '<option value="done">done</option>' in r_home.text
+
+        # /api/state attaches 6-stage progress payload
+        r_state = client.get("/api/state")
+        assert r_state.status_code == 200
+        state_task = r_state.json()["tasks"][0]
+        assert len(state_task["progress"]["steps"]) == 6
+        assert state_task["progress"]["current_stage"] == "test"
+
+        # Task detail page shows progress card with all 6 stages and Mark as Done controls
+        r_detail = client.get(f"/tasks/{task['id']}")
+        assert r_detail.status_code == 200
+        for token in (
+            'id="task-progress-card"',
+            "Triaging",
+            "Planning",
+            "Implementing",
+            "Testing",
+            "Reviewing",
+            "Done",
+            'id="mark-done-btn"',
+            'id="mark-done-note"',
+            "Stopped at Testing · Round 1/3",
+        ):
+            assert token in r_detail.text
+
+        # Missing task -> 404
+        assert client.post("/api/tasks/999999/done", json={}).status_code == 404
+
+        # Active task -> 409
+        coord.active_task_id = task["id"]
+        assert client.post(f"/api/tasks/{task['id']}/done", json={}).status_code == 409
+        coord.active_task_id = None
+
+        # Mark as done -> 200, updates KPIs and clears escalation banner
+        r_done = client.post(
+            f"/api/tasks/{task['id']}/done",
+            json={"note": "Already fixed upstream"},
+        )
+        assert r_done.status_code == 200
+        done_body = r_done.json()
+        assert done_body["task"]["status"] == "done"
+        assert done_body["task"]["stage"] == "done"
+        assert done_body["task"]["progress"]["percent"] == 100
+        assert done_body["snapshot"]["kpis"]["done_count"] == 1
+        assert done_body["snapshot"]["kpis"]["needs_human_count"] == 0
+        assert done_body["snapshot"]["kpis"]["approved_count"] == 0
+
+        # Calling done again -> 400
+        assert client.post(f"/api/tasks/{task['id']}/done", json={}).status_code == 400
+
+        # Re-rendered detail page hides Mark as Done & escalation card, shows Done · Marked manually
+        r_after = client.get(f"/tasks/{task['id']}")
+        assert r_after.status_code == 200
+        assert 'id="mark-done-btn"' not in r_after.text
+        assert 'class="card escalation-card' not in r_after.text
+        assert "Done · Marked manually" in r_after.text
+        assert "Already fixed upstream" in r_after.text
+
+

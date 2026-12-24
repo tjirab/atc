@@ -225,6 +225,7 @@
     <select id="filter-status" onchange="renderTasks()">
       <option value="">All Statuses</option>
       <option value="approved">approved</option>
+      <option value="done">done</option>
       <option value="implementing">implementing</option>
       <option value="reviewing">reviewing</option>
       <option value="fixing">fixing</option>
@@ -241,7 +242,7 @@
           <th>ID</th>
           <th>Repo / Issue</th>
           <th>Status</th>
-          <th>Phase / Round</th>
+          <th>Progress</th>
           <th>PR</th>
           <th>Tokens Spent</th>
           <th>Duration</th>
@@ -524,6 +525,16 @@
     }
   }
 
+  async function markTaskDone(taskId) {
+    try {
+      const res = await apiPost(`/api/tasks/${taskId}/done`);
+      applyState(res.snapshot);
+      showToast(`Marked task #${taskId} as done`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   function barClass(pct) {
     if (pct < 20) return 'crit';
     if (pct < 40) return 'warn';
@@ -577,7 +588,7 @@
     document.getElementById('kpi-grid').innerHTML = `
       <div>
         <div class="kpi-value" style="color:var(--sage)">${k.approved_count || 0}</div>
-        <div class="kpi-sub">Approved PRs (avg ${k.avg_rounds_approved || 0} rounds)</div>
+        <div class="kpi-sub">Approved PRs (avg ${k.avg_rounds_approved || 0} rounds)${k.done_count > 0 ? ` · ${k.done_count} done` : ''}</div>
       </div>
       <div>
         <div class="kpi-value" style="color:var(--apricot)">${k.needs_human_count || 0}</div>
@@ -705,15 +716,16 @@
     cancelBtn.classList.remove('hidden');
     const live = STATE.active_turn_tokens || {};
     box.innerHTML = `
-      <div class="row-flex" style="margin-bottom: 10px;">
+      <div class="row-flex" style="margin-bottom: 6px;">
         <span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span>
         <strong>${escHtml(t.repo_name)}#${escHtml(t.issue_number)}</strong>
         <span>${escHtml(t.issue_title || '')}</span>
         <span class="spacer"></span>
-        <span class="mono">phase=${escHtml(t.phase)} round=${escHtml(t.round)}/${escHtml(t.max_rounds)}</span>
+        <span class="mono">${escHtml(t.progress?.detail || `phase=${t.phase} round=${t.round}/${t.max_rounds}`)}</span>
         <span class="mono">live turn: ${fmtNum(live.total_tokens)} tok</span>
         <a class="btn btn-sm" href="/tasks/${t.id}">Inspect</a>
       </div>
+      ${renderPhaseStepperHtml(t.progress)}
       <div class="activity-now">
         <span class="activity-dot activity-dot-${escHtml(engineState)}"></span>
         <span class="activity-text" title="${escHtml(activity)}">${escHtml(activity)}</span>
@@ -898,6 +910,7 @@
         ? (t.pr_url ? `<a href="${t.pr_url}" target="_blank">#${t.pr_number}</a>` : `#${t.pr_number}`)
         : '<span class="muted">-</span>';
       const canRetry = ['needs_human', 'failed', 'cancelled'].includes(t.status);
+      const canMarkDone = !['approved', 'done'].includes(t.status) && t.id !== STATE.active_task_id;
       const tokTitle = `in=${fmtNum(t.input_tokens)} out=${fmtNum(t.output_tokens)} think=${fmtNum(t.thinking_tokens)} cache=${fmtNum(t.cache_read_tokens)}`;
       const escNote = (t.escalation_title && ['needs_human', 'failed'].includes(t.status))
         ? `<div class="muted" style="font-size:11px; color:var(--danger); margin-top:3px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(t.escalation_title)}">${escHtml(t.escalation_title)}</div>`
@@ -913,7 +926,7 @@
             <span class="badge badge-${t.status}">${t.status}</span>
             ${escNote}
           </td>
-          <td class="mono">${t.phase} (${t.round}/${t.max_rounds})</td>
+          <td>${renderPhaseMiniHtml(t.progress, t)}</td>
           <td class="mono">${prLink}</td>
           <td class="mono" title="${tokTitle}">${fmtNum(t.total_tokens)}</td>
           <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
@@ -921,6 +934,7 @@
             <div class="row-flex">
               <a class="btn btn-sm" href="/tasks/${t.id}">Details</a>
               ${canRetry ? `<button class="btn-sm" onclick="retryTask(${t.id})">Retry</button>` : ''}
+              ${canMarkDone ? `<button class="btn-sm" onclick="markTaskDone(${t.id})">Mark Done</button>` : ''}
             </div>
           </td>
         </tr>`;

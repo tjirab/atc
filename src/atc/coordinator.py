@@ -27,6 +27,7 @@ from atc.agents import (
 from atc.config import REVIEW_SCHEMA_PATH, WORKER_SCHEMA_PATH
 from atc.db import ACTIVE_TASK_STATUSES, Database
 from atc.escalation import format_escalation_comment
+from atc.progress import infer_step_stage
 from atc.prompts import (
     build_fix_prompt,
     build_followup_prompt,
@@ -67,6 +68,16 @@ _CONFLICT_GUIDANCE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_MERGE_PREFIX_RE = re.compile(r"\b(?:do\s+not|don't|never)\s+$", re.IGNORECASE)
+_DONE_CLEANUP_LABEL_FIELDS: dict[str, tuple[str, ...]] = {
+    "queued": ("queue_label",),
+    "implementing": ("in_progress_label", "queue_label"),
+    "reviewing": ("in_progress_label", "queue_label"),
+    "fixing": ("in_progress_label", "queue_label"),
+    "waiting_quota": ("in_progress_label", "queue_label"),
+    "needs_human": ("needs_human_label", "in_progress_label"),
+    "failed": ("needs_human_label", "in_progress_label"),
+    "cancelled": ("needs_human_label", "in_progress_label"),
+}
 
 
 def _utc_iso() -> str:
@@ -539,6 +550,7 @@ class Coordinator:
             issue_url=item.url,
             status="queued",
             phase="implement",
+            stage="triage",
             round_num=1,
             max_rounds=int(repo["max_rounds"]),
         )
@@ -587,10 +599,16 @@ class Coordinator:
             next_phase = "review" if has_pr else "implement"
             next_round = min(cur_round, max_rounds) if next_phase == "review" else cur_round
 
+        next_stage = (
+            "review"
+            if next_phase == "review"
+            else ("implement" if next_phase == "fix" or has_worktree_session else "triage")
+        )
         updated = self.db.update_task(
             task_id,
             status="queued",
             phase=next_phase,
+            stage=next_stage,
             round=next_round,
             error_message="",
             human_guidance=clean_guidance,
@@ -606,6 +624,85 @@ class Coordinator:
         )
         self._wake_event.set()
         self._broadcast_state()
+        return updated
+
+    async def mark_task_done(self, task_id: int, *, note: str = "") -> dict[str, Any]:
+        """Manually mark a task as done, cleaning up provider labels and queue cache."""
+        task = self.db.get_task(task_id)
+        if not task:
+            raise LookupError(f"Task {task_id} not found")
+        if self.active_task_id == task_id:
+            raise CoordinatorConflictError(
+                f"Task #{task_id} is currently running; cancel it first."
+            )
+        if task["status"] in ("approved", "done"):
+            raise ValueError(f"Task #{task_id} is already {task['status']}")
+
+        repo = self.db.get_repo(int(task["repo_id"]))
+        prev_status = str(task["status"])
+        clean_note = note.strip()
+        summary = (
+            f"Manually marked as done: {clean_note}"
+            if clean_note
+            else (str(task.get("last_summary") or "").strip() or "Manually marked as done.")
+        )
+        msg_text = (
+            f"Manually marked as done: {clean_note}"
+            if clean_note
+            else "Manually marked as done — no further attention required."
+        )
+
+        # Persist the terminal transition and prune caches before any await so
+        # _run_loop() and concurrent callers cannot race on this task.
+        updated = self.db.update_task(
+            task_id,
+            status="done",
+            phase="done",
+            stage="done",
+            error_message="",
+            blocking_issues=[],
+            human_guidance="",
+            last_summary=summary,
+            finished_at=_utc_iso(),
+        )
+        assert updated is not None
+        self.db.add_task_message(task_id, role="system", content=msg_text, mode="done")
+        if repo:
+            queue_key = str(repo["id"])
+            if queue_key in self.repo_queues:
+                issue_num = int(task["issue_number"])
+                self.repo_queues[queue_key] = [
+                    item
+                    for item in self.repo_queues[queue_key]
+                    if int(item.get("number") or 0) != issue_num
+                ]
+
+        self._record_log(
+            f"Manually marked task #{task_id} ({updated['repo_name']}#"
+            f"{updated['issue_number']}) as done.",
+            task_id=task_id,
+            update_activity=False,
+        )
+        self._broadcast_state()
+
+        if repo and Path(str(repo["path"])).is_dir():
+            label_fields = _DONE_CLEANUP_LABEL_FIELDS.get(prev_status, ())
+            labels_to_remove: list[str] = []
+            for field in label_fields:
+                clean_lbl = str(repo.get(field) or "").strip()
+                if clean_lbl and clean_lbl not in labels_to_remove:
+                    labels_to_remove.append(clean_lbl)
+
+            if labels_to_remove:
+                repo_path = Path(str(repo["path"]))
+                with contextlib.suppress(KeyError):
+                    provider = self.resolve_task_provider_for_task(task, repo)
+                    for lbl in labels_to_remove:
+                        with contextlib.suppress(TaskProviderError):
+                            await provider.transition_item(
+                                repo_path, str(task["issue_number"]), lbl, None
+                            )
+
         return updated
 
     async def _run_manual_task_wrapper(self, task: dict[str, Any]) -> None:
@@ -940,6 +1037,7 @@ class Coordinator:
             task_id,
             status="queued",
             phase=next_phase,
+            stage="implement" if next_phase == "fix" else "triage",
             round=next_round,
             max_rounds=next_max_rounds,
             error_message="",
@@ -1057,6 +1155,7 @@ class Coordinator:
                 task_id,
                 status="queued",
                 phase="fix",
+                stage="implement",
                 round=next_round,
                 max_rounds=next_max_rounds,
                 last_verdict="REQUEST_CHANGES",
@@ -1404,6 +1503,7 @@ class Coordinator:
                     issue_url=issue.get("url", ""),
                     status="queued",
                     phase="implement",
+                    stage="triage",
                     round_num=1,
                     max_rounds=int(fresh_repo["max_rounds"]),
                 )
@@ -1522,7 +1622,7 @@ class Coordinator:
                 return False
 
         self.engine_state = "running"
-        self.db.update_task(task_id, status="implementing", phase="implement")
+        self.db.update_task(task_id, status="implementing", phase="implement", stage="triage")
         self._broadcast_state()
 
         with contextlib.suppress(TaskProviderError):
@@ -1665,6 +1765,8 @@ class Coordinator:
                 fallback_prefix=prefix,
                 fallback_title=issue_title,
             )
+            self.db.update_task(task_id, stage="test")
+            self._broadcast_state()
             cp_res = await commit_and_push_worktree(
                 wt_path,
                 branch=branch,
@@ -1686,6 +1788,7 @@ class Coordinator:
                         task_id,
                         status="fixing",
                         phase="fix",
+                        stage="implement",
                         round=round_num,
                         worker_conv_id=result.conversation_id,
                         branch=branch,
@@ -1784,6 +1887,7 @@ class Coordinator:
             task_id,
             status="reviewing",
             phase="review",
+            stage="review",
             round=1,
             worker_conv_id=result.conversation_id,
             pr_number=pr_number,
@@ -1818,6 +1922,8 @@ class Coordinator:
     ) -> tuple[int, str] | None:
         """Run repo verification checks and create a draft PR via the task provider."""
         task_id = int(task["id"])
+        self.db.update_task(task_id, stage="test")
+        self._broadcast_state()
         check_res = await run_repo_checks(wt_path)
         if check_res is not None and commit_sha:
             self._last_check_results[task_id] = (commit_sha, check_res)
@@ -1958,6 +2064,7 @@ class Coordinator:
                 task_id,
                 status="fixing",
                 phase="fix",
+                stage="implement",
                 last_verdict="REQUEST_CHANGES",
                 last_summary=conflict_summary,
                 blocking_issues=conflict_blocking,
@@ -1971,6 +2078,8 @@ class Coordinator:
             if head_sha and cached is not None and cached[0] == head_sha:
                 check_res = cached[1]
             else:
+                self.db.update_task(task_id, stage="test")
+                self._broadcast_state()
                 check_res = await run_repo_checks(worktree_path)
                 if check_res is not None and head_sha:
                     self._last_check_results[task_id] = (head_sha, check_res)
@@ -2005,11 +2114,15 @@ class Coordinator:
                 task_id,
                 status="fixing",
                 phase="fix",
+                stage="implement",
                 last_verdict="REQUEST_CHANGES",
                 last_summary=summary,
                 blocking_issues=blocking,
             )
             return False
+
+        self.db.update_task(task_id, stage="review")
+        self._broadcast_state()
 
         pr_context: dict[str, Any] | None = None
         get_ctx = getattr(provider, "get_review_context", None)
@@ -2049,6 +2162,7 @@ class Coordinator:
                 task_id,
                 status="fixing",
                 phase="fix",
+                stage="implement",
                 last_verdict="REQUEST_CHANGES",
                 last_summary=conflict_summary,
                 blocking_issues=conflict_blocking,
@@ -2186,6 +2300,7 @@ class Coordinator:
                         task_id,
                         status="fixing",
                         phase="fix",
+                        stage="implement",
                         last_verdict="REQUEST_CHANGES",
                         last_summary=ci_summary,
                         blocking_issues=ci_blocking,
@@ -2226,6 +2341,7 @@ class Coordinator:
                 task_id,
                 status="approved",
                 phase="done",
+                stage="done",
                 last_verdict=verdict,
                 last_summary=summary,
                 blocking_issues=[],
@@ -2267,6 +2383,7 @@ class Coordinator:
             task_id,
             status="fixing",
             phase="fix",
+            stage="implement",
             last_verdict=verdict,
             last_summary=summary,
             blocking_issues=blocking,
@@ -2393,7 +2510,7 @@ class Coordinator:
         agent = self.resolve_agent(repo, is_review=False)
 
         self.engine_state = "running"
-        self.db.update_task(task_id, status="fixing", phase="fix")
+        self.db.update_task(task_id, status="fixing", phase="fix", stage="implement")
         self._broadcast_state()
 
         settings = self.db.get_settings()
@@ -2540,6 +2657,8 @@ class Coordinator:
                 fallback_prefix="fix",
                 fallback_title=fallback_title,
             )
+            self.db.update_task(task_id, stage="test")
+            self._broadcast_state()
             cp_res = await commit_and_push_worktree(
                 worktree_path,
                 branch=branch,
@@ -2555,6 +2674,7 @@ class Coordinator:
                         task_id,
                         status="fixing",
                         phase="fix",
+                        stage="implement",
                         round=round_num + 1,
                         worker_conv_id=conv_id,
                         last_summary=f"Commit/push failed in fix round {round_num} ({stage}).",
@@ -2642,6 +2762,7 @@ class Coordinator:
             task_id,
             status="reviewing",
             phase="review",
+            stage="review",
             round=round_num + 1,
             pr_number=pr_number,
             pr_url=pr_url,
@@ -2669,9 +2790,12 @@ class Coordinator:
         step_usages: dict[int, TokenUsage],
         turn_mono_start: float,
         step_first_seen: dict[int, float],
+        turn_kind: str = "",
+        initial_stage: str = "",
         on_text_delta: Callable[[int, str], Awaitable[None]] | None = None,
     ) -> Callable[[dict[str, Any]], Awaitable[None]]:
         """Build an async stream-event callback for recording steps and publishing activity."""
+        current_stage = [initial_stage]
 
         async def on_event(ev: dict[str, Any]) -> None:
             ev_type = ev.get("event")
@@ -2712,6 +2836,20 @@ class Coordinator:
                         await on_text_delta(step_index, delta)
 
                 step_label = _extract_step_label(step)
+                if turn_kind in ("implement", "fix", "review"):
+                    next_stage = infer_step_stage(
+                        step_type,
+                        tool,
+                        step_label,
+                        current_stage=current_stage[0],
+                        turn_kind=turn_kind,
+                        step_index=step_index,
+                    )
+                    if next_stage != current_stage[0]:
+                        current_stage[0] = next_stage
+                        self.db.update_task(task_id, stage=next_stage)
+                        self._broadcast_state()
+
                 terminal = state in ("DONE", "ERROR", "FAILED", "CANCELLED")
                 if terminal:
                     raw_start_offset = step.get("start_offset_seconds")
@@ -2803,12 +2941,15 @@ class Coordinator:
             step_usages: dict[int, TokenUsage] = {}
             turn_mono_start = asyncio.get_running_loop().time()
             step_first_seen: dict[int, float] = {}
+            initial_stage = str((self.db.get_task(task_id) or {}).get("stage") or "")
             on_event = self._make_turn_event_handler(
                 task_id=task_id,
                 turn_id=turn_id,
                 step_usages=step_usages,
                 turn_mono_start=turn_mono_start,
                 step_first_seen=step_first_seen,
+                turn_kind=kind,
+                initial_stage=initial_stage,
             )
 
             req = AgentTurnRequest(

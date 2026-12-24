@@ -136,6 +136,10 @@ class RetryTaskRequest(BaseModel):
     guidance: str = ""
 
 
+class MarkDoneRequest(BaseModel):
+    note: str = ""
+
+
 class FollowUpRequest(BaseModel):
     message: str
     reverify: bool = False
@@ -518,6 +522,21 @@ def create_app(
                 task_id,
                 guidance=body.guidance if body else "",
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"task": task, "snapshot": coord.snapshot()})
+
+    @app.post("/api/tasks/{task_id}/done")
+    async def mark_task_done(task_id: int, body: MarkDoneRequest | None = None) -> JSONResponse:
+        try:
+            task = await coord.mark_task_done(
+                task_id,
+                note=body.note if body else "",
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CoordinatorConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse({"task": task, "snapshot": coord.snapshot()})

@@ -311,3 +311,111 @@ def test_task_messages_crud_and_audit(tmp_path: Path) -> None:
     assert audit is not None
     assert len(audit["messages"]) == 2
     assert audit["messages"][1]["content"] == "Python 3.13 changed Path.resolve() on loops."
+
+
+def test_stage_migration_progress_and_done_kpi(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_stage.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE repos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+            issue_number INTEGER NOT NULL,
+            issue_title TEXT NOT NULL DEFAULT '',
+            issue_url TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            round INTEGER NOT NULL DEFAULT 1,
+            max_rounds INTEGER NOT NULL DEFAULT 3,
+            worker_conv_id TEXT NOT NULL DEFAULT '',
+            pr_number INTEGER NOT NULL DEFAULT 0,
+            pr_url TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            worktree_dir TEXT NOT NULL DEFAULT '',
+            last_verdict TEXT NOT NULL DEFAULT '',
+            last_summary TEXT NOT NULL DEFAULT '',
+            blocking_issues_json TEXT NOT NULL DEFAULT '[]',
+            error_message TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE TABLE turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            round INTEGER NOT NULL DEFAULT 1,
+            conversation_id TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            verdict TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            thinking_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            num_turns INTEGER NOT NULL DEFAULT 0,
+            duration_seconds REAL NOT NULL DEFAULT 0.0,
+            error_message TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        INSERT INTO repos (name, path, created_at)
+            VALUES ('alpha', '/tmp/alpha', '2026-12-17T00:00:00Z');
+        INSERT INTO tasks (repo_id, issue_number, status, phase, started_at, updated_at)
+            VALUES (1, 26, 'needs_human', 'implement',
+                    '2026-12-17T00:00:00Z', '2026-12-17T00:02:00Z');
+        INSERT INTO turns (task_id, kind, round, status, started_at)
+            VALUES (1, 'implement', 1, 'success', '2026-12-17T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_path)
+    with db.connect() as c:
+        task_cols = {row["name"] for row in c.execute("PRAGMA table_info(tasks)").fetchall()}
+    assert "stage" in task_cols
+
+    # Record steps for the legacy task with empty stage so get_task_audit replays them
+    db.record_turn_step(
+        1, 1, step_index=1, step_type="tool", tool_name="read_file", label="src/x.py"
+    )
+    db.record_turn_step(
+        1, 1, step_index=2, step_type="tool", tool_name="edit_file", label="src/x.py"
+    )
+    db.record_turn_step(
+        1, 1, step_index=3, step_type="tool", tool_name="run_command", label="uv run pytest"
+    )
+
+    legacy_task = db.get_task(1)
+    assert legacy_task is not None
+    assert legacy_task["progress"]["current_stage"] == "triage"
+
+    audit = db.get_task_audit(1)
+    assert audit is not None
+    assert audit["task"]["progress"]["current_stage"] == "test"
+
+    # KPI done_count tracks manually-done tasks separately from approved_count
+    approved = db.create_task(1, 27, status="approved", phase="done")
+    assert approved["stage"] == "done"
+    assert approved["progress"]["percent"] == 100
+
+    manual_done = db.create_task(1, 28, status="done", phase="done")
+    assert manual_done["stage"] == "done"
+    assert manual_done["progress"]["detail"] == "Done · Marked manually"
+
+    kpis = db.get_kpi_stats()
+    assert kpis["approved_count"] == 1
+    assert kpis["done_count"] == 1
+    assert kpis["needs_human_count"] == 1
