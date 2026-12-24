@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,6 +50,17 @@ _CONFLICT_MARKER_RE = re.compile(
     r"^<{7} .*\r?\n[\s\S]*?^={7}\r?$\r?\n[\s\S]*?^>{7} ",
     re.MULTILINE,
 )
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*$")
+_CHECKBOX_ITEM_RE = re.compile(r"^(\s*)[-*+]\s+\[([ xX])\]\s+(\S.*)$")
+_CHECKLIST_HEADING_RE = re.compile(
+    r"\b(?:checklist|verification|quality\s+gates?|checks?|testing|review|requirements"
+    r"|definition\s+of\s+done|before\s+(?:submitting|merging)|pre-?merge)\b",
+    re.IGNORECASE,
+)
+_BULLET_PREFIX_RE = re.compile(r"^(?:[-*•]\s+)+")
+_EMPTY_BULLET_RE = re.compile(r"^[-*•\s]*$")
 _MAX_CMD_OUTPUT_CHARS = 4000
 
 
@@ -833,7 +845,10 @@ def _normalize_bullets(items: list[str] | None) -> list[str]:
     for item in items or []:
         if not isinstance(item, str):
             continue
-        text = item.strip().lstrip("-*•").strip()
+        stripped = item.strip()
+        if not stripped or _EMPTY_BULLET_RE.fullmatch(stripped):
+            continue
+        text = _BULLET_PREFIX_RE.sub("", stripped).strip()
         if text:
             cleaned.append(text)
     return cleaned
@@ -851,6 +866,57 @@ def _format_verification_section(
     if not bullets:
         return ""
     return "## Verification\n\n" + "\n".join(bullets)
+
+
+def _load_pr_template(worktree_path: Path) -> str:
+    for rel_name in ("pull_request_template.md", "PULL_REQUEST_TEMPLATE.md"):
+        template_path = worktree_path / ".github" / rel_name
+        if template_path.is_file():
+            return template_path.read_text(encoding="utf-8", errors="replace")
+    return ""
+
+
+def _extract_template_checklist(template_text: str) -> str:
+    if not template_text:
+        return ""
+    cleaned = _HTML_COMMENT_RE.sub("", template_text)
+    current_heading: str | None = None
+    fence_char = ""
+    fence_len = 0
+    items: list[str] = []
+
+    for line in cleaned.splitlines():
+        if fence_char:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = ""
+                fence_len = 0
+            continue
+
+        fence_match = _FENCE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            fence_char = marker[0]
+            fence_len = len(marker)
+            continue
+
+        heading_match = _MD_HEADING_RE.match(line)
+        if heading_match:
+            current_heading = heading_match.group(1).strip()
+            continue
+
+        checkbox_match = _CHECKBOX_ITEM_RE.match(line)
+        if not checkbox_match:
+            continue
+        if current_heading is not None and not _CHECKLIST_HEADING_RE.search(current_heading):
+            continue
+        indent, state, label = checkbox_match.groups()
+        mark = "x" if state.lower() == "x" else " "
+        items.append(f"{indent}- [{mark}] {label.rstrip()}")
+
+    if not items:
+        return ""
+    return textwrap.dedent("\n".join(items)).strip()
 
 
 def format_pr_body(
@@ -875,11 +941,9 @@ def format_pr_body(
     if verification:
         sections.append(verification)
 
-    template_path = worktree_path / ".github" / "pull_request_template.md"
-    if template_path.is_file():
-        tpl = template_path.read_text(encoding="utf-8", errors="replace").strip()
-        if tpl:
-            sections.append(f"## Checklist\n\n{tpl}")
+    checklist = _extract_template_checklist(_load_pr_template(worktree_path))
+    if checklist:
+        sections.append(f"## Checklist\n\n{checklist}")
 
     sections.append(f"Closes #{issue_id}")
     return "\n\n".join(sections) + "\n"
