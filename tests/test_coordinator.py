@@ -1140,8 +1140,8 @@ async def test_auto_worktree_prefetched_review_and_fast_fail_checks(
     assert len(agy.requests) == 3  # implement, fix, review r2 (review r1 fast-failed!)
     assert agy.requests[0].mode == "auto"
     assert agy.requests[0].add_dirs == [repo_dir]
-    assert agy.requests[1].mode == "accept-edits"  # fix turn
-    assert agy.requests[2].mode == "accept-edits"  # review turn
+    assert agy.requests[1].mode == "auto"  # fix turn
+    assert agy.requests[2].mode == "auto"  # review turn
     assert "Pre-fetched Issue #11" in agy.requests[0].prompt
     assert "Do NOT run `git commit`" in agy.requests[1].prompt
     assert "Pre-fetched PR Context" in agy.requests[2].prompt
@@ -4483,6 +4483,182 @@ async def test_approve_then_ci_failure_updates_review_context_and_sha(
     assert "could not be verified" in err_state["last_review_summary"]
     assert err_state["last_review_blocking"] == [err_state["last_review_summary"]]
     assert err_state["last_reviewed_sha"] == sha3
+
+
+async def test_resolve_turn_mode_defaults_and_overrides(tmp_path: Path) -> None:
+    assert Coordinator._resolve_turn_mode("implement", {}) == "auto"
+    assert Coordinator._resolve_turn_mode("fix", {}) == "auto"
+    assert Coordinator._resolve_turn_mode("followup", {}) == "auto"
+    assert Coordinator._resolve_turn_mode("review", {}) == "auto"
+    custom = {"agy_mode": "auto", "review_agy_mode": "plan", "fix_agy_mode": "accept-edits"}
+    assert Coordinator._resolve_turn_mode("review", custom) == "plan"
+    assert Coordinator._resolve_turn_mode("fix", custom) == "accept-edits"
+    assert Coordinator._resolve_turn_mode("followup", custom) == "accept-edits"
+
+
+async def test_review_missing_structured_output_and_stale_resumed_fix_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """Aborted mid-tool review/fix turns record error status and rich diagnostics."""
+
+    class EventEmittingAgent(FakeAgentProvider):
+        def __init__(
+            self,
+            name: str,
+            quota: QuotaReport | None,
+            scripted: list[tuple[list[dict], AgentTurnResult]],
+        ) -> None:
+            super().__init__(name, quota, [])
+            self.scripted = list(scripted)
+
+        async def run_turn(
+            self,
+            request: AgentTurnRequest,
+            on_event: EventCallback | None = None,
+        ) -> AgentTurnResult:
+            self.requests.append(request)
+            events, result = self.scripted.pop(0)
+            if on_event is not None:
+                for ev in events:
+                    await on_event(ev)
+            return result
+
+    repo_dir = tmp_path / "alpha"
+    wt_dir = tmp_path / "wt-38"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    db.update_settings(
+        {
+            "runner_enabled": "true",
+            "review_agy_mode": "accept-edits",
+            "fix_agy_mode": "accept-edits",
+        }
+    )
+    repo = db.add_repo("alpha", str(repo_dir))
+    task = db.create_task(repo["id"], 51, issue_title="Diagnostics test", status="reviewing")
+    db.update_task(
+        task["id"],
+        phase="review",
+        round=1,
+        max_rounds=3,
+        pr_number=57,
+        pr_url="https://github.com/org/repo/pull/57",
+        branch="feat/51-diag",
+        worktree_dir=str(wt_dir),
+        worker_conv_id="worker-conv-1",
+    )
+
+    provider = FakeTaskProvider()
+    review_agent = EventEmittingAgent(
+        "agy",
+        make_quota(),
+        [
+            (
+                [
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 20,
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "state": "DONE",
+                            "tool_info": {"parameters": {"CommandLine": "which claude codex"}},
+                        },
+                    }
+                ],
+                AgentTurnResult(
+                    status="SUCCESS",
+                    conversation_id="review-conv-38",
+                    structured_output=None,
+                    response_text="",
+                    usage=TokenUsage(10, 5, 0, 0, 15),
+                    duration_seconds=1.2,
+                    num_turns=1,
+                    stderr="canceled waiting for approval",
+                ),
+            )
+        ],
+    )
+    ag_reg, tp_reg = make_registries([review_agent], provider)
+    coord = Coordinator(db, agents=ag_reg, task_providers=tp_reg)
+    await coord._execute_task(db.get_task(task["id"]))
+
+    failed_rev = db.get_task(task["id"])
+    assert failed_rev is not None
+    assert failed_rev["status"] == "failed"
+    assert "missing structured output" in failed_rev["error_message"]
+    assert "turn aborted after step 20 run_command [DONE]" in failed_rev["error_message"]
+    assert "--mode accept-edits" in failed_rev["error_message"]
+    assert "stderr: canceled waiting for approval" in failed_rev["error_message"]
+
+    audit = db.get_task_audit(task["id"])
+    assert audit is not None
+    assert audit["turns"][0]["status"] == "error"
+    assert audit["turns"][0]["error_message"]
+    assert audit["escalation"]["actions"][0]["label"] == "Inspect failed review session"
+    assert audit["escalation"]["actions"][0]["command"] == "agy --resume review-conv-38"
+
+    # Now verify resumed fix turn with CANCELED step rejects stale structured_output
+    db.update_task(
+        task["id"],
+        status="fixing",
+        phase="fix",
+        round=1,
+        worker_conv_id="worker-conv-1",
+        last_summary="Prior blocking issue",
+        blocking_issues=["Fix lint error"],
+        error_message="",
+    )
+    fix_agent = EventEmittingAgent(
+        "agy",
+        make_quota(),
+        [
+            (
+                [
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 61,
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "state": "CANCELED",
+                            "tool_info": {"parameters": {"CommandLine": "uv run pytest"}},
+                        },
+                    }
+                ],
+                AgentTurnResult(
+                    status="SUCCESS",
+                    conversation_id="worker-conv-1",
+                    structured_output={"status": "done", "summary": "stale implement summary"},
+                    response_text="",
+                    usage=TokenUsage(10, 5, 0, 0, 15),
+                    duration_seconds=0.8,
+                    num_turns=1,
+                ),
+            )
+        ],
+    )
+    ag_reg2, tp_reg2 = make_registries([fix_agent], provider)
+    coord2 = Coordinator(db, agents=ag_reg2, task_providers=tp_reg2)
+    await coord2._execute_task(db.get_task(task["id"]))
+
+    failed_fix = db.get_task(task["id"])
+    assert failed_fix is not None
+    assert failed_fix["status"] == "failed"
+    assert "ignoring stale structured output" in failed_fix["error_message"]
+    assert "step 61 run_command [CANCELED]" in failed_fix["error_message"]
+    assert "--mode accept-edits" in failed_fix["error_message"]
+
+    fix_audit = db.get_task_audit(task["id"])
+    assert fix_audit is not None
+    fix_turn = fix_audit["turns"][-1]
+    assert fix_turn["kind"] == "fix"
+    assert fix_turn["status"] == "error"
+    assert fix_turn["summary"] == ""
+    assert fix_turn["steps"][0]["state"] == "CANCELED"
+    assert fix_turn["steps"][0]["category"] == "error"
 
 
 

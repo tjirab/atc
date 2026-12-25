@@ -593,4 +593,23 @@ def test_task_progress_bar_and_manual_mark_done_api(tmp_path: Path) -> None:
         assert "Done · Marked manually" in r_after.text
         assert "Already fixed upstream" in r_after.text
 
+        # Turns with conversation_id display an 8-char session snippet
+        turn_id = db.create_turn(
+            task["id"],
+            kind="review",
+            round_num=1,
+            agent_provider="agy",
+            conversation_id="2a6c8445-e4d2-4039-bb0e-75371edce019",
+        )
+        db.finish_turn(
+            turn_id,
+            status="error",
+            conversation_id="2a6c8445-e4d2-4039-bb0e-75371edce019",
+            error_message="missing structured output",
+        )
+        r_session = client.get(f"/tasks/{task['id']}")
+        assert r_session.status_code == 200
+        assert "session 2a6c8445" in r_session.text
+        assert 'title="Session ID: 2a6c8445-e4d2-4039-bb0e-75371edce019"' in r_session.text
+
 

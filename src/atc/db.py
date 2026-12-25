@@ -13,6 +13,7 @@ from typing import Any
 from atc.config import DEFAULT_SETTINGS
 from atc.escalation import analyze_escalation
 from atc.progress import build_task_progress
+from atc.turn_diagnostics import FAILED_STEP_STATES
 
 RESUMABLE_STATUSES = ("implementing", "reviewing", "fixing", "waiting_quota")
 ACTIVE_TASK_STATUSES = ("queued", "implementing", "reviewing", "fixing", "waiting_quota")
@@ -909,7 +910,7 @@ class Database:
 
     @staticmethod
     def _classify_step_category(step_type: str, tool_name: str, state: str) -> str:
-        if state.upper() in ("ERROR", "FAILED", "CANCELLED"):
+        if state.upper() in FAILED_STEP_STATES:
             return "error"
         if step_type == "agent_response":
             return "llm"
@@ -1588,7 +1589,7 @@ class Database:
             "by_step_type": by_step_type,
             "task_waterfall": task_waterfall,
             "diagnostics": diagnostics,
-            "escalation": analyze_escalation(task),
+            "escalation": analyze_escalation(task, turns=enriched_turns),
         }
 
     def get_analytics(

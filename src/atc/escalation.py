@@ -285,7 +285,12 @@ def _compute_retry_behavior(task: dict[str, Any]) -> str:
     return "Re-queues the implementation phase from the beginning."
 
 
-def _build_actions(code: str, task: dict[str, Any]) -> list[dict[str, str]]:
+def _build_actions(
+    code: str,
+    task: dict[str, Any],
+    *,
+    turns: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
     actions: list[dict[str, str]] = []
     conv_id = str(task.get("worker_conv_id") or "").strip()
     agent = str(task.get("agent_provider") or "agy").strip() or "agy"
@@ -295,6 +300,31 @@ def _build_actions(code: str, task: dict[str, Any]) -> list[dict[str, str]]:
     pr_url = str(task.get("pr_url") or "").strip()
     issue_number = int(task.get("issue_number") or 0)
     issue_url = str(task.get("issue_url") or "").strip()
+
+    if code == "review_agent_error" and turns:
+        for turn in reversed(turns):
+            if str(turn.get("kind") or "") != "review":
+                continue
+            review_conv_id = str(turn.get("conversation_id") or "").strip()
+            if review_conv_id and review_conv_id != conv_id:
+                review_agent = (
+                    str(turn.get("agent_provider") or task.get("review_agent_provider") or agent)
+                    .strip()
+                    or agent
+                )
+                actions.append(
+                    {
+                        "kind": "command",
+                        "label": "Inspect failed review session",
+                        "description": (
+                            "Resume the failed review conversation in your terminal "
+                            "to inspect what happened."
+                        ),
+                        "command": f"{review_agent} --resume {review_conv_id}",
+                        "url": "",
+                    }
+                )
+                break
 
     if conv_id:
         actions.append(
@@ -364,7 +394,11 @@ def _build_actions(code: str, task: dict[str, Any]) -> list[dict[str, str]]:
     return actions
 
 
-def analyze_escalation(task: dict[str, Any]) -> dict[str, Any] | None:
+def analyze_escalation(
+    task: dict[str, Any],
+    *,
+    turns: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """Produce structured escalation diagnostics and CTAs for halted/escalated tasks."""
     status = str(task.get("status") or "")
     if status not in ("needs_human", "failed", "cancelled"):
@@ -411,7 +445,7 @@ def analyze_escalation(task: dict[str, Any]) -> dict[str, Any] | None:
         "raw_details": error_message,
         "raw_size_bytes": len(error_message.encode("utf-8")),
         "retry_behavior": _compute_retry_behavior(task),
-        "actions": _build_actions(code, task),
+        "actions": _build_actions(code, task, turns=turns),
     }
 
 
