@@ -114,6 +114,9 @@ class Database:
                     last_verdict TEXT NOT NULL DEFAULT '',
                     last_summary TEXT NOT NULL DEFAULT '',
                     blocking_issues_json TEXT NOT NULL DEFAULT '[]',
+                    last_review_summary TEXT NOT NULL DEFAULT '',
+                    last_review_blocking_json TEXT NOT NULL DEFAULT '[]',
+                    last_reviewed_sha TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     human_guidance TEXT NOT NULL DEFAULT '',
                     started_at TEXT NOT NULL,
@@ -211,6 +214,9 @@ class Database:
                 ("source_provider", "TEXT NOT NULL DEFAULT 'github'"),
                 ("human_guidance", "TEXT NOT NULL DEFAULT ''"),
                 ("stage", "TEXT NOT NULL DEFAULT ''"),
+                ("last_review_summary", "TEXT NOT NULL DEFAULT ''"),
+                ("last_review_blocking_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("last_reviewed_sha", "TEXT NOT NULL DEFAULT ''"),
             ],
             "turns": [
                 ("agent_provider", "TEXT NOT NULL DEFAULT 'agy'"),
@@ -525,6 +531,12 @@ class Database:
             item["blocking_issues"] = json.loads(item.get("blocking_issues_json") or "[]")
         except json.JSONDecodeError:
             item["blocking_issues"] = []
+        try:
+            item["last_review_blocking"] = json.loads(
+                item.get("last_review_blocking_json") or "[]"
+            )
+        except json.JSONDecodeError:
+            item["last_review_blocking"] = []
         if item.get("status") in ("needs_human", "failed", "cancelled"):
             esc = analyze_escalation(item)
             item["escalation_title"] = esc["title"] if esc else ""
@@ -551,6 +563,9 @@ class Database:
             "last_verdict",
             "last_summary",
             "blocking_issues_json",
+            "last_review_summary",
+            "last_review_blocking_json",
+            "last_reviewed_sha",
             "error_message",
             "human_guidance",
             "finished_at",
@@ -560,6 +575,8 @@ class Database:
 
         if "blocking_issues" in fields:
             fields["blocking_issues_json"] = json.dumps(fields.pop("blocking_issues"))
+        if "last_review_blocking" in fields:
+            fields["last_review_blocking_json"] = json.dumps(fields.pop("last_review_blocking"))
 
         for key, value in fields.items():
             if key not in allowed:

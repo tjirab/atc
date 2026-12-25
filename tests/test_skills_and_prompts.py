@@ -405,3 +405,115 @@ def test_resolve_skills_target_presets(tmp_path: Path, monkeypatch: pytest.Monke
     assert _resolve_skills_target("project", None) == (tmp_path / ".agents" / "skills").resolve()
     custom_dir = tmp_path / "custom"
     assert _resolve_skills_target("agy", str(custom_dir)) == custom_dir.resolve()
+
+
+def test_worker_security_hygiene_and_lean_incremental_review_and_fresh_fix_prompts(
+    tmp_path: Path,
+) -> None:
+    from atc.workflow import CheckResult
+
+    # Worker (auto_git and non-auto_git) includes security self-check & iteration hygiene
+    w_auto = build_worker_prompt(
+        10,
+        worktree_dir=tmp_path,
+        branch="feat/10-sec",
+        default_branch="main",
+        auto_git=True,
+    )
+    assert "security self-check" in w_auto
+    assert ".github/workflows/" in w_auto
+    assert ".githooks/" in w_auto
+    assert "targeted line ranges" in w_auto
+
+    w_manual = build_worker_prompt(10, auto_git=False)
+    assert "security self-check" in w_manual
+    assert ".github/workflows/" in w_manual
+    assert ".githooks/" in w_manual
+    assert "targeted line ranges" in w_manual
+
+    # Prefetched review omits bulky SKILL.md gh commands and uses concise checklist
+    chk = CheckResult(passed=True, commands=["make check"], output="ok", duration_seconds=0.8)
+    pr_ctx = {
+        "number": 55,
+        "title": "feat: tighten glob handling",
+        "head_branch": "feat/10-sec",
+        "base_branch": "main",
+        "files": ["src/parser.py"],
+        "body": "Closes #10",
+        "diff": "+safe_match()",
+    }
+    rev_lean = build_review_prompt(55, "auto-ready", pr_context=pr_ctx, check_result=chk)
+    assert "Review Checklist (Four-Pillar Inspection):" in rev_lean
+    assert "gh pr view <pr>" not in rev_lean
+    assert "+safe_match()" in rev_lean
+
+    # Previous review WITH delta_diff omits full PR diff and includes delta + follow-up override
+    rev_delta = build_review_prompt(
+        55,
+        "auto-ready",
+        pr_context=pr_ctx,
+        check_result=chk,
+        previous_review={
+            "round": 1,
+            "summary": "Found path traversal bug",
+            "blocking_issues": ["Reject .. in ignore_patterns"],
+            "fix_summary": "Added strict sanitization",
+            "delta_diff": "+if '..' in parts: raise ValueError",
+        },
+    )
+    assert "Full PR diff omitted" in rev_delta
+    assert "+safe_match()" not in rev_delta
+    assert "## Previous Review Context (Round 1)" in rev_delta
+    assert "Found path traversal bug" in rev_delta
+    assert "Reject .. in ignore_patterns" in rev_delta
+    assert "Added strict sanitization" in rev_delta
+    assert "### Delta Diff Since Round 1" in rev_delta
+    assert "+if '..' in parts: raise ValueError" in rev_delta
+    assert "follow-up review round" in rev_delta
+
+    # Previous review WITHOUT delta_diff retains full PR diff
+    rev_no_delta = build_review_prompt(
+        55,
+        "auto-ready",
+        pr_context=pr_ctx,
+        check_result=chk,
+        previous_review={
+            "round": 1,
+            "summary": "Previous summary",
+            "blocking_issues": ["Fix edge case"],
+            "delta_diff": "",
+        },
+    )
+    assert "+safe_match()" in rev_no_delta
+    assert "Full PR diff omitted" not in rev_no_delta
+    assert "### Delta Diff Since Round 1" not in rev_no_delta
+
+    # Fresh fix prompt includes issue context and changed files list
+    fix_fresh = build_fix_prompt(
+        55,
+        1,
+        "Path traversal",
+        ["Bound globs"],
+        worktree_dir=tmp_path,
+        branch="feat/10-sec",
+        auto_git=True,
+        issue_number=10,
+        fresh_session=True,
+        issue_title="Tighten glob handling",
+        changed_files=["src/parser.py", "tests/test_parser.py"],
+    )
+    assert "## Task Context (Fresh Session)" in fix_fresh
+    assert "#10 — Tighten glob handling" in fix_fresh
+    assert "- `src/parser.py`" in fix_fresh
+    assert "- `tests/test_parser.py`" in fix_fresh
+    assert "cold-cache re-prefill" in fix_fresh
+
+    fix_fresh_no_title = build_fix_prompt(
+        55,
+        1,
+        "Path traversal",
+        ["Bound globs"],
+        issue_number=10,
+        fresh_session=True,
+    )
+    assert "- **Issue**: #10\n" in fix_fresh_no_title

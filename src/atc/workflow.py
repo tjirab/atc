@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import textwrap
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,6 +62,7 @@ _CHECKLIST_HEADING_RE = re.compile(
 )
 _BULLET_PREFIX_RE = re.compile(r"^(?:[-*•]\s+)+")
 _EMPTY_BULLET_RE = re.compile(r"^[-*•\s]*$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _MAX_CMD_OUTPUT_CHARS = 4000
 
 
@@ -493,6 +495,125 @@ async def prepare_base_merge(
     )
 
 
+async def get_git_diff_between(
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str = "HEAD",
+    *,
+    max_chars: int = 25_000,
+) -> str:
+    """Return a bounded git diff between two validated refs in `worktree_path`."""
+    base = base_sha.strip()
+    head = head_sha.strip() or "HEAD"
+    if not _GIT_SHA_RE.match(base):
+        return ""
+    if head != "HEAD" and not _GIT_SHA_RE.match(head):
+        return ""
+    if base == head:
+        return ""
+    rc, out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "diff", f"{base}..{head}"],
+        cwd=worktree_path,
+        timeout_seconds=30.0,
+    )
+    if rc != 0 or not out.strip():
+        return ""
+    if len(out) > max_chars:
+        return (
+            f"{out[:max_chars]}\n\n"
+            f"... (delta diff truncated at {max_chars} chars; "
+            f"inspect remaining delta via `git diff {base[:8]}..HEAD`)"
+        )
+    return out
+
+
+async def list_changed_files(
+    worktree_path: Path,
+    base_branch: str,
+    *,
+    limit: int = 50,
+) -> list[str]:
+    """Return sorted unique paths changed on HEAD relative to `base_branch`."""
+    base = base_branch.strip()
+    if not await _is_valid_branch_name(worktree_path, base):
+        return []
+    if await _git_ref_exists(worktree_path, f"refs/remotes/origin/{base}"):
+        base_ref = f"origin/{base}"
+    elif await _git_ref_exists(worktree_path, f"refs/heads/{base}"):
+        base_ref = base
+    else:
+        return []
+    rc, out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "diff", "--name-only", f"{base_ref}...HEAD"],
+        cwd=worktree_path,
+        timeout_seconds=15.0,
+    )
+    if rc != 0 or not out:
+        return []
+    files = sorted({line.strip() for line in out.splitlines() if line.strip()})
+    return files[:limit]
+
+
+def _detect_uv_sync_cmd(worktree_path: Path) -> list[str]:
+    """Build the appropriate `uv sync` command including workspace packages and extras."""
+    pyproject = worktree_path / "pyproject.toml"
+    if not pyproject.is_file():
+        return ["uv", "sync"]
+    text = pyproject.read_text(encoding="utf-8", errors="replace")
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        if "[dependency-groups]" in text and "dev" in text:
+            return ["uv", "sync", "--group", "dev"]
+        return ["uv", "sync"]
+
+    tool_uv = data.get("tool", {}).get("uv") if isinstance(data.get("tool"), dict) else None
+    workspace = tool_uv.get("workspace") if isinstance(tool_uv, dict) else None
+    has_workspace = isinstance(workspace, dict)
+
+    dep_groups = data.get("dependency-groups")
+    has_dev_group = isinstance(dep_groups, dict) and "dev" in dep_groups
+
+    project = data.get("project")
+    has_extras = isinstance(project, dict) and bool(project.get("optional-dependencies"))
+
+    if has_workspace and not has_extras:
+        members = workspace.get("members") if isinstance(workspace, dict) else None
+        if isinstance(members, list):
+            root_resolved = worktree_path.resolve()
+            for pat in members:
+                if not isinstance(pat, str):
+                    continue
+                clean = pat.strip()
+                if not clean or clean.startswith("/") or ".." in Path(clean).parts:
+                    continue
+                for member_pyproject in sorted(worktree_path.glob(f"{clean}/pyproject.toml")):
+                    try:
+                        resolved = member_pyproject.resolve()
+                        if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+                            continue
+                        mdata = tomllib.loads(
+                            resolved.read_text(encoding="utf-8", errors="replace")
+                        )
+                    except (OSError, tomllib.TOMLDecodeError):
+                        continue
+                    mproj = mdata.get("project")
+                    if isinstance(mproj, dict) and bool(mproj.get("optional-dependencies")):
+                        has_extras = True
+                        break
+                if has_extras:
+                    break
+
+    cmd = ["uv", "sync"]
+    if has_workspace:
+        cmd.append("--all-packages")
+    if has_extras:
+        cmd.append("--all-extras")
+    if has_dev_group:
+        cmd.extend(["--group", "dev"])
+    return cmd
+
+
 async def bootstrap_worktree_deps(
     worktree_path: Path,
     *,
@@ -503,15 +624,7 @@ async def bootstrap_worktree_deps(
     pyproject = worktree_path / "pyproject.toml"
     if (worktree_path / "uv.lock").is_file() or (pyproject.is_file() and shutil.which("uv")):
         if shutil.which("uv"):
-            text = (
-                pyproject.read_text(encoding="utf-8", errors="replace")
-                if pyproject.is_file()
-                else ""
-            )
-            if "[dependency-groups]" in text and "dev" in text:
-                cmd = ["uv", "sync", "--group", "dev"]
-            else:
-                cmd = ["uv", "sync"]
+            cmd = _detect_uv_sync_cmd(worktree_path)
     elif (worktree_path / "pnpm-lock.yaml").is_file() and shutil.which("pnpm"):
         cmd = ["pnpm", "install", "--frozen-lockfile"]
     elif (worktree_path / "package.json").is_file() and shutil.which("npm"):

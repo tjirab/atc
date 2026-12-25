@@ -42,6 +42,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "agy_mode": "auto",
     "review_agy_mode": "accept-edits",
     "fix_agy_mode": "accept-edits",
+    "fix_resume_max_age_sec": "300",
     "auto_worktree": "true",
     "skip_permissions": "false",
     "worker_timeout": "30m",
