@@ -101,6 +101,16 @@ Each repository can specify multiple `task_providers`, its worker `agent_provide
 
 ---
 
+## Documentation
+
+- [Product Vision & Roadmap](docs/product.md)
+- [Architecture](docs/architecture.md)
+- [Security Policy & Threat Model](SECURITY.md)
+- [Agent Engineering Playbook](AGENTS.md)
+- [Contributing & Plugin Guide](docs/contributing.md)
+
+---
+
 ## Development Checks
 
 ```bash
