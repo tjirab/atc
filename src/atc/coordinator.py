@@ -41,6 +41,12 @@ from atc.providers import (
     TaskProviderRegistry,
     WorkItem,
 )
+from atc.turn_diagnostics import (
+    TERMINAL_STEP_STATES,
+    TurnStepTracker,
+    diagnose_followup_outcome,
+    diagnose_turn_outcome,
+)
 from atc.workflow import (
     CheckResult,
     MergePrepResult,
@@ -780,6 +786,7 @@ class Coordinator:
                 },
             )
 
+        step_tracker = TurnStepTracker()
         on_event = self._make_turn_event_handler(
             task_id=task_id,
             turn_id=turn_id,
@@ -787,30 +794,8 @@ class Coordinator:
             turn_mono_start=turn_mono_start,
             step_first_seen=step_first_seen,
             on_text_delta=on_text_delta,
+            step_tracker=step_tracker,
         )
-        failed_steps: list[str] = []
-
-        async def wrapped_on_event(ev: dict[str, Any]) -> None:
-            if ev.get("event") == "step_update":
-                step = ev.get("step_update") or {}
-                state = str(step.get("state") or "")
-                if state in ("ERROR", "FAILED", "CANCELLED"):
-                    step_idx = int(step.get("step_index") or 0)
-                    tool = str(
-                        step.get("tool_name")
-                        or step.get("tool")
-                        or step.get("step_type")
-                        or "step"
-                    )
-                    label = _extract_step_label(step)
-                    err_text = str(step.get("error") or "").strip()
-                    detail = f"step {step_idx} {tool} [{state}]"
-                    if label and label != tool:
-                        detail += f": {label[:100]}"
-                    if err_text:
-                        detail += f" — {err_text[:160]}"
-                    failed_steps.append(detail)
-            await on_event(ev)
 
         prompt = build_followup_prompt(task, message, workdir=workdir)
         add_dirs = [repo_path] if (workdir != repo_path and is_git_repo(repo_path)) else []
@@ -829,29 +814,19 @@ class Coordinator:
 
         try:
             self._active_turn_task = asyncio.create_task(
-                agent.run_turn(req, on_event=wrapped_on_event)
+                agent.run_turn(req, on_event=on_event)
             )
             result = await self._active_turn_task
             if result.conversation_id:
                 self.db.update_task(task_id, worker_conv_id=result.conversation_id)
-            raw_reply = result.response_text.strip() or "".join(streamed_chunks).strip()
-            turn_error = result.error.strip()
-            if result.status == "SUCCESS" and raw_reply:
-                turn_status = "success"
-                reply = raw_reply
-                turn_error = ""
-            else:
-                turn_status = "error"
-                if not turn_error:
-                    if failed_steps:
-                        turn_error = (
-                            f"Follow-up turn ended without a response after failed "
-                            f"{failed_steps[-1]} (e.g. tool error or non-interactive "
-                            "permission denial)."
-                        )
-                    else:
-                        turn_error = "Follow-up turn returned no response text."
-                reply = raw_reply or turn_error
+            turn_status, reply, turn_error = diagnose_followup_outcome(
+                result=result,
+                streamed_text="".join(streamed_chunks),
+                tracker=step_tracker,
+                agent_name=agent.name,
+                mode=mode,
+                skip_permissions=skip_perms,
+            )
             self.db.finish_turn(
                 turn_id,
                 status=turn_status,
@@ -2904,11 +2879,11 @@ class Coordinator:
 
     @staticmethod
     def _resolve_turn_mode(kind: str, settings: dict[str, str]) -> str:
-        """Select per-phase agy execution mode (defaulting review/fix to accept-edits)."""
+        """Select per-phase agy execution mode (defaulting all phases to auto)."""
         if kind == "review":
-            return settings.get("review_agy_mode") or settings.get("agy_mode") or "accept-edits"
+            return settings.get("review_agy_mode") or settings.get("agy_mode") or "auto"
         if kind in ("fix", "followup"):
-            return settings.get("fix_agy_mode") or settings.get("agy_mode") or "accept-edits"
+            return settings.get("fix_agy_mode") or settings.get("agy_mode") or "auto"
         return settings.get("agy_mode") or "auto"
 
     def _make_turn_event_handler(
@@ -2922,6 +2897,7 @@ class Coordinator:
         turn_kind: str = "",
         initial_stage: str = "",
         on_text_delta: Callable[[int, str], Awaitable[None]] | None = None,
+        step_tracker: TurnStepTracker | None = None,
     ) -> Callable[[dict[str, Any]], Awaitable[None]]:
         """Build an async stream-event callback for recording steps and publishing activity."""
         current_stage = [initial_stage]
@@ -2979,8 +2955,10 @@ class Coordinator:
                         self.db.update_task(task_id, stage=next_stage)
                         self._broadcast_state()
 
-                terminal = state in ("DONE", "ERROR", "FAILED", "CANCELLED")
+                terminal = state.upper() in TERMINAL_STEP_STATES
                 if terminal:
+                    if step_tracker is not None:
+                        step_tracker.record(step, label=step_label)
                     raw_start_offset = step.get("start_offset_seconds")
                     if raw_start_offset is not None:
                         start_offset: float | None = max(0.0, float(raw_start_offset))
@@ -3068,6 +3046,7 @@ class Coordinator:
             )
 
             step_usages: dict[int, TokenUsage] = {}
+            step_tracker = TurnStepTracker()
             turn_mono_start = asyncio.get_running_loop().time()
             step_first_seen: dict[int, float] = {}
             initial_stage = str((self.db.get_task(task_id) or {}).get("stage") or "")
@@ -3079,8 +3058,10 @@ class Coordinator:
                 step_first_seen=step_first_seen,
                 turn_kind=kind,
                 initial_stage=initial_stage,
+                step_tracker=step_tracker,
             )
 
+            turn_resume_id = current_resume
             req = AgentTurnRequest(
                 workdir=workdir,
                 prompt=prompt,
@@ -3089,7 +3070,7 @@ class Coordinator:
                 mode=mode,
                 model=model,
                 effort=effort,
-                resume_conv_id=current_resume,
+                resume_conv_id=turn_resume_id,
                 skip_permissions=skip_perms,
                 add_dirs=list(add_dirs or []),
             )
@@ -3119,6 +3100,21 @@ class Coordinator:
                 if not is_review:
                     self.db.update_task(task_id, worker_conv_id=current_resume)
 
+            is_valid, diag_error, clear_structured = diagnose_turn_outcome(
+                result=result,
+                tracker=step_tracker,
+                schema_required=req.schema_path is not None,
+                resumed=bool(turn_resume_id),
+                agent_name=agent.name,
+                mode=mode,
+                skip_permissions=skip_perms,
+            )
+            if clear_structured:
+                result.structured_output = None
+            if not is_valid:
+                result.error = diag_error
+                result.status = "ERROR"
+
             verdict = ""
             summary = ""
             if isinstance(result.structured_output, dict):
@@ -3127,7 +3123,7 @@ class Coordinator:
 
             self.db.finish_turn(
                 turn_id,
-                status="success" if result.status == "SUCCESS" else "error",
+                status="success" if is_valid else "error",
                 conversation_id=result.conversation_id,
                 verdict=verdict,
                 summary=summary,
@@ -3138,11 +3134,11 @@ class Coordinator:
                 total_tokens=result.usage.total_tokens,
                 num_turns=result.num_turns,
                 duration_seconds=result.duration_seconds,
-                error_message=result.error,
+                error_message=diag_error if not is_valid else result.error,
             )
             self._broadcast_state()
 
-            if result.status == "SUCCESS":
+            if is_valid:
                 return result
 
             if result.is_quota_error and attempt < 3:

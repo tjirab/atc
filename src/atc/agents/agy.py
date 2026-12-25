@@ -117,6 +117,29 @@ def is_quota_error_text(text: str) -> bool:
     return bool(text and QUOTA_ERROR_RE.search(text))
 
 
+def _format_denied_actions(denied: Any) -> str:
+    """Format up to 3 denied_actions entries from an agy result payload."""
+    if not isinstance(denied, list) or not denied:
+        return ""
+    items: list[str] = []
+    for entry in denied[:3]:
+        if isinstance(entry, dict):
+            raw = str(
+                entry.get("reason")
+                or entry.get("action")
+                or entry.get("tool")
+                or json.dumps(entry, sort_keys=True)
+            )
+        else:
+            raw = str(entry)
+        clean = " ".join(raw.split())
+        if len(clean) > 120:
+            clean = clean[:119].rstrip() + "…"
+        if clean:
+            items.append(clean)
+    return f"denied actions: {', '.join(items)}" if items else ""
+
+
 def _sum_step_usages(step_usages: dict[int, TokenUsage]) -> TokenUsage:
     """Sum token counts across all distinct step_index entries seen in a turn."""
     return TokenUsage(
@@ -280,6 +303,11 @@ class AgyAgentProvider:
         if result_obj is not None:
             status = str(result_obj.get("status") or ("SUCCESS" if rc == 0 else "ERROR"))
             error = str(result_obj.get("error") or "")
+            structured = extract_structured_output(result_obj)
+            if not error and (
+                status != "SUCCESS" or (request.schema_path is not None and structured is None)
+            ):
+                error = _format_denied_actions(result_obj.get("denied_actions"))
             if not error and status != "SUCCESS":
                 error = stderr_text or f"agy exited with status={status}, rc={rc}"
             raw_duration = float(result_obj.get("duration_seconds") or 0.0)
@@ -301,7 +329,7 @@ class AgyAgentProvider:
             return AgentTurnResult(
                 status=status,
                 conversation_id=conversation_id,
-                structured_output=extract_structured_output(result_obj),
+                structured_output=structured,
                 response_text=str(result_obj.get("response") or ""),
                 usage=usage,
                 duration_seconds=duration_seconds,
@@ -309,6 +337,7 @@ class AgyAgentProvider:
                 error=error,
                 is_quota_error=is_quota_error_text(f"{error}\n{stderr_text}"),
                 return_code=rc,
+                stderr=stderr_text,
             )
 
         err = stderr_text or f"agy exited with code {rc} without a result event"
@@ -323,4 +352,5 @@ class AgyAgentProvider:
             error=err,
             is_quota_error=is_quota_error_text(err),
             return_code=rc,
+            stderr=stderr_text,
         )

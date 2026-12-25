@@ -244,3 +244,41 @@ def test_format_escalation_comment_is_structured_and_bounded() -> None:
     assert "<details><summary>Error details</summary>" in comment
     assert "````" in comment  # backtick-safe fencing
     assert len(comment) < 5500
+
+
+def test_analyze_escalation_surfaces_distinct_failed_review_session() -> None:
+    task = {
+        "id": 38,
+        "issue_number": 51,
+        "pr_number": 57,
+        "status": "failed",
+        "phase": "review",
+        "round": 1,
+        "max_rounds": 3,
+        "worker_conv_id": "worker-1",
+        "agent_provider": "agy",
+        "error_message": "Review round 1 failed: missing structured output",
+    }
+    turns = [
+        {"kind": "implement", "agent_provider": "agy", "conversation_id": "worker-1"},
+        {"kind": "review", "agent_provider": "claude", "conversation_id": "review-2"},
+        {"kind": "followup", "agent_provider": "agy", "conversation_id": "worker-1"},
+    ]
+    diag = analyze_escalation(task, turns=turns)
+    assert diag is not None
+    assert diag["actions"][0]["label"] == "Inspect failed review session"
+    assert diag["actions"][0]["command"] == "claude --resume review-2"
+    assert diag["actions"][1]["command"] == "agy --resume worker-1"
+
+    # Same conversation_id as worker does not add a duplicate inspect action
+    diag_same = analyze_escalation(
+        task,
+        turns=[{"kind": "review", "agent_provider": "agy", "conversation_id": "worker-1"}],
+    )
+    assert diag_same is not None
+    assert [a["label"] for a in diag_same["actions"]] == ["Resume agent session interactively"]
+
+    # turns=None preserves existing behavior
+    diag_none = analyze_escalation(task)
+    assert diag_none is not None
+    assert [a["label"] for a in diag_none["actions"]] == ["Resume agent session interactively"]

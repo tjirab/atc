@@ -179,6 +179,7 @@ class AgentTurnResult:
     error: str = ""
     is_quota_error: bool = False
     return_code: int = 0
+    stderr: str = ""
 
 
 def seconds_until_reset(reset_time: str | None, *, now: datetime | None = None) -> int:

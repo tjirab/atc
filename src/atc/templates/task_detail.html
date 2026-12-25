@@ -541,6 +541,9 @@
           <td class="mono">
             <span class="badge badge-provider">{{ turn.agent_provider or 'agy' }}</span>
             <div class="muted" style="font-size:11px; margin-top:2px;">{{ turn.model_label or turn.model or 'default' }}</div>
+            {% if turn.conversation_id %}
+            <div class="muted" style="font-size:11px; margin-top:2px;" title="Session ID: {{ turn.conversation_id }}">session {{ turn.conversation_id[:8] }}</div>
+            {% endif %}
           </td>
           <td class="mono">{{ turn.round }}</td>
           <td><span class="badge badge-{{ turn.status }}">{{ turn.status }}</span></td>

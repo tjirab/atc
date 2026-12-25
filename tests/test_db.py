@@ -439,3 +439,32 @@ def test_stage_migration_progress_and_done_kpi(tmp_path: Path) -> None:
     corrupt = db.update_task(approved["id"], last_review_blocking_json="{not-json")
     assert corrupt is not None
     assert corrupt["last_review_blocking"] == []
+
+
+def test_classify_canceled_step_and_audit_review_session_escalation(tmp_path: Path) -> None:
+    assert Database._classify_step_category("tool", "run_command", "CANCELED") == "error"
+    assert Database._classify_step_category("tool", "run_command", "CANCELLED") == "error"
+
+    db = Database(tmp_path / "esc.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    task = db.create_task(repo["id"], 51, issue_title="Review abort", status="failed")
+    db.update_task(
+        task["id"],
+        phase="review",
+        pr_number=57,
+        worker_conv_id="worker-conv-1",
+        error_message="Review round 1 failed: missing structured output",
+    )
+    tid = db.create_turn(
+        task["id"],
+        kind="review",
+        round_num=1,
+        agent_provider="agy",
+        conversation_id="review-conv-99",
+    )
+    db.finish_turn(tid, status="error", conversation_id="review-conv-99", error_message="aborted")
+
+    audit = db.get_task_audit(task["id"])
+    assert audit is not None
+    assert audit["escalation"]["actions"][0]["label"] == "Inspect failed review session"
+    assert audit["escalation"]["actions"][0]["command"] == "agy --resume review-conv-99"

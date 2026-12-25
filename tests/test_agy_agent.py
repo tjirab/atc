@@ -469,3 +469,81 @@ async def test_claude_and_codex_providers_with_and_without_schema_path(
     )
     assert "--output-schema" not in captured[-1]
     assert res_cx_chat.response_text == "Codex reply"
+
+
+async def test_agy_preserves_stderr_and_denied_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AgyAgentProvider retains stderr on SUCCESS and surfaces denied_actions."""
+    from atc.agents.agy import _format_denied_actions
+
+    assert _format_denied_actions(None) == ""
+    assert _format_denied_actions([]) == ""
+    assert _format_denied_actions(["   "]) == ""
+    assert _format_denied_actions(
+        [
+            {"reason": "blocked " + ("x" * 140)},
+            {"action": "shell"},
+            {"foo": "bar"},
+            "ignored-fourth",
+        ]
+    ).startswith("denied actions: blocked ")
+    assert "shell" in _format_denied_actions([{"action": "shell"}])
+    assert '"foo": "bar"' in _format_denied_actions([{"foo": "bar"}])
+
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text('{"type":"object"}', encoding="utf-8")
+    fake_script = tmp_path / "fake_agy_denied.py"
+    events = [
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-denied",
+                "status": "SUCCESS",
+                "response": "",
+                "denied_actions": ["run_command: which claude"],
+            },
+        }
+    ]
+    fake_script.write_text(
+        "import sys\n"
+        "print('stderr diagnostic line', file=sys.stderr, flush=True)\n"
+        f"lines = {json.dumps([json.dumps(e) for e in events])}\n"
+        "for line in lines:\n"
+        "    print(line, flush=True)\n",
+        encoding="utf-8",
+    )
+
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def patched_exec(*args: str, **kwargs):
+        return await orig_exec(sys.executable, str(fake_script), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_exec)
+
+    provider = AgyAgentProvider()
+    res = await provider.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="review", schema_path=schema_file, timeout="1m")
+    )
+    assert res.status == "SUCCESS"
+    assert res.structured_output is None
+    assert res.stderr == "stderr diagnostic line"
+    assert res.error == "denied actions: run_command: which claude"
+
+    # Without a result event, stderr is still captured in both error and stderr
+    empty_script = tmp_path / "fake_agy_no_result.py"
+    empty_script.write_text(
+        "import sys\nprint('fatal stderr', file=sys.stderr, flush=True)\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+
+    async def patched_empty(*args: str, **kwargs):
+        return await orig_exec(sys.executable, str(empty_script), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_empty)
+    res_empty = await provider.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="review", schema_path=schema_file, timeout="1m")
+    )
+    assert res_empty.status == "ERROR"
+    assert res_empty.stderr == "fatal stderr"
+    assert res_empty.error == "fatal stderr"
