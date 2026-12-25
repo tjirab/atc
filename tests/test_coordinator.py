@@ -1486,6 +1486,7 @@ async def test_pre_pr_push_hook_failure_self_heals_and_exhaustion_escalates(
     assert t1_done is not None
     assert t1_done["status"] == "approved"
     assert t1_done["pr_number"] == 77
+    assert t1_done["round"] == 1
     assert push_calls == 2
     assert len(agy1.requests) == 3
     assert "pre-PR commit/push checks" in agy1.requests[1].prompt
@@ -3913,6 +3914,576 @@ async def test_mark_task_done_atomic_before_provider_await_and_retry_review_stag
     assert retried["status"] == "queued"
     assert retried["phase"] == "review"
     assert retried["stage"] == "review"
+
+
+async def test_incremental_review_context_and_delta_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 review stays fresh, receives round 1 context + delta diff, and updates SHA."""
+    import subprocess
+
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "d@e.com")
+    _git(repo_dir, "config", "user.name", "D")
+    (repo_dir / "app.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "chore: init")
+
+    _git(repo_dir, "checkout", "-b", "feat/10-delta")
+    (repo_dir / "app.py").write_text("X = 2\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "feat: first change")
+    sha1 = _git(repo_dir, "rev-parse", "HEAD")
+
+    class CtxProvider(FakeTaskProvider):
+        async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            return {
+                "number": int(review_id),
+                "title": "feat: delta review",
+                "body": "Closes #10",
+                "head_branch": "feat/10-delta",
+                "base_branch": "main",
+                "files": ["app.py"],
+                "diff": "+X = 2",
+            }
+
+    class AdvancingWorkerReviewAgent(FakeAgentProvider):
+        async def run_turn(
+            self,
+            request: AgentTurnRequest,
+            on_event: EventCallback | None = None,
+        ) -> AgentTurnResult:
+            res = await super().run_turn(request, on_event=on_event)
+            if len(self.requests) == 2:
+                # Worker fix round advances HEAD so round 2 review gets a delta diff.
+                (request.workdir / "app.py").write_text("X = 3\n", encoding="utf-8")
+            return res
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("ci_checks_enabled", "false")
+    db.set_setting("worker_model", "gemini-4-neon-high")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+
+    task = db.create_task(repo["id"], 10, issue_title="Delta review", status="queued")
+    db.update_task(
+        task["id"],
+        status="reviewing",
+        phase="review",
+        round=1,
+        pr_number=55,
+        pr_url="https://github.com/o/r/pull/55",
+        branch="feat/10-delta",
+        worktree_dir=str(repo_dir),
+        worker_conv_id="w-10",
+    )
+
+    provider = CtxProvider()
+    agent = AdvancingWorkerReviewAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-r1",
+                structured_output={
+                    "verdict": "REQUEST_CHANGES",
+                    "blocking_issues": ["Use X = 3 instead of X = 2"],
+                    "summary": "Value should be 3",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-10",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 55,
+                    "pr_url": "https://github.com/o/r/pull/55",
+                    "branch": "feat/10-delta",
+                    "worktree_dir": str(repo_dir),
+                    "summary": "Updated X to 3",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-r2",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "summary": "Verified X = 3",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    monkeypatch.setattr("atc.coordinator.run_repo_checks", _noop_checks)
+    ag_reg, tp_reg = make_registries([agent], provider)
+    coord = Coordinator(db, agents=ag_reg, task_providers=tp_reg)
+
+    await coord._execute_task(db.get_task(task["id"]))
+
+    finished = db.get_task(task["id"])
+    assert finished is not None
+    assert finished["status"] == "approved"
+    assert finished["round"] == 2
+    assert finished["last_review_summary"] == "Verified X = 3"
+    assert finished["last_review_blocking"] == []
+    sha2 = _git(repo_dir, "rev-parse", "HEAD")
+    assert sha2 != sha1
+    assert finished["last_reviewed_sha"] == sha2
+
+    # Round 2 review is a fresh session with round 1 context and delta diff
+    assert agent.requests[0].resume_conv_id == ""
+    assert agent.requests[2].resume_conv_id == ""
+    r2_prompt = agent.requests[2].prompt
+    assert "## Previous Review Context (Round 1)" in r2_prompt
+    assert "Value should be 3" in r2_prompt
+    assert "Use X = 3 instead of X = 2" in r2_prompt
+    assert "Updated X to 3" in r2_prompt
+    assert "### Delta Diff Since Round 1" in r2_prompt
+    assert "+X = 3" in r2_prompt
+    assert "Full PR diff omitted" in r2_prompt
+
+
+async def _noop_checks(*args, **kwargs):
+    return None
+
+
+async def test_cache_aware_fix_resume_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix turns skip --resume when TTL expired or default/orchestrator context >= 100k."""
+    import subprocess
+    from datetime import UTC, datetime, timedelta
+
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "d@e.com")
+    _git(repo_dir, "config", "user.name", "D")
+    (repo_dir / "mod.py").write_text("A = 1\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "chore: init")
+    _git(repo_dir, "checkout", "-b", "feat/9-cache")
+    (repo_dir / "mod.py").write_text("A = 2\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "feat: change mod")
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+
+    task = db.create_task(repo["id"], 9, issue_title="Cache gating", status="fixing", phase="fix")
+    db.update_task(
+        task["id"],
+        pr_number=19,
+        pr_url="https://github.com/o/r/pull/19",
+        branch="feat/9-cache",
+        worktree_dir=str(repo_dir),
+        worker_conv_id="w-9",
+        last_summary="Fix mod.py",
+        blocking_issues=["Return int"],
+    )
+
+    # Seed a recent implement turn with peak context < 100k
+    turn_id = db.create_turn(task["id"], kind="implement", round_num=1, conversation_id="w-9")
+    db.finish_turn(turn_id, status="success", conversation_id="w-9")
+    db.record_turn_step(
+        turn_id,
+        task["id"],
+        step_index=1,
+        step_type="agent_response",
+        input_tokens=20_000,
+        cache_read_tokens=30_000,
+        total_tokens=20_000,
+    )
+
+    ag_reg, tp_reg = make_registries(
+        [FakeAgentProvider("agy", make_quota(), [])], FakeTaskProvider()
+    )
+    coord = Coordinator(db, agents=ag_reg, task_providers=tp_reg)
+
+    # 1) Recent + small context -> resumes
+    cid, reason = coord._resolve_fix_resume_conv_id(
+        task["id"], "w-9", worker_model="", settings=db.get_settings()
+    )
+    assert cid == "w-9" and reason == ""
+
+    # 2) Large context (>= 100k) on default/orchestrator model -> fresh session
+    db.record_turn_step(
+        turn_id,
+        task["id"],
+        step_index=2,
+        step_type="agent_response",
+        input_tokens=60_000,
+        cache_read_tokens=50_000,
+        total_tokens=60_000,
+    )
+    cid_orch, reason_orch = coord._resolve_fix_resume_conv_id(
+        task["id"], "w-9", worker_model="", settings=db.get_settings()
+    )
+    assert cid_orch == "" and "exceeds 100,000" in reason_orch
+
+    cid_orch_named, reason_orch_named = coord._resolve_fix_resume_conv_id(
+        task["id"], "w-9", worker_model="gemini-pro-orchestrator", settings=db.get_settings()
+    )
+    assert cid_orch_named == "" and "exceeds 100,000" in reason_orch_named
+
+    # 3) Pinned single model with recent context >= 100k -> still resumes
+    cid_pinned, reason_pinned = coord._resolve_fix_resume_conv_id(
+        task["id"], "w-9", worker_model="gemini-4-neon-high", settings=db.get_settings()
+    )
+    assert cid_pinned == "w-9" and reason_pinned == ""
+
+    # 4) Expired TTL -> fresh session even for pinned model; TTL=0 disables gating
+    old_ts = (datetime.now(UTC) - timedelta(seconds=600)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db.connect() as conn:
+        conn.execute("UPDATE turns SET finished_at = ? WHERE id = ?", (old_ts, turn_id))
+
+    cid_exp, reason_exp = coord._resolve_fix_resume_conv_id(
+        task["id"], "w-9", worker_model="gemini-4-neon-high", settings=db.get_settings()
+    )
+    assert cid_exp == "" and "cache TTL" in reason_exp
+
+    db.set_setting("fix_resume_max_age_sec", "not-a-number")
+    cid_invalid_ttl, reason_invalid_ttl = coord._resolve_fix_resume_conv_id(
+        task["id"], "w-9", worker_model="gemini-4-neon-high", settings=db.get_settings()
+    )
+    assert cid_invalid_ttl == "" and "300s cache TTL" in reason_invalid_ttl
+
+    db.set_setting("fix_resume_max_age_sec", "0")
+    cid_disabled, reason_disabled = coord._resolve_fix_resume_conv_id(
+        task["id"], "w-9", worker_model="", settings=db.get_settings()
+    )
+    assert cid_disabled == "w-9" and reason_disabled == ""
+
+    # 5) End-to-end _run_fix_phase sends empty resume_conv_id and fresh context block
+    db.set_setting("fix_resume_max_age_sec", "300")
+    db.set_setting("worker_model", "gemini-4-neon-high")
+    agent = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-9-fresh",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 19,
+                    "pr_url": "https://github.com/o/r/pull/19",
+                    "branch": "feat/9-cache",
+                    "worktree_dir": str(repo_dir),
+                    "summary": "Fixed mod.py cleanly",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    ag_reg2, tp_reg2 = make_registries([agent], FakeTaskProvider())
+    coord2 = Coordinator(db, agents=ag_reg2, task_providers=tp_reg2)
+    ok = await coord2._run_fix_phase(db.get_task(task["id"]), repo)
+    assert ok is True
+    assert agent.requests[0].resume_conv_id == ""
+    assert "## Task Context (Fresh Session)" in agent.requests[0].prompt
+    assert "#9 — Cache gating" in agent.requests[0].prompt
+    assert "- `mod.py`" in agent.requests[0].prompt
+
+
+async def test_approve_then_ci_failure_updates_review_context_and_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """APPROVE followed by CI failure/timeout/error persists review context and SHA."""
+    import subprocess
+
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "d@e.com")
+    _git(repo_dir, "config", "user.name", "D")
+    (repo_dir / "app.py").write_text("V = 0\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "chore: init")
+
+    _git(repo_dir, "checkout", "-b", "feat/20-ci-delta")
+    (repo_dir / "app.py").write_text("V = 1\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "feat: v1")
+    sha1 = _git(repo_dir, "rev-parse", "HEAD")
+
+    class CtxCIProvider(CICheckTaskProvider):
+        async def get_review_context(self, workspace: Path, review_id: str) -> dict:
+            return {
+                "number": int(review_id),
+                "title": "feat: ci delta",
+                "body": "Closes #20",
+                "head_branch": "feat/20-ci-delta",
+                "base_branch": "main",
+                "files": ["app.py"],
+                "diff": "+V = 1",
+            }
+
+    seen_shas: dict[str, str] = {}
+
+    class ScriptedAgent(FakeAgentProvider):
+        async def run_turn(
+            self,
+            request: AgentTurnRequest,
+            on_event: EventCallback | None = None,
+        ) -> AgentTurnResult:
+            res = await super().run_turn(request, on_event=on_event)
+            idx = len(self.requests)
+            if idx == 2:
+                (request.workdir / "app.py").write_text("V = 2\n", encoding="utf-8")
+            elif idx == 4:
+                seen_shas["before_fix2"] = _git(request.workdir, "rev-parse", "HEAD")
+                st = db.get_task(task["id"])
+                assert st is not None
+                assert st["last_reviewed_sha"] == seen_shas["before_fix2"]
+                assert "CI checks failed on PR #70" in st["last_review_summary"]
+                assert any("test" in b for b in st["last_review_blocking"])
+                (request.workdir / "app.py").write_text("V = 3\n", encoding="utf-8")
+            return res
+
+    db = Database(tmp_path / "atc.db")
+    db.set_setting("runner_enabled", "true")
+    db.set_setting("ci_checks_enabled", "true")
+    db.set_setting("ci_poll_interval_sec", "0")
+    db.set_setting("worker_model", "gemini-4-neon-high")
+    repo = db.add_repo("repo", str(repo_dir), max_rounds=3)
+
+    task = db.create_task(repo["id"], 20, issue_title="CI delta", status="queued")
+    db.update_task(
+        task["id"],
+        status="reviewing",
+        phase="review",
+        round=1,
+        pr_number=70,
+        pr_url="https://github.com/o/r/pull/70",
+        branch="feat/20-ci-delta",
+        worktree_dir=str(repo_dir),
+        worker_conv_id="w-20",
+    )
+
+    ci_fail = CICheckResult(
+        status="failed",
+        checks=[CICheckItem(name="test", status="fail", workflow="CI", conclusion="FAILURE")],
+        summary="1 check(s) failed: test",
+    )
+    ci_pass = CICheckResult(
+        status="passed",
+        checks=[CICheckItem(name="test", status="pass", workflow="CI", conclusion="SUCCESS")],
+        summary="1/1 checks passed",
+    )
+    provider = CtxCIProvider(ci_sequence=[ci_fail, ci_fail, ci_pass])
+    agent = ScriptedAgent(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-r1",
+                structured_output={
+                    "verdict": "REQUEST_CHANGES",
+                    "blocking_issues": ["Change V to 2"],
+                    "summary": "R1 issue",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-20",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 70,
+                    "pr_url": "https://github.com/o/r/pull/70",
+                    "branch": "feat/20-ci-delta",
+                    "worktree_dir": str(repo_dir),
+                    "summary": "Updated V to 2",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-r2",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "summary": "R2 approved",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="w-20",
+                structured_output={
+                    "status": "done",
+                    "pr_number": 70,
+                    "pr_url": "https://github.com/o/r/pull/70",
+                    "branch": "feat/20-ci-delta",
+                    "worktree_dir": str(repo_dir),
+                    "summary": "Fixed CI failure by setting V to 3",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-r3",
+                structured_output={
+                    "verdict": "APPROVE",
+                    "blocking_issues": [],
+                    "summary": "R3 approved",
+                },
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            ),
+        ],
+    )
+    monkeypatch.setattr("atc.coordinator.run_repo_checks", _noop_checks)
+    ag_reg, tp_reg = make_registries([agent], provider)
+    coord = Coordinator(db, agents=ag_reg, task_providers=tp_reg)
+
+    await coord._execute_task(db.get_task(task["id"]))
+
+    sha2 = seen_shas["before_fix2"]
+    sha3 = _git(repo_dir, "rev-parse", "HEAD")
+    assert sha1 != sha2 != sha3
+
+    finished = db.get_task(task["id"])
+    assert finished is not None
+    assert finished["status"] == "approved"
+    assert finished["last_review_summary"] == "R3 approved"
+    assert finished["last_review_blocking"] == []
+    assert finished["last_reviewed_sha"] == sha3
+
+    # Round 3 review stays fresh and receives CI failure context + sha2..sha3 delta diff
+    assert agent.requests[4].resume_conv_id == ""
+    r3_prompt = agent.requests[4].prompt
+    assert "## Previous Review Context (Round 2)" in r3_prompt
+    assert "CI checks failed on PR #70" in r3_prompt
+    assert "R1 issue" not in r3_prompt
+    assert "Change V to 2" not in r3_prompt
+    assert "-V = 2" in r3_prompt
+    assert "+V = 3" in r3_prompt
+    assert "-V = 1" not in r3_prompt
+
+    # CI failure exhaustion & CI error escalation also persist last_review_* and last_reviewed_sha
+    db.update_task(
+        task["id"],
+        status="reviewing",
+        phase="review",
+        round=3,
+        max_rounds=3,
+        last_review_summary="",
+        last_review_blocking=[],
+        last_reviewed_sha="",
+    )
+    provider_exhaust = CtxCIProvider(ci_sequence=[ci_fail])
+    agent_exhaust = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-ex",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            )
+        ],
+    )
+    ag_ex, tp_ex = make_registries([agent_exhaust], provider_exhaust)
+    coord_ex = Coordinator(db, agents=ag_ex, task_providers=tp_ex)
+    await coord_ex._execute_task(db.get_task(task["id"]))
+    ex_state = db.get_task(task["id"])
+    assert ex_state is not None
+    assert ex_state["status"] == "needs_human"
+    assert "CI checks failed on PR #70" in ex_state["last_review_summary"]
+    assert any("test" in b for b in ex_state["last_review_blocking"])
+    assert ex_state["last_reviewed_sha"] == sha3
+
+    db.update_task(
+        task["id"],
+        status="reviewing",
+        phase="review",
+        round=1,
+        max_rounds=3,
+        last_review_summary="",
+        last_review_blocking=[],
+        last_reviewed_sha="",
+    )
+    provider_err = CtxCIProvider(ci_sequence=[TaskProviderError("gh down")])
+    agent_err = FakeAgentProvider(
+        "agy",
+        make_quota(),
+        [
+            AgentTurnResult(
+                status="SUCCESS",
+                conversation_id="rev-err",
+                structured_output={"verdict": "APPROVE", "blocking_issues": [], "summary": "OK"},
+                response_text="",
+                usage=TokenUsage(10, 5, 0, 0, 15),
+                duration_seconds=0.5,
+                num_turns=1,
+            )
+        ],
+    )
+    ag_err, tp_err = make_registries([agent_err], provider_err)
+    coord_err = Coordinator(db, agents=ag_err, task_providers=tp_err)
+    await coord_err._execute_task(db.get_task(task["id"]))
+    err_state = db.get_task(task["id"])
+    assert err_state is not None
+    assert err_state["status"] == "needs_human"
+    assert "could not be verified" in err_state["last_review_summary"]
+    assert err_state["last_review_blocking"] == [err_state["last_review_summary"]]
+    assert err_state["last_reviewed_sha"] == sha3
+
 
 
 

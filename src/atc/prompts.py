@@ -66,10 +66,16 @@ def build_worker_prompt(
             "GitHub PR lifecycle steps automatically after you finish.\n"
             "3. Implement focused changes, write tests covering all new/modified lines "
             "(aim for 100% diff coverage), and run the repository's own lint/test checks "
-            "until they pass.\n"
-            "4. If blocked by missing credentials, ambiguous requirements, or unresolvable "
+            "until they pass. Read targeted line ranges for large files, run targeted tests "
+            "while iterating, and run the full lint/test/diff-coverage suite once after edits "
+            "are complete.\n"
+            "4. Before finishing, perform a security self-check on your changes: ensure "
+            "untrusted paths, globs, or configs stay bounded within the project root (reject "
+            "absolute paths, `..` traversal, and symlink escapes), subprocesses use argument "
+            "arrays without `shell=True`, and no secrets are logged or committed.\n"
+            "5. If blocked by missing credentials, ambiguous requirements, or unresolvable "
             "test failures, set `status` to \"blocked\" and explain why in `summary`.\n"
-            f"5. Return `worktree_dir` (`{worktree_dir}`), `branch` (`{branch}`), "
+            f"6. Return `worktree_dir` (`{worktree_dir}`), `branch` (`{branch}`), "
             "`pr_number` (`0`), `pr_url` (`\"\"`), a concise 1-2 sentence `summary` (for dashboard "
             "logs), `pr_title` and `commit_message` (conventional `<type>(<scope>): <summary>`, "
             "<=72 chars, do NOT include `(closes #N)` — `atc` adds `Closes #N` to the PR body), "
@@ -84,9 +90,10 @@ def build_worker_prompt(
             f"{overrides}{guidance_block}\n"
             "Workflow:\n"
             "1. Inspect the relevant modules, tests, and check configuration "
-            "(Makefile / pyproject.toml / package.json).\n"
+            "(Makefile / pyproject.toml / package.json / .github/workflows/ / .githooks/).\n"
             "2. Write clean, surgical code changes and comprehensive tests.\n"
-            "3. Run the repository's lint, typecheck, test, and diff-coverage checks.\n"
+            "3. Run the repository's lint, audit, docs, typecheck, test, "
+            "and diff-coverage checks.\n"
             "4. Leave the changes uncommitted (or committed on this feature branch) and "
             "return the structured JSON summary.\n"
             f"{issue_block}"
@@ -95,13 +102,21 @@ def build_worker_prompt(
     overrides = (
         "Unattended runner overrides (mandatory):\n"
         "1. Implement the task in an isolated git worktree, running the repository's own "
-        "configured checks (check Makefile / pyproject.toml / package.json for actual lint, "
-        "typecheck, test, and coverage commands).\n"
+        "configured checks (check Makefile / pyproject.toml / package.json / "
+        ".github/workflows/ / .githooks/ for actual lint, audit, docs, typecheck, test, "
+        "and coverage commands).\n"
         "2. Open the pull request as a DRAFT using `gh pr create --draft ...` "
         "(never merge or push directly to main).\n"
-        "3. If blocked by missing credentials, ambiguous requirements, or unresolvable test "
+        "3. Before finishing, perform a security self-check on your changes: ensure "
+        "untrusted paths, globs, or configs stay bounded within the project root (reject "
+        "absolute paths, `..` traversal, and symlink escapes), subprocesses use argument "
+        "arrays without `shell=True`, and no secrets are logged or committed.\n"
+        "4. Read targeted line ranges when inspecting large files, run targeted tests "
+        "while iterating, and run the full lint/test/diff-coverage suite once after edits "
+        "are complete.\n"
+        "5. If blocked by missing credentials, ambiguous requirements, or unresolvable test "
         "failures, set `status` to \"blocked\" and explain why in `summary`.\n"
-        "4. Return absolute `worktree_dir`, `branch`, `pr_number`, and `pr_url` in the final "
+        "6. Return absolute `worktree_dir`, `branch`, `pr_number`, and `pr_url` in the final "
         "JSON response.\n"
     )
     if prefix:
@@ -124,23 +139,55 @@ def build_review_prompt(
     pr_context: dict[str, Any] | None = None,
     check_result: CheckResult | None = None,
     issue_context: WorkItem | None = None,
+    previous_review: dict[str, Any] | None = None,
 ) -> str:
     """Build the fresh code-review prompt forbidding code edits and self-feeding labels."""
     prefix = command.strip()
     extra_sections: list[str] = []
     prefetched = bool(pr_context or check_result)
+    delta_diff = str(previous_review.get("delta_diff") or "").strip() if previous_review else ""
+    has_delta_diff = bool(delta_diff)
 
     if pr_context:
+        base_branch = str(pr_context.get("base_branch") or "main")
         files_list = "\n".join(f"- `{f}`" for f in (pr_context.get("files") or [])) or "- (none)"
+        if has_delta_diff:
+            diff_section = (
+                "### PR Diff\n"
+                "Full PR diff omitted because a delta diff since the previous review round is "
+                f"included below; run `git diff origin/{base_branch}...HEAD` only if you need "
+                "broader context.\n"
+            )
+        else:
+            diff_section = f"### PR Diff\n```diff\n{pr_context.get('diff') or ''}\n```\n"
         extra_sections.append(
             "## Pre-fetched PR Context\n"
             f"- **PR**: #{pr_context.get('number', review_id)} — {pr_context.get('title', '')}\n"
-            f"- **Branches**: `{pr_context.get('head_branch', '')}` -> "
-            f"`{pr_context.get('base_branch', 'main')}`\n"
+            f"- **Branches**: `{pr_context.get('head_branch', '')}` -> `{base_branch}`\n"
             f"- **Files**:\n{files_list}\n\n"
             f"### PR Description\n{pr_context.get('body') or '(empty)'}\n\n"
-            f"### PR Diff\n```diff\n{pr_context.get('diff') or ''}\n```\n"
+            f"{diff_section}"
         )
+    if previous_review:
+        prev_round = previous_review.get("round") or 1
+        prev_lines = [f"## Previous Review Context (Round {prev_round})"]
+        prev_summary = str(previous_review.get("summary") or "").strip()
+        if prev_summary:
+            prev_lines.append(f"- **Previous Summary**: {prev_summary}")
+        prev_blocking = [
+            str(b).strip() for b in (previous_review.get("blocking_issues") or []) if str(b).strip()
+        ]
+        if prev_blocking:
+            prev_lines.append("- **Previous Blocking Issues**:")
+            prev_lines.extend(f"  - {b}" for b in prev_blocking)
+        fix_summary = str(previous_review.get("fix_summary") or "").strip()
+        if fix_summary:
+            prev_lines.append(f"- **Worker Fix Summary**: {fix_summary}")
+        if has_delta_diff:
+            prev_lines.append(
+                f"\n### Delta Diff Since Round {prev_round}\n```diff\n{delta_diff}\n```"
+            )
+        extra_sections.append("\n".join(prev_lines) + "\n")
     if issue_context:
         extra_sections.append(_format_work_item_section(issue_context))
     if check_result is not None:
@@ -153,6 +200,14 @@ def build_review_prompt(
         )
 
     context_block = ("\n" + "\n".join(extra_sections)) if extra_sections else ""
+    followup_override = (
+        "5. This is a follow-up review round: prioritize verifying that EVERY previous "
+        "blocking issue is fully resolved and inspect the delta changes for regressions, "
+        "security flaws, or test gaps; avoid re-reading untouched files that were already "
+        "reviewed unless needed to confirm the fix.\n"
+        if previous_review
+        else ""
+    )
 
     if prefetched:
         overrides = (
@@ -167,6 +222,7 @@ def build_review_prompt(
             "4. Set `verdict` to \"APPROVE\" ONLY if all blocking checks pass and "
             "`blocking_issues` is empty; otherwise set \"REQUEST_CHANGES\" with concrete, "
             "actionable items in `blocking_issues`.\n"
+            f"{followup_override}"
         )
     else:
         overrides = (
@@ -179,10 +235,31 @@ def build_review_prompt(
             "4. Set `verdict` to \"APPROVE\" ONLY if all blocking checks pass and "
             "`blocking_issues` is empty; otherwise set \"REQUEST_CHANGES\" with concrete, "
             "actionable items in `blocking_issues`.\n"
+            f"{followup_override}"
         )
 
     if prefix:
         return f"{prefix} {review_id}\n\n{overrides}{context_block}"
+
+    if prefetched:
+        checklist = (
+            "Review Checklist (Four-Pillar Inspection):\n"
+            "- **Security**: secrets/logs, injection/sanitization (no `shell=True`, parameterized "
+            "SQL), unsafe deserialization, and path/glob/symlink boundaries.\n"
+            "- **Performance**: algorithmic complexity, redundant I/O or allocations, "
+            "concurrency/locking safety, and resource cleanup.\n"
+            "- **Feature & Functional Coverage**: acceptance criteria completeness, "
+            "CLI/API/UI consistency, error handling, and documentation parity.\n"
+            "- **Test Coverage**: tests for changed code paths, edge cases, and failure paths.\n"
+            "- **Strict Separation**: put merge-blocking defects in `blocking_issues` and "
+            "optional follow-ups in `non_blocking_issues`. Keep feedback objective and concise.\n"
+        )
+        return (
+            f"Conduct a rigorous, objective code review of PR #{review_id}.\n\n"
+            f"{overrides}\n"
+            f"{checklist}"
+            f"{context_block}"
+        )
 
     workflow = load_builtin_skill("review")
     return (
@@ -239,11 +316,31 @@ def build_fix_prompt(
     issue_number: str | int | None = None,
     human_guidance: str = "",
     merge_prep: MergePrepResult | None = None,
+    fresh_session: bool = False,
+    issue_title: str = "",
+    changed_files: list[str] | None = None,
 ) -> str:
     """Build the resumed-worker fix prompt from reviewer findings or hook failures."""
     pr_num = int(review_id or 0)
     guidance_text = human_guidance.strip()
     guidance_block = f"## Human Guidance\n{guidance_text}\n\n" if guidance_text else ""
+    fresh_context_block = ""
+    if fresh_session:
+        fc_lines = ["## Task Context (Fresh Session)"]
+        clean_title = issue_title.strip()
+        if issue_number and clean_title:
+            fc_lines.append(f"- **Issue**: #{issue_number} — {clean_title}")
+        elif issue_number:
+            fc_lines.append(f"- **Issue**: #{issue_number}")
+        clean_files = [str(f).strip() for f in (changed_files or []) if str(f).strip()]
+        if clean_files:
+            fc_lines.append("- **Changed files on branch**:")
+            fc_lines.extend(f"  - `{f}`" for f in clean_files)
+        fc_lines.append(
+            "This fix turn started in a fresh session to avoid a cold-cache re-prefill. "
+            "Inspect only the files needed to address the blocking issues below."
+        )
+        fresh_context_block = "\n".join(fc_lines) + "\n\n"
     summary_lower = review_summary.strip().lower()
     is_merge_conflict = pr_num > 0 and summary_lower.startswith(
         f"pr #{pr_num} has merge conflicts"
@@ -364,6 +461,7 @@ def build_fix_prompt(
             f"{header}\n\n"
             f"{summary_line}"
             f"{guidance_block}"
+            f"{fresh_context_block}"
             f"You are working inside `{worktree_dir}` on branch `{branch}`. "
             f"{issues_block}"
             f"{env_hint}"
@@ -378,6 +476,7 @@ def build_fix_prompt(
         f"{header}\n\n"
         f"{summary_line}"
         f"{guidance_block}"
+        f"{fresh_context_block}"
         f"{issues_block}"
         f"{env_hint}"
         "After fixing:\n"

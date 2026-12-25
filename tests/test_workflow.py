@@ -25,10 +25,12 @@ from atc.workflow import (
     format_commit_message,
     format_pr_body,
     format_pr_title,
+    get_git_diff_between,
     get_head_sha,
     is_git_repo,
     is_merge_in_progress,
     is_recoverable_commit_push_error,
+    list_changed_files,
     list_unmerged_files,
     prepare_base_merge,
     provision_worktree,
@@ -1067,4 +1069,126 @@ def test_format_pr_body_extracts_checklist_from_multisection_template(tmp_path: 
         "- **Item**: keep nested bold\n\n"
         "Closes #10\n"
     )
+
+
+async def test_detect_uv_sync_workspace_and_extras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_run_cmd(args: list[str], *, cwd: Path, timeout_seconds: float = 120.0):
+        return 0, "ok"
+
+    monkeypatch.setattr("atc.workflow._run_cmd", fake_run_cmd)
+    monkeypatch.setattr(shutil, "which", lambda tool: f"/usr/bin/{tool}")
+
+    # 1) Single package with optional-dependencies + dependency-groups dev
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n[project.optional-dependencies]\nextra = ["foo"]\n'
+        '[dependency-groups]\ndev = ["pytest"]\n',
+        encoding="utf-8",
+    )
+    ok, cmd, _ = await bootstrap_worktree_deps(single)
+    assert ok is True and cmd == "uv sync --all-extras --group dev"
+
+    # 2) Workspace with member optional-dependencies + root dev group
+    ws = tmp_path / "ws"
+    (ws / "packages" / "core").mkdir(parents=True)
+    (ws / "packages" / "bad").mkdir(parents=True)
+    (ws / "pyproject.toml").write_text(
+        '[project]\nname = "root"\n[dependency-groups]\ndev = ["pytest"]\n'
+        '[tool.uv.workspace]\nmembers = [123, "../escape", "/abs/path", "packages/*"]\n',
+        encoding="utf-8",
+    )
+    (ws / "packages" / "bad" / "pyproject.toml").write_text("{not toml", encoding="utf-8")
+    (ws / "packages" / "core" / "pyproject.toml").write_text(
+        '[project]\nname = "core"\n[project.optional-dependencies]\nsqlmesh = ["sqlmesh"]\n',
+        encoding="utf-8",
+    )
+    ok_ws, cmd_ws, _ = await bootstrap_worktree_deps(ws)
+    assert ok_ws is True and cmd_ws == "uv sync --all-packages --all-extras --group dev"
+
+    # 2b) Workspace symlink escape pointing outside root does NOT enable --all-extras
+    outside = tmp_path / "outside_pkg"
+    outside.mkdir()
+    (outside / "pyproject.toml").write_text(
+        '[project]\nname = "outside"\n[project.optional-dependencies]\nsecret = ["evil"]\n',
+        encoding="utf-8",
+    )
+    ws_escape = tmp_path / "ws_escape"
+    (ws_escape / "packages").mkdir(parents=True)
+    (ws_escape / "pyproject.toml").write_text(
+        '[project]\nname = "root"\n[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+        encoding="utf-8",
+    )
+    (ws_escape / "packages" / "link").symlink_to(outside)
+    ok_esc, cmd_esc, _ = await bootstrap_worktree_deps(ws_escape)
+    assert ok_esc is True and cmd_esc == "uv sync --all-packages"
+
+    # 3) Malformed root pyproject.toml falls back safely (with and without dev group)
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "pyproject.toml").write_text(
+        "[dependency-groups]\ndev = [broken\n", encoding="utf-8"
+    )
+    ok_br, cmd_br, _ = await bootstrap_worktree_deps(broken)
+    assert ok_br is True and cmd_br == "uv sync --group dev"
+
+    broken_nodev = tmp_path / "broken_nodev"
+    broken_nodev.mkdir()
+    (broken_nodev / "pyproject.toml").write_text(
+        "[project]\nname = [broken\n", encoding="utf-8"
+    )
+    ok_bn, cmd_bn, _ = await bootstrap_worktree_deps(broken_nodev)
+    assert ok_bn is True and cmd_bn == "uv sync"
+
+
+async def test_git_diff_between_and_list_changed_files(tmp_path: Path) -> None:
+    repo, _remote = _init_repo_with_remote(tmp_path / "diff-repo")
+    _git(repo, "checkout", "-b", "feat/42-diff")
+    (repo / "a.txt").write_text("line1\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-m", "feat: add a")
+    sha1 = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "a.txt").write_text("line1\n" + ("x" * 200) + "\n", encoding="utf-8")
+    (repo / "b.txt").write_text("second\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "feat: update a and add b")
+    sha2 = _git(repo, "rev-parse", "HEAD")
+
+    # Invalid / identical / unknown SHAs return empty string
+    assert await get_git_diff_between(repo, "not-a-sha", sha2) == ""
+    assert await get_git_diff_between(repo, sha1, "not-a-sha") == ""
+    assert await get_git_diff_between(repo, sha1, sha1) == ""
+    assert await get_git_diff_between(repo, "000000000000", sha2) == ""
+
+    delta = await get_git_diff_between(repo, sha1, sha2)
+    assert "second" in delta
+    assert "truncated" not in delta
+
+    truncated = await get_git_diff_between(repo, sha1, sha2, max_chars=80)
+    assert "delta diff truncated at 80 chars" in truncated
+
+    # list_changed_files against origin/main and invalid branch
+    assert await list_changed_files(repo, "main") == ["a.txt", "b.txt"]
+    assert await list_changed_files(repo, "bad branch") == []
+    assert await list_changed_files(repo, "nonexistent") == []
+
+    # list_changed_files falls back to local branch ref when origin/<branch> is absent
+    local_only = tmp_path / "local-diff"
+    local_only.mkdir()
+    _git(local_only, "init", "-b", "trunk")
+    _git(local_only, "config", "user.email", "dev@example.com")
+    _git(local_only, "config", "user.name", "Dev")
+    (local_only / "init.txt").write_text("hi\n", encoding="utf-8")
+    _git(local_only, "add", ".")
+    _git(local_only, "commit", "-m", "init")
+    _git(local_only, "checkout", "-b", "feat/local")
+    assert await list_changed_files(local_only, "trunk") == []
+    (local_only / "added.txt").write_text("new\n", encoding="utf-8")
+    _git(local_only, "add", ".")
+    _git(local_only, "commit", "-m", "add")
+    assert await list_changed_files(local_only, "trunk") == ["added.txt"]
+
 

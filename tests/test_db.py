@@ -44,6 +44,7 @@ def test_schema_and_settings_roundtrip(tmp_path: Path) -> None:
     assert settings["ci_checks_enabled"] == "true"
     assert settings["ci_timeout_sec"] == "600"
     assert settings["ci_poll_interval_sec"] == "15"
+    assert settings["fix_resume_max_age_sec"] == "300"
 
     db.set_setting("runner_enabled", "true")
     updated = db.update_settings(
@@ -386,6 +387,9 @@ def test_stage_migration_progress_and_done_kpi(tmp_path: Path) -> None:
     with db.connect() as c:
         task_cols = {row["name"] for row in c.execute("PRAGMA table_info(tasks)").fetchall()}
     assert "stage" in task_cols
+    assert "last_review_summary" in task_cols
+    assert "last_review_blocking_json" in task_cols
+    assert "last_reviewed_sha" in task_cols
 
     # Record steps for the legacy task with empty stage so get_task_audit replays them
     db.record_turn_step(
@@ -419,3 +423,19 @@ def test_stage_migration_progress_and_done_kpi(tmp_path: Path) -> None:
     assert kpis["approved_count"] == 1
     assert kpis["done_count"] == 1
     assert kpis["needs_human_count"] == 1
+
+    # last_review_* roundtrip and corrupt JSON fallback
+    updated = db.update_task(
+        approved["id"],
+        last_review_summary="Needs test for edge case",
+        last_review_blocking=["Add test for empty input"],
+        last_reviewed_sha="abcdef1234567890",
+    )
+    assert updated is not None
+    assert updated["last_review_summary"] == "Needs test for edge case"
+    assert updated["last_review_blocking"] == ["Add test for empty input"]
+    assert updated["last_reviewed_sha"] == "abcdef1234567890"
+
+    corrupt = db.update_task(approved["id"], last_review_blocking_json="{not-json")
+    assert corrupt is not None
+    assert corrupt["last_review_blocking"] == []

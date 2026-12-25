@@ -52,15 +52,19 @@ from atc.workflow import (
     format_commit_message,
     format_pr_body,
     format_pr_title,
+    get_git_diff_between,
     get_head_sha,
     is_git_repo,
     is_merge_in_progress,
     is_recoverable_commit_push_error,
+    list_changed_files,
     prepare_base_merge,
     provision_worktree,
     run_repo_checks,
     update_pr_body_verification,
 )
+
+_ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS = 100_000
 
 _CONFLICT_BASE_RE = re.compile(r"has merge conflicts with `([^`]+)`")
 _CONFLICT_GUIDANCE_RE = re.compile(
@@ -1895,6 +1899,9 @@ class Coordinator:
             branch=branch,
             worktree_dir=str(wt_path),
             last_summary=summary,
+            last_review_summary="",
+            last_review_blocking=[],
+            last_reviewed_sha="",
             human_guidance="",
         )
         self._record_log(
@@ -2072,6 +2079,7 @@ class Coordinator:
             return False
 
         check_res: CheckResult | None = None
+        head_sha = ""
         if worktree_path.is_dir():
             head_sha = await get_head_sha(worktree_path)
             cached = self._last_check_results.get(task_id)
@@ -2183,6 +2191,25 @@ class Coordinator:
             with contextlib.suppress(TaskProviderError):
                 issue_context = await provider.get_item(repo_path, str(issue_num))
 
+        previous_review: dict[str, Any] | None = None
+        prev_rev_summary = str(task.get("last_review_summary") or "").strip()
+        prev_rev_blocking = list(task.get("last_review_blocking") or [])
+        if round_num > 1 and (prev_rev_summary or prev_rev_blocking):
+            prev_sha = str(task.get("last_reviewed_sha") or "").strip()
+            delta_diff = (
+                await get_git_diff_between(worktree_path, prev_sha, head_sha or "HEAD")
+                if (prev_sha and worktree_path.is_dir() and repo_is_git)
+                else ""
+            )
+            previous_review = {
+                "round": round_num - 1,
+                "summary": prev_rev_summary,
+                "blocking_issues": prev_rev_blocking,
+                "fix_summary": str(task.get("last_summary") or "").strip(),
+                "reviewed_sha": prev_sha,
+                "delta_diff": delta_diff,
+            }
+
         prompt = build_review_prompt(
             pr_number,
             repo["queue_label"],
@@ -2190,6 +2217,7 @@ class Coordinator:
             pr_context=pr_context,
             check_result=check_res,
             issue_context=issue_context,
+            previous_review=previous_review,
         )
         result = await self._run_turn_with_retries(
             task_id=task_id,
@@ -2292,6 +2320,9 @@ class Coordinator:
                             extra_fields={
                                 "last_verdict": "REQUEST_CHANGES",
                                 "last_summary": ci_summary,
+                                "last_review_summary": ci_summary,
+                                "last_review_blocking": ci_blocking,
+                                "last_reviewed_sha": head_sha,
                                 "blocking_issues": ci_blocking,
                             },
                         )
@@ -2303,6 +2334,9 @@ class Coordinator:
                         stage="implement",
                         last_verdict="REQUEST_CHANGES",
                         last_summary=ci_summary,
+                        last_review_summary=ci_summary,
+                        last_review_blocking=ci_blocking,
+                        last_reviewed_sha=head_sha,
                         blocking_issues=ci_blocking,
                     )
                     return False
@@ -2322,6 +2356,9 @@ class Coordinator:
                         extra_fields={
                             "last_verdict": verdict,
                             "last_summary": reason,
+                            "last_review_summary": reason,
+                            "last_review_blocking": [reason],
+                            "last_reviewed_sha": head_sha,
                             "blocking_issues": [reason],
                         },
                     )
@@ -2344,6 +2381,9 @@ class Coordinator:
                 stage="done",
                 last_verdict=verdict,
                 last_summary=summary,
+                last_review_summary=summary,
+                last_review_blocking=blocking,
+                last_reviewed_sha=head_sha,
                 blocking_issues=[],
                 finished_at=_utc_iso(),
             )
@@ -2374,6 +2414,9 @@ class Coordinator:
                 extra_fields={
                     "last_verdict": verdict,
                     "last_summary": summary,
+                    "last_review_summary": summary,
+                    "last_review_blocking": blocking,
+                    "last_reviewed_sha": head_sha,
                     "blocking_issues": blocking,
                 },
             )
@@ -2386,6 +2429,9 @@ class Coordinator:
             stage="implement",
             last_verdict=verdict,
             last_summary=summary,
+            last_review_summary=summary,
+            last_review_blocking=blocking,
+            last_reviewed_sha=head_sha,
             blocking_issues=blocking,
         )
         return False
@@ -2498,10 +2544,67 @@ class Coordinator:
         finally:
             self._active_turn_task = None
 
+    def _resolve_fix_resume_conv_id(
+        self,
+        task_id: int,
+        worker_conv_id: str,
+        *,
+        worker_model: str,
+        settings: dict[str, str],
+    ) -> tuple[str, str]:
+        """Return `(resume_conv_id, fresh_reason)` deciding whether to reuse the worker cache."""
+        if not worker_conv_id:
+            return "", ""
+        try:
+            max_age_sec = int(settings.get("fix_resume_max_age_sec") or 300)
+        except ValueError:
+            max_age_sec = 300
+        if max_age_sec <= 0:
+            return worker_conv_id, ""
+
+        worker_turns = [
+            t
+            for t in self.db.list_turns(task_id)
+            if t.get("kind") in ("implement", "fix") and t.get("finished_at")
+        ]
+        if not worker_turns:
+            return worker_conv_id, ""
+
+        last_turn = worker_turns[-1]
+        fin_dt = Database._parse_iso_ts(str(last_turn.get("finished_at") or ""))
+        if fin_dt is not None:
+            age = (datetime.now(UTC) - fin_dt).total_seconds()
+            if age > max_age_sec:
+                return (
+                    "",
+                    f"previous worker session ended {int(age)}s ago (> {max_age_sec}s cache TTL)",
+                )
+
+        model_clean = worker_model.strip().lower()
+        if not model_clean or "orchestrator" in model_clean:
+            last_turn_id = int(last_turn["id"])
+            peak_ctx = max(
+                (
+                    int(s.get("input_tokens") or 0) + int(s.get("cache_read_tokens") or 0)
+                    for s in self.db.list_turn_steps(task_id)
+                    if int(s["turn_id"]) == last_turn_id and s.get("step_type") == "agent_response"
+                ),
+                default=0,
+            )
+            if peak_ctx >= _ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS:
+                return (
+                    "",
+                    f"previous worker context ({peak_ctx:,} tok) exceeds "
+                    f"{_ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS:,} on default/orchestrator model",
+                )
+
+        return worker_conv_id, ""
+
     async def _run_fix_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
         task_id = int(task["id"])
         issue_num = int(task["issue_number"])
         pr_number = int(task.get("pr_number") or 0)
+        had_pr_before_fix = pr_number > 0
         pr_url = str(task.get("pr_url") or "")
         round_num = int(task["round"])
         max_rounds = int(task.get("max_rounds") or 1)
@@ -2580,6 +2683,28 @@ class Coordinator:
                         task_id=task_id,
                     )
 
+        worker_model, _ = self.resolve_turn_model_and_effort(repo, is_review=False)
+        fix_resume_conv_id, fresh_reason = self._resolve_fix_resume_conv_id(
+            task_id,
+            task.get("worker_conv_id") or "",
+            worker_model=worker_model,
+            settings=settings,
+        )
+        changed_files: list[str] = []
+        if fresh_reason:
+            self._record_log(
+                f"Starting fresh fix session for task #{task_id} ({fresh_reason}).",
+                task_id=task_id,
+                update_activity=False,
+            )
+            if worktree_path.is_dir() and repo_is_git:
+                base_for_diff = (
+                    merge_prep.base_branch
+                    if merge_prep is not None
+                    else await detect_default_branch(repo_path)
+                )
+                changed_files = await list_changed_files(worktree_path, base_for_diff)
+
         prompt = build_fix_prompt(
             pr_number,
             round_num,
@@ -2591,6 +2716,9 @@ class Coordinator:
             issue_number=issue_num,
             human_guidance=human_guidance,
             merge_prep=merge_prep,
+            fresh_session=bool(fresh_reason),
+            issue_title=str(task.get("issue_title") or ""),
+            changed_files=changed_files,
         )
         result = await self._run_turn_with_retries(
             task_id=task_id,
@@ -2602,7 +2730,7 @@ class Coordinator:
             prompt=prompt,
             schema_path=self.worker_schema_path,
             is_review=False,
-            resume_conv_id=task.get("worker_conv_id") or "",
+            resume_conv_id=fix_resume_conv_id,
             add_dirs=[repo_path] if repo_is_git else [],
         )
         if result is None:
@@ -2758,12 +2886,13 @@ class Coordinator:
                 mode="verify",
             )
 
+        next_round = (round_num + 1) if had_pr_before_fix else 1
         self.db.update_task(
             task_id,
             status="reviewing",
             phase="review",
             stage="review",
-            round=round_num + 1,
+            round=next_round,
             pr_number=pr_number,
             pr_url=pr_url,
             worker_conv_id=conv_id,
