@@ -44,3 +44,6 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Product: product.md
+  - Architecture: architecture.md
+  - Contributing: contributing.md

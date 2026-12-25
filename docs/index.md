@@ -23,6 +23,17 @@
   atc install-skills [--agent agy|claude|project] [--target PATH] [--force]
   ```
 
+## Documentation
+
+- [Product Vision & Roadmap](product.md) — positioning, four pillars, non-goals, capabilities, and roadmap
+- [Architecture](architecture.md) — system diagram, deterministic vs. agent boundary, state machine, persistence, and plugin contracts
+- [Contributing & Plugin Guide](contributing.md) — local setup, workflow standards, and adding agent/task providers
+
+Repository-root governance & agent references:
+
+- `SECURITY.md` — threat model, security invariants, hardening backlog, and vulnerability reporting
+- `AGENTS.md` — operational playbook for AI coding agents working on `atc`
+
 ## License
 
 Licensed under the [MIT License](../LICENSE).

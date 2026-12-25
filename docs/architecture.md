@@ -1,0 +1,161 @@
+# Architecture
+
+`atc` separates **deterministic orchestration** (git, worktrees, checks, PR lifecycle, scheduling, telemetry) from **agent reasoning** (implementation, code review, follow-up chat) and **work tracking** (GitHub, local JSON queue, future AzDO/Jira).
+
+---
+
+## System Overview
+
+```mermaid
+flowchart TD
+    CLI["cli.py (atc CLI)"] --> App["web.py (FastAPI + Jinja2 + SSE)"]
+    App --> UI["templates/ (Dashboard, Task Detail, Analytics)"]
+    App --> Coord["coordinator.py (Coordinator + EventBus)"]
+    CLI --> DB["db.py (SQLite WAL + Analytics)"]
+    App --> DB
+    Coord --> DB
+    Coord --> Workflow["workflow.py (Worktrees, Checks, Merge Prep, Git/PR)"]
+    Coord --> Prompts["prompts.py + skills/ + schemas/"]
+    Coord --> Progress["progress.py (6-Stage Tracker)"]
+    Coord --> Escalation["escalation.py (Diagnostics & CTAs)"]
+    Coord --> Agents["agents/ (AgentRegistry)"]
+    Coord --> Providers["providers/ (TaskProviderRegistry)"]
+    Agents --> Agy["agy.py (Primary)"]
+    Agents --> Claude["claude.py (Experimental)"]
+    Agents --> Codex["codex.py (Experimental)"]
+    Providers --> GH["github.py (gh CLI + git)"]
+    Providers --> Local["local.py (.atc/tasks.json)"]
+```
+
+---
+
+## Module Map
+
+| Module | Responsibility | Approx. Size |
+| :--- | :--- | :--- |
+| `src/atc/cli.py` | CLI commands: `serve`, `add-repo`, `edit-repo`, `list-repos`, `list-providers`, `install-skills` | ~310 LOC |
+| `src/atc/config.py` | Cross-platform DB paths, `DEFAULT_SETTINGS`, label defaults, package asset paths | ~70 LOC |
+| `src/atc/web.py` | FastAPI app, REST endpoints, CSV/JSON/Markdown exports, SSE `/events` stream | ~580 LOC |
+| `src/atc/coordinator.py` | Scheduler loop, quota gating, phase runners (implement/review/fix), CI gating, follow-up chat, `EventBus` | ~3,200 LOC |
+| `src/atc/workflow.py` | Deterministic worktree provisioning, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,090 LOC |
+| `src/atc/db.py` | SQLite WAL schema, idempotent column migrations, CRUD, waterfalls, analytics, optimization reports | ~2,390 LOC |
+| `src/atc/prompts.py` | Prompt builders for worker, review, fix, and follow-up turns; bundled skill loader | ~490 LOC |
+| `src/atc/progress.py` | Canonical 6-stage progress model (`triage → plan → implement → test → review → done`) | ~215 LOC |
+| `src/atc/escalation.py` | Error classification, highlight extraction, dashboard CTAs, bounded GitHub comments | ~465 LOC |
+| `src/atc/agents/` | `AgentProvider` protocol, `entry_points` registry, `agy`, `claude`, `codex` wrappers | ~900 LOC |
+| `src/atc/providers/` | `TaskProvider` protocol, `entry_points` registry, `github`, `local` implementations | ~950 LOC |
+| `src/atc/schemas/` | JSON schemas (`worker.schema.json`, `review.schema.json`) constraining structured agent outputs | ~85 LOC |
+| `src/atc/skills/` | Bundled `process-task` and `review` `SKILL.md` workflows | ~230 LOC |
+| `src/atc/templates/` | Server-rendered Jinja2 + vanilla JS dashboard with theme switcher | 5 templates |
+
+---
+
+## Core Design Boundary: Deterministic Python vs. Agent Turns
+
+When `auto_worktree` is enabled (the default), `atc` moves all mechanical git and tracker work out of LLM turns into `src/atc/workflow.py`:
+
+| Owned by Python (`workflow.py` + `coordinator.py`) | Owned by Agent (`agy` / `claude` / `codex`) |
+| :--- | :--- |
+| Issue fetching (`get_item`) & branch slug derivation | Reading relevant code and planning the change |
+| Worktree provisioning (`provision_worktree`) & dep sync (`bootstrap_worktree_deps`) | Implementing minimal edits & tests inside the worktree |
+| Staging, committing, and pushing (`commit_and_push_worktree`) | Resolving merge conflict markers when `MERGE_HEAD` is active |
+| Base-branch merge preparation (`prepare_base_merge`) | Returning structured JSON (`worker.schema.json` / `review.schema.json`) |
+| Pre-review automated checks (`run_repo_checks`) | Objective 4-pillar code review against pre-fetched PR & delta diff |
+| Draft PR creation, template checklist extraction, verification body refresh | Answering in-task follow-up chat messages |
+| Remote CI polling (`get_review_checks`), promotion to ready, follow-up issue creation | Fixing blocking review findings or CI failures |
+
+---
+
+## Task Lifecycle & State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> implementing: pickup (quota ready)
+    queued --> waiting_quota: quota below threshold
+    implementing --> waiting_quota: quota exhausted mid-turn
+    waiting_quota --> implementing: quota reset
+    implementing --> reviewing: draft PR opened / updated
+    implementing --> needs_human: blocked / unrecoverable failure
+    implementing --> failed: unexpected error
+    reviewing --> approved: APPROVE + CI passed (or disabled/none)
+    reviewing --> fixing: REQUEST_CHANGES / checks failed / CI failed / merge conflict
+    reviewing --> needs_human: rounds exhausted / CI timeout
+    fixing --> reviewing: fix pushed
+    fixing --> needs_human: blocked / unrecoverable failure
+    implementing --> cancelled: user cancel
+    reviewing --> cancelled: user cancel
+    fixing --> cancelled: user cancel
+    needs_human --> fixing: retry with guidance / existing PR or worktree
+    needs_human --> queued: retry from scratch
+    failed --> queued: retry
+    cancelled --> queued: retry
+    queued --> done: mark done manually
+    needs_human --> done: mark done manually
+    failed --> done: mark done manually
+    cancelled --> done: mark done manually
+```
+
+### Status vs. Phase vs. Progress Stage
+- **`status`**: Durable task lifecycle state (`queued`, `implementing`, `reviewing`, `fixing`, `waiting_quota`, `approved`, `done`, `needs_human`, `failed`, `cancelled`).
+- **`phase`**: Active coordinator loop phase (`implement`, `review`, `fix`, `done`).
+- **`stage`** (`src/atc/progress.py`): 6 canonical UI progress stages inferred from tool calls and task state — `triage`, `plan`, `implement`, `test`, `review`, `done`.
+
+### Key Efficiency & Recovery Mechanisms
+- **Delta-diff re-reviews**: Subsequent review rounds pass `git diff <last_reviewed_sha>..HEAD` alongside previous blocking issues instead of re-sending the full PR diff.
+- **Cache-aware fresh fix sessions**: `_resolve_fix_resume_conv_id` starts a fresh worker session (with compact issue/file context) when the previous session is older than `fix_resume_max_age_sec` or exceeded `_ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS` (100k tokens), avoiding expensive cold-cache re-prefills.
+- **Automated merge prep**: When a PR has merge conflicts or human guidance asks to sync the base branch, `prepare_base_merge` fetches and initiates the merge before invoking the fix turn; after the agent resolves conflict markers, `atc` verifies zero remaining markers, commits, and pushes.
+- **CI check gating & self-heal**: After review approves, `Coordinator._wait_for_ci_checks` polls remote checks before marking the draft PR ready. Failures feed trimmed job logs back into a fix round (subject to `max_rounds`).
+- **In-task follow-up chat**: Persisted in `task_messages`, allowing interactive inspection or follow-up edits inside the existing worktree (with optional `reverify`).
+- **Escalations**: `_escalate_needs_human` classifies failures (`escalation.py`), extracts high-signal lines, records dashboard CTAs (`<agent> --resume <conv_id>`, `cd <worktree_dir>`, PR/issue links), and posts a bounded comment to the tracker.
+
+---
+
+## Persistence & Analytics (`src/atc/db.py`)
+
+SQLite runs in **WAL mode** with short-lived connections (`PRAGMA foreign_keys=ON`). Default location resolves cross-platform (`${XDG_STATE_HOME:-~/.local/state}/atc/atc.db` on POSIX, `%LOCALAPPDATA%\atc\atc.db` on Windows, overridable via `--db` or `ATC_DB`).
+
+### Schema Tables
+- `settings`: Key-value runtime configuration merged with `DEFAULT_SETTINGS`.
+- `repos`: Registered workspaces, provider lists (`task_providers_json`), agent/review overrides, model/effort/quota settings, label specs, caps, and poll stats.
+- `tasks`: One row per issue/task lifecycle including branch, worktree, PR reference, round counters, review checkpoints (`last_reviewed_sha`, `last_review_summary`, `last_review_blocking_json`), escalation text, and timestamps.
+- `turns`: One row per worker/review/fix/followup agent execution with token breakdown, duration, model, status, and verdict.
+- `turn_steps`: Per-step telemetry (`UNIQUE(turn_id, step_index)`) capturing tool name, label, duration, start offset, and token usage from streaming events.
+- `task_messages`: Conversational follow-up chat transcript per task.
+
+Schema upgrades are strictly **additive and idempotent** via `Database._ensure_columns`.
+
+### Telemetry Pipeline
+`step_update` NDJSON events → `turn_steps` → `get_task_audit` / `get_analytics` (step waterfalls, token I/O & cache breakdowns, repeated tool detection, slowest steps, per-repo/model aggregates) → CSV/JSON exports (`/api/audit/export`) and Markdown optimization reports (`/api/audit/optimization-report`).
+
+---
+
+## Plugin Extension Contracts
+
+Plugins are discovered via Python `entry_points`:
+
+### Agent Providers (`atc.agents`)
+Defined by `AgentProvider` in `src/atc/agents/base.py`:
+- `name: str`, `display_name: str`
+- `is_available() -> bool`
+- `async list_models() -> list[dict[str, str]]`
+- `async fetch_quota(quota_group: str) -> QuotaReport | None`
+- `async run_turn(request: AgentTurnRequest, on_event: EventCallback | None = None) -> AgentTurnResult`
+
+*Current parity gap*: `claude` and `codex` wrappers are marked `experimental = True` and do not yet implement `add_dirs`, `effort`, per-turn timeout enforcement, live quota APIs, or granular `step_update` streaming.
+
+### Task Providers (`atc.task_providers`)
+Defined by `TaskProvider` in `src/atc/providers/base.py`:
+- `validate_workspace`, `count_open_reviews`, `list_queued_items`, `get_item`, `transition_item`, `mark_review_ready`, `post_comment`, `init_tags`
+
+*Protocol drift note*: `Coordinator` also invokes extended methods implemented on `GitHubTaskProvider` and `LocalTaskProvider` via duck typing (`create_draft_review`, `get_review_context`, `create_followup_item`, `update_review`, `get_review_checks`). Formalizing these optional/core methods on `TaskProvider` (with capability flags or defaults) is part of the planned refactor.
+
+---
+
+## Known Structural Debt & Refactoring Direction
+
+1. **Decompose `src/atc/coordinator.py` (~3.2k LOC)**: Split into cohesive modules — e.g., `events.py` (`EventBus`), `scheduler.py` (polling & round-robin selection), `phases/` (implement, review, fix), `ci_gate.py`, and `followup.py`.
+2. **Extract analytics from `src/atc/db.py` (~2.4k LOC)**: Keep `db.py` focused on schema, migrations, and CRUD; move waterfall construction, duplicate-tool aggregation, analytics queries, and Markdown report formatting into `src/atc/analytics.py`.
+3. **Formalize `TaskProvider` protocol**: Eliminate duck-typed checks for extended PR/CI/follow-up methods so new providers (`azdo`, `jira`) implement an explicit contract.
+4. **Worktree lifecycle cleanup**: Add safe pruning for merged/closed/stale task worktrees.
+5. **Parallel multi-task execution**: Replace the single `active_task_id` constraint with per-repo/per-worktree concurrency control and quota reservation.
