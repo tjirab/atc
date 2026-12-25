@@ -2320,6 +2320,9 @@ class Coordinator:
                             extra_fields={
                                 "last_verdict": "REQUEST_CHANGES",
                                 "last_summary": ci_summary,
+                                "last_review_summary": ci_summary,
+                                "last_review_blocking": ci_blocking,
+                                "last_reviewed_sha": head_sha,
                                 "blocking_issues": ci_blocking,
                             },
                         )
@@ -2331,6 +2334,9 @@ class Coordinator:
                         stage="implement",
                         last_verdict="REQUEST_CHANGES",
                         last_summary=ci_summary,
+                        last_review_summary=ci_summary,
+                        last_review_blocking=ci_blocking,
+                        last_reviewed_sha=head_sha,
                         blocking_issues=ci_blocking,
                     )
                     return False
@@ -2350,6 +2356,9 @@ class Coordinator:
                         extra_fields={
                             "last_verdict": verdict,
                             "last_summary": reason,
+                            "last_review_summary": reason,
+                            "last_review_blocking": [reason],
+                            "last_reviewed_sha": head_sha,
                             "blocking_issues": [reason],
                         },
                     )

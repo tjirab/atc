@@ -1097,7 +1097,7 @@ async def test_detect_uv_sync_workspace_and_extras(
     (ws / "packages" / "bad").mkdir(parents=True)
     (ws / "pyproject.toml").write_text(
         '[project]\nname = "root"\n[dependency-groups]\ndev = ["pytest"]\n'
-        '[tool.uv.workspace]\nmembers = ["../escape", "/abs/path", "packages/*"]\n',
+        '[tool.uv.workspace]\nmembers = [123, "../escape", "/abs/path", "packages/*"]\n',
         encoding="utf-8",
     )
     (ws / "packages" / "bad" / "pyproject.toml").write_text("{not toml", encoding="utf-8")
@@ -1108,7 +1108,24 @@ async def test_detect_uv_sync_workspace_and_extras(
     ok_ws, cmd_ws, _ = await bootstrap_worktree_deps(ws)
     assert ok_ws is True and cmd_ws == "uv sync --all-packages --all-extras --group dev"
 
-    # 3) Malformed root pyproject.toml falls back safely
+    # 2b) Workspace symlink escape pointing outside root does NOT enable --all-extras
+    outside = tmp_path / "outside_pkg"
+    outside.mkdir()
+    (outside / "pyproject.toml").write_text(
+        '[project]\nname = "outside"\n[project.optional-dependencies]\nsecret = ["evil"]\n',
+        encoding="utf-8",
+    )
+    ws_escape = tmp_path / "ws_escape"
+    (ws_escape / "packages").mkdir(parents=True)
+    (ws_escape / "pyproject.toml").write_text(
+        '[project]\nname = "root"\n[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+        encoding="utf-8",
+    )
+    (ws_escape / "packages" / "link").symlink_to(outside)
+    ok_esc, cmd_esc, _ = await bootstrap_worktree_deps(ws_escape)
+    assert ok_esc is True and cmd_esc == "uv sync --all-packages"
+
+    # 3) Malformed root pyproject.toml falls back safely (with and without dev group)
     broken = tmp_path / "broken"
     broken.mkdir()
     (broken / "pyproject.toml").write_text(
@@ -1116,6 +1133,14 @@ async def test_detect_uv_sync_workspace_and_extras(
     )
     ok_br, cmd_br, _ = await bootstrap_worktree_deps(broken)
     assert ok_br is True and cmd_br == "uv sync --group dev"
+
+    broken_nodev = tmp_path / "broken_nodev"
+    broken_nodev.mkdir()
+    (broken_nodev / "pyproject.toml").write_text(
+        "[project]\nname = [broken\n", encoding="utf-8"
+    )
+    ok_bn, cmd_bn, _ = await bootstrap_worktree_deps(broken_nodev)
+    assert ok_bn is True and cmd_bn == "uv sync"
 
 
 async def test_git_diff_between_and_list_changed_files(tmp_path: Path) -> None:
@@ -1132,10 +1157,11 @@ async def test_git_diff_between_and_list_changed_files(tmp_path: Path) -> None:
     _git(repo, "commit", "-m", "feat: update a and add b")
     sha2 = _git(repo, "rev-parse", "HEAD")
 
-    # Invalid / identical SHAs return empty string
+    # Invalid / identical / unknown SHAs return empty string
     assert await get_git_diff_between(repo, "not-a-sha", sha2) == ""
     assert await get_git_diff_between(repo, sha1, "not-a-sha") == ""
     assert await get_git_diff_between(repo, sha1, sha1) == ""
+    assert await get_git_diff_between(repo, "000000000000", sha2) == ""
 
     delta = await get_git_diff_between(repo, sha1, sha2)
     assert "second" in delta
@@ -1159,6 +1185,7 @@ async def test_git_diff_between_and_list_changed_files(tmp_path: Path) -> None:
     _git(local_only, "add", ".")
     _git(local_only, "commit", "-m", "init")
     _git(local_only, "checkout", "-b", "feat/local")
+    assert await list_changed_files(local_only, "trunk") == []
     (local_only / "added.txt").write_text("new\n", encoding="utf-8")
     _git(local_only, "add", ".")
     _git(local_only, "commit", "-m", "add")
