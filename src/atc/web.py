@@ -128,7 +128,7 @@ class UpdateRepoRequest(BaseModel):
 
 
 class TriggerIssueRequest(BaseModel):
-    issue_number: int
+    issue_number: int | str
     provider: str | None = None
 
 

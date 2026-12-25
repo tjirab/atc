@@ -40,6 +40,7 @@ from atc.providers import (
     TaskProviderError,
     TaskProviderRegistry,
     WorkItem,
+    normalize_issue_ref,
 )
 from atc.workflow import (
     CheckResult,
@@ -530,7 +531,7 @@ class Coordinator:
     async def trigger_issue(
         self,
         repo_id: int,
-        issue_number: int,
+        issue_number: int | str,
         *,
         provider_name: str | None = None,
     ) -> dict[str, Any]:
@@ -538,17 +539,20 @@ class Coordinator:
         repo = self.db.get_repo(repo_id)
         if not repo:
             raise ValueError(f"Repository {repo_id} not found")
-        if self.db.has_active_task_for_issue(repo_id, issue_number):
-            raise ValueError(f"Issue #{issue_number} in {repo['name']} already has an active task")
+        issue_ref = normalize_issue_ref(issue_number)
+        if issue_ref == "" or (isinstance(issue_ref, int) and issue_ref <= 0):
+            raise ValueError(f"Invalid issue identifier: {issue_number!r}")
+        if self.db.has_active_task_for_issue(repo_id, issue_ref):
+            raise ValueError(f"Issue #{issue_ref} in {repo['name']} already has an active task")
 
         if provider_name:
             provider = self.task_providers.get(provider_name)
         else:
             provider = self.resolve_task_provider(repo)
-        item = await provider.get_item(Path(repo["path"]), str(issue_number))
+        item = await provider.get_item(Path(repo["path"]), str(issue_ref))
         task = self.db.create_task(
             repo_id,
-            issue_number,
+            issue_ref,
             source_provider=provider.name,
             issue_title=item.title,
             issue_url=item.url,
@@ -559,7 +563,7 @@ class Coordinator:
             max_rounds=int(repo["max_rounds"]),
         )
         self._record_log(
-            f"Manually queued {repo['name']}#{issue_number} ({provider.name}): "
+            f"Manually queued {repo['name']}#{issue_ref} ({provider.name}): "
             f"{task['issue_title']}",
             task_id=task["id"],
             update_activity=False,
@@ -674,11 +678,11 @@ class Coordinator:
         if repo:
             queue_key = str(repo["id"])
             if queue_key in self.repo_queues:
-                issue_num = int(task["issue_number"])
+                issue_ref_str = str(task["issue_number"])
                 self.repo_queues[queue_key] = [
                     item
                     for item in self.repo_queues[queue_key]
-                    if int(item.get("number") or 0) != issue_num
+                    if str(item.get("id") or item.get("number") or "") != issue_ref_str
                 ]
 
         self._record_log(
@@ -1238,14 +1242,19 @@ class Coordinator:
         """Poll open review counts and queued items across all configured task providers."""
         repo_path = Path(repo["path"])
         open_prs = 0
+        counted_review_backends: set[str] = set()
         serialized: list[dict[str, Any]] = []
         for provider in self.resolve_task_providers(repo):
-            open_prs += await provider.count_open_reviews(repo_path)
+            resolver = getattr(provider, "resolve_review_backend_name", None)
+            backend_key = await resolver(repo_path) if callable(resolver) else provider.name
+            if backend_key not in counted_review_backends:
+                open_prs += await provider.count_open_reviews(repo_path)
+                counted_review_backends.add(backend_key)
             items = await provider.list_queued_items(repo_path, repo["queue_label"], limit=20)
             for item in items:
                 serialized.append(
                     {
-                        "number": int(item.id),
+                        "number": normalize_issue_ref(item.id),
                         "id": item.id,
                         "title": item.title,
                         "url": item.url,
@@ -1495,7 +1504,7 @@ class Coordinator:
                 continue
 
             for issue in issues:
-                issue_num = int(issue["number"])
+                issue_num = normalize_issue_ref(issue.get("id") or issue["number"])
                 if self.db.has_active_task_for_issue(repo["id"], issue_num):
                     continue
                 self._rr_index = (idx + 1) % count
@@ -1610,7 +1619,7 @@ class Coordinator:
         self, task: dict[str, Any], repo: dict[str, Any], *, manual: bool = False
     ) -> bool:
         task_id = int(task["id"])
-        issue_num = int(task["issue_number"])
+        issue_num = normalize_issue_ref(task["issue_number"])
         repo_path = Path(repo["path"])
         provider = self.resolve_task_provider_for_task(task, repo)
         agent = self.resolve_agent(repo, is_review=False)
@@ -1917,7 +1926,7 @@ class Coordinator:
         provider: TaskProvider,
         repo_path: Path,
         wt_path: Path,
-        issue_num: int,
+        issue_num: int | str,
         issue_title: str,
         branch: str,
         default_branch: str,
@@ -2024,7 +2033,7 @@ class Coordinator:
     async def _run_review_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
         """Run fresh code review. Return True if task reached a terminal state."""
         task_id = int(task["id"])
-        issue_num = int(task["issue_number"])
+        issue_num = normalize_issue_ref(task["issue_number"])
         pr_number = int(task["pr_number"])
         round_num = int(task["round"])
         max_rounds = int(task["max_rounds"])
@@ -2602,7 +2611,7 @@ class Coordinator:
 
     async def _run_fix_phase(self, task: dict[str, Any], repo: dict[str, Any]) -> bool:
         task_id = int(task["id"])
-        issue_num = int(task["issue_number"])
+        issue_num = normalize_issue_ref(task["issue_number"])
         pr_number = int(task.get("pr_number") or 0)
         had_pr_before_fix = pr_number > 0
         pr_url = str(task.get("pr_url") or "")
@@ -3166,7 +3175,7 @@ class Coordinator:
         self,
         task: dict[str, Any],
         repo: dict[str, Any],
-        issue_number: int,
+        issue_number: int | str,
         pr_number: int,
         reason: str,
         *,

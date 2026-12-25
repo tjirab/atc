@@ -27,6 +27,7 @@ codex = "atc.agents.codex:CodexAgentProvider"
 [project.entry-points."atc.task_providers"]
 github = "atc.providers.github:GitHubTaskProvider"
 local = "atc.providers.local:LocalTaskProvider"
+jira = "atc.providers.jira:JiraTaskProvider"
 
 [dependency-groups]
 dev = [

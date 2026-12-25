@@ -279,7 +279,7 @@ def build_followup_prompt(
 ) -> str:
     """Build a conversational follow-up prompt for an existing task session."""
     repo_name = str(task.get("repo_name") or "repo")
-    issue_number = int(task.get("issue_number") or 0)
+    issue_number = task.get("issue_number") or 0
     pr_number = int(task.get("pr_number") or 0)
     branch = str(task.get("branch") or "").strip() or "(current)"
     issue_title = str(task.get("issue_title") or "").strip()

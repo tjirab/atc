@@ -25,6 +25,7 @@ flowchart TD
     Agents --> Codex["codex.py (Experimental)"]
     Providers --> GH["github.py (gh CLI + git)"]
     Providers --> Local["local.py (.atc/tasks.json)"]
+    Providers --> Jira["jira.py (Jira REST API)"]
 ```
 
 ---
@@ -43,7 +44,7 @@ flowchart TD
 | `src/atc/progress.py` | Canonical 6-stage progress model (`triage → plan → implement → test → review → done`) | ~215 LOC |
 | `src/atc/escalation.py` | Error classification, highlight extraction, dashboard CTAs, bounded GitHub comments | ~465 LOC |
 | `src/atc/agents/` | `AgentProvider` protocol, `entry_points` registry, `agy`, `claude`, `codex` wrappers | ~900 LOC |
-| `src/atc/providers/` | `TaskProvider` protocol, `entry_points` registry, `github`, `local` implementations | ~950 LOC |
+| `src/atc/providers/` | `TaskProvider` protocol, `entry_points` registry, `github`, `local`, `jira` implementations | ~1,450 LOC |
 | `src/atc/schemas/` | JSON schemas (`worker.schema.json`, `review.schema.json`) constraining structured agent outputs | ~85 LOC |
 | `src/atc/skills/` | Bundled `process-task` and `review` `SKILL.md` workflows | ~230 LOC |
 | `src/atc/templates/` | Server-rendered Jinja2 + vanilla JS dashboard with theme switcher | 5 templates |
