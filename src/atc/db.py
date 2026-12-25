@@ -13,6 +13,7 @@ from typing import Any
 from atc.config import DEFAULT_SETTINGS
 from atc.escalation import analyze_escalation
 from atc.progress import build_task_progress
+from atc.providers.base import normalize_issue_ref
 
 RESUMABLE_STATUSES = ("implementing", "reviewing", "fixing", "waiting_quota")
 ACTIVE_TASK_STATUSES = ("queued", "implementing", "reviewing", "fixing", "waiting_quota")
@@ -445,7 +446,7 @@ class Database:
     def create_task(
         self,
         repo_id: int,
-        issue_number: int,
+        issue_number: int | str,
         *,
         source_provider: str = "github",
         issue_title: str = "",
@@ -458,6 +459,7 @@ class Database:
     ) -> dict[str, Any]:
         """Insert a task row and return the enriched task dict."""
         now = utc_now_iso()
+        normalized_issue = normalize_issue_ref(issue_number)
         resolved_stage = stage or (
             "review"
             if phase == "review"
@@ -478,7 +480,7 @@ class Database:
                 (
                     repo_id,
                     source_provider,
-                    issue_number,
+                    normalized_issue,
                     issue_title,
                     issue_url,
                     status,
@@ -669,8 +671,9 @@ class Database:
             ).fetchone()
         return self.get_task(int(row["id"])) if row else None
 
-    def has_active_task_for_issue(self, repo_id: int, issue_number: int) -> bool:
+    def has_active_task_for_issue(self, repo_id: int, issue_number: int | str) -> bool:
         """Return True if an active or queued task already exists for this issue."""
+        normalized_issue = normalize_issue_ref(issue_number)
         placeholders = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
         with self.connect() as conn:
             row = conn.execute(
@@ -680,7 +683,7 @@ class Database:
                 WHERE repo_id = ? AND issue_number = ? AND status IN ({placeholders})
                 LIMIT 1
                 """,
-                (repo_id, issue_number, *ACTIVE_TASK_STATUSES),
+                (repo_id, normalized_issue, *ACTIVE_TASK_STATUSES),
             ).fetchone()
         return row is not None
 
@@ -1422,7 +1425,7 @@ class Database:
         return {
             "task_id": int(r["task_id"]),
             "repo_name": str(r["repo_name"]),
-            "issue_number": int(r["issue_number"]),
+            "issue_number": normalize_issue_ref(r["issue_number"]),
             "issue_title": str(r["issue_title"]),
             "status": str(r["status"]),
             "round": int(r["round"]),
@@ -2040,7 +2043,7 @@ class Database:
                     "step_id": int(r["step_id"]),
                     "task_id": int(r["task_id"]),
                     "repo_name": str(r["repo_name"]),
-                    "issue_number": int(r["issue_number"]),
+                    "issue_number": normalize_issue_ref(r["issue_number"]),
                     "turn_kind": str(r["turn_kind"]),
                     "round": int(r["round"]),
                     "model": str(r["model_label"]),

@@ -55,6 +55,7 @@
 | :--- | :--- |
 | `github` | GitHub Issues & PRs via `gh` CLI + `git`: queue polling, label transitions, draft PR creation/updates, remote CI check gating, merge-conflict detection, anti-self-feeding follow-up issue creation |
 | `local` | File-backed queue at `<workspace>/.atc/tasks.json` for offline or local-only workflows |
+| `jira` | Jira Cloud/Server/DC issues via REST API (label/JQL discovery, workflow transitions, comments, anti-self-feeding follow-ups) paired with GitHub, AzDO, or local reviews |
 
 ### Platform Features
 

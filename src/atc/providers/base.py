@@ -11,6 +11,20 @@ class TaskProviderError(RuntimeError):
     """Raised when a task provider command or API call fails."""
 
 
+def normalize_issue_ref(value: int | str) -> int | str:
+    """Normalize numeric issue IDs to `int` while preserving string keys like `PROJ-123`."""
+    if isinstance(value, bool):
+        raise ValueError("Invalid issue identifier")
+    if isinstance(value, int):
+        return value
+    cleaned = str(value).strip()
+    if cleaned.startswith("#") and cleaned[1:].isdigit():
+        cleaned = cleaned[1:]
+    if cleaned.isdigit():
+        return int(cleaned)
+    return cleaned
+
+
 @dataclass(slots=True)
 class WorkItem:
     """Normalized work item (issue, ticket, task) returned by a TaskProvider."""

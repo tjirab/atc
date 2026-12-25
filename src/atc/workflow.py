@@ -43,7 +43,8 @@ _TRAILING_CLOSES_RE = re.compile(
     re.IGNORECASE,
 )
 _VERIFICATION_SECTION_RE = re.compile(
-    r"(?:^|\n)(## Verification\s*\n(?P<body>[\s\S]*?))(?=\n## |\nCloses #\d+|\Z)"
+    r"(?:^|\n)(## Verification\s*\n(?P<body>[\s\S]*?))"
+    r"(?=\n## |\nCloses #\d+|\nRefs [A-Za-z0-9_-]+|\Z)"
 )
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _MAKEFILE_CHECK_RE = re.compile(r"^check\s*:", re.MULTILINE)
@@ -1042,11 +1043,16 @@ def format_pr_body(
     check_result: CheckResult | None = None,
 ) -> str:
     """Build a structured Pull Request description referencing `issue_id`."""
+    issue_str = str(issue_id).strip()
+    is_numeric = issue_str.isdigit()
+    issue_ref = f"#{issue_str}" if is_numeric else issue_str
+    closing_line = f"Closes #{issue_str}" if is_numeric else f"Refs {issue_str}"
+
     clean_changes = _normalize_bullets(changes)
     if clean_changes:
         summary_body = "\n".join(f"- {c}" for c in clean_changes)
     else:
-        summary_body = summary.strip() or f"Resolve #{issue_id}."
+        summary_body = summary.strip() or f"Resolve {issue_ref}."
 
     sections: list[str] = [f"## Summary\n\n{summary_body}"]
 
@@ -1058,7 +1064,7 @@ def format_pr_body(
     if checklist:
         sections.append(f"## Checklist\n\n{checklist}")
 
-    sections.append(f"Closes #{issue_id}")
+    sections.append(closing_line)
     return "\n\n".join(sections) + "\n"
 
 
@@ -1083,7 +1089,7 @@ def update_pr_body_verification(existing_body: str, check_result: CheckResult) -
     if not body:
         return section + "\n"
 
-    for marker in ("## Checklist", "Closes #"):
+    for marker in ("## Checklist", "Closes #", "Refs "):
         idx = body.find(marker)
         if idx != -1:
             before = body[:idx].rstrip()

@@ -161,7 +161,7 @@ def _build_title_and_why(
 ) -> tuple[str, str]:
     branch = str(task.get("branch") or "")
     pr_number = int(task.get("pr_number") or 0)
-    issue_number = int(task.get("issue_number") or 0)
+    issue_number = task.get("issue_number") or 0
     round_num = int(task.get("round") or 1)
     max_rounds = int(task.get("max_rounds") or 3)
     branch_note = f" on branch `{branch}`" if branch else ""
@@ -293,7 +293,7 @@ def _build_actions(code: str, task: dict[str, Any]) -> list[dict[str, str]]:
     branch = str(task.get("branch") or "").strip()
     pr_number = int(task.get("pr_number") or 0)
     pr_url = str(task.get("pr_url") or "").strip()
-    issue_number = int(task.get("issue_number") or 0)
+    issue_number = task.get("issue_number") or 0
     issue_url = str(task.get("issue_url") or "").strip()
 
     if conv_id:

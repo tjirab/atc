@@ -464,14 +464,15 @@
   }
 
   async function triggerIssue(repoId, issueNum, provider = null) {
-    const num = Number(issueNum);
-    if (!num) return;
+    const raw = String(issueNum ?? '').trim();
+    if (!raw) return;
+    const issueRef = /^\d+$/.test(raw) ? Number(raw) : raw;
     try {
-      const payload = { issue_number: num };
+      const payload = { issue_number: issueRef };
       if (provider) payload.provider = provider;
       const res = await apiPost(`/api/repos/${repoId}/trigger`, payload);
       applyState(res.snapshot);
-      showToast(`Queued issue #${num}`);
+      showToast(`Queued issue #${issueRef}`);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -765,14 +766,21 @@
       const tps = r.task_providers && r.task_providers.length ? r.task_providers : [r.task_provider || 'github'];
       const queue = (STATE.repo_queues || {})[String(r.id)] || [];
       const queueHtml = queue.length
-        ? queue.slice(0, 4).map(q =>
-            `<div class="row-flex" style="font-size:12px; margin-top:4px;">
-              ${tps.length > 1 && q.provider ? `<span class="badge badge-provider">${q.provider}</span>` : ''}
-              <a href="${q.url || '#'}" target="_blank">#${q.number}</a>
-              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:240px;">${q.title}</span>
+        ? queue.slice(0, 4).map(q => {
+            const qUrl = String(q.url || '').trim();
+            const safeUrl = /^https?:\/\//i.test(qUrl) ? qUrl : '';
+            const qKey = q.id || q.number;
+            const linkHtml = safeUrl
+              ? `<a href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">#${escHtml(q.number)}</a>`
+              : `<span class="mono">#${escHtml(q.number)}</span>`;
+            return `<div class="row-flex" style="font-size:12px; margin-top:4px;">
+              ${tps.length > 1 && q.provider ? `<span class="badge badge-provider">${escHtml(q.provider)}</span>` : ''}
+              ${linkHtml}
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:240px;">${escHtml(q.title)}</span>
               <span class="spacer"></span>
-              <button class="btn-sm" onclick="triggerIssue(${r.id}, ${q.number}, '${q.provider || ''}')">Run</button>
-            </div>`).join('')
+              <button class="btn-sm" data-issue="${escHtml(qKey)}" data-provider="${escHtml(q.provider || '')}" onclick="triggerIssue(${r.id}, this.dataset.issue, this.dataset.provider)">Run</button>
+            </div>`;
+          }).join('')
         : '<div class="muted" style="font-size:12px; margin-top:4px;">No queued items cached</div>';
 
       const ap = r.agent_provider || 'agy';
@@ -878,7 +886,7 @@
             <div class="row-flex" style="margin-bottom:4px;">
               <span class="muted" style="font-size:12px;">Queued (${r.queued_issues_count})</span>
               <span class="spacer"></span>
-              <input id="trigger-input-${r.id}" type="number" placeholder="Issue #" style="width:90px; padding:3px 6px;" />
+              <input id="trigger-input-${r.id}" type="text" placeholder="Issue # / Key" style="width:110px; padding:3px 6px;" />
               <button class="btn-sm" onclick="triggerIssue(${r.id}, document.getElementById('trigger-input-${r.id}').value)">Run #</button>
             </div>
             ${queueHtml}
