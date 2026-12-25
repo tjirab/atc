@@ -40,8 +40,8 @@ uv run atc list-providers
 Built-in plugins:
 - **Agent Providers (`atc.agents`)**:
   - `agy` — Antigravity CLI with live `agy models` discovery & 5h/weekly quota gating (**primary / battle-tested**).
-  - `claude` *(experimental)* — Claude Code CLI (`claude -p`), best-effort wrapper without live quota APIs.
-  - `codex` *(experimental)* — OpenAI Codex CLI (`codex exec --json`), best-effort wrapper without live quota APIs.
+  - `claude` — Claude Code CLI (`claude -p --output-format stream-json`), supporting step streaming, `effort`, `add_dirs`, session resume, and per-turn timeouts (no live quota APIs).
+  - `codex` — OpenAI Codex CLI (`codex exec --json`), supporting step streaming, `effort`, `add_dirs`, session resume, and per-turn timeouts (no live quota APIs).
 - **Task Providers (`atc.task_providers`)**: `github` (GitHub Issues & PRs), `local` (`.atc/tasks.json` file queue).
 
 Every registered repository can also be edited live in the dashboard (**Edit** on any repository card) to enable/disable multiple task providers, switch worker/review agents, or set per-repo model, effort, and quota-group overrides.

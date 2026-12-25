@@ -10,6 +10,7 @@ from atc.agents.base import (
     QuotaGroup,
     QuotaReport,
     TokenUsage,
+    parse_timeout_seconds,
     seconds_until_reset,
 )
 from atc.agents.claude import ClaudeCodeAgentProvider
@@ -29,5 +30,6 @@ __all__ = [
     "QuotaGroup",
     "QuotaReport",
     "TokenUsage",
+    "parse_timeout_seconds",
     "seconds_until_reset",
 ]

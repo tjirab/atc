@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import math
 import os
+import re
 import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -14,6 +16,18 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+QUOTA_ERROR_RE = re.compile(
+    r"quota|rate.?limit|429|resource_exhausted|exhausted|limit reached",
+    re.IGNORECASE,
+)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", re.IGNORECASE)
+_DURATION_MULTIPLIERS: dict[str, float] = {
+    "ms": 0.001,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
 
 
 @dataclass(slots=True)
@@ -189,6 +203,65 @@ def seconds_until_reset(reset_time: str | None, *, now: datetime | None = None) 
     target = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
     delta = int((target - current).total_seconds())
     return max(0, delta)
+
+
+def parse_timeout_seconds(timeout: str | float | int | None) -> float | None:
+    """Parse a duration string (e.g. ``30m``, ``1h30m``, ``0.5s``, ``45``) into seconds."""
+    if timeout is None or isinstance(timeout, bool):
+        return None
+    if isinstance(timeout, (int, float)):
+        return float(timeout) if timeout > 0 else None
+    raw = str(timeout).strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        val = float(raw)
+        return val if val > 0 else None
+    pos = 0
+    total = 0.0
+    matched = False
+    for match in _DURATION_PART_RE.finditer(raw):
+        if raw[pos : match.start()].strip():
+            return None
+        total += float(match.group(1)) * _DURATION_MULTIPLIERS[match.group(2).lower()]
+        pos = match.end()
+        matched = True
+    if not matched or raw[pos:].strip():
+        return None
+    return total if total > 0 else None
+
+
+def parse_stream_event(line: str) -> dict[str, Any] | None:
+    """Parse a single NDJSON line from an agent CLI event stream."""
+    stripped = line.strip()
+    if not stripped or not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def extract_structured_output(result_obj: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract structured JSON from `structured_output` or fallback `response` string."""
+    so = result_obj.get("structured_output")
+    if isinstance(so, dict):
+        return so
+    resp = result_obj.get("response")
+    if isinstance(resp, str) and resp.strip():
+        try:
+            parsed = json.loads(resp)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def is_quota_error_text(text: str) -> bool:
+    """Return True if an error message or stderr indicates rate/quota exhaustion."""
+    return bool(text and QUOTA_ERROR_RE.search(text))
 
 
 def subprocess_session_kwargs() -> dict[str, Any]:
