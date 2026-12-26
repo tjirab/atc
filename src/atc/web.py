@@ -187,12 +187,24 @@ def create_app(
         )
 
     @app.get("/analytics", response_class=HTMLResponse)
-    async def analytics_page(request: Request) -> HTMLResponse:
+    async def analytics_page(
+        request: Request,
+        repo_id: str | None = None,
+        model: str | None = None,
+        days: str | None = "30",
+    ) -> HTMLResponse:
+        parsed_repo = _opt_int(repo_id)
+        parsed_days = _opt_int(days)
+        if parsed_days == 0:
+            parsed_days = None
+        clean_model = model.strip() if model and model.strip() else None
         return templates.TemplateResponse(
             request,
             "analytics.html",
             {
-                "initial_analytics": db.get_analytics(days=30),
+                "initial_analytics": db.get_analytics(
+                    repo_id=parsed_repo, model=clean_model, days=parsed_days
+                ),
                 "repos": db.list_repos(),
             },
         )
@@ -235,6 +247,35 @@ def create_app(
         return JSONResponse(
             db.get_analytics(repo_id=parsed_repo, model=clean_model, days=parsed_days)
         )
+
+    @app.get("/api/analytics/compare")
+    async def compare_analytics(
+        dimension: str = "window",
+        left: str | None = None,
+        right: str | None = None,
+        repo_id: str | None = None,
+        model: str | None = None,
+        days: str | None = "30",
+    ) -> JSONResponse:
+        parsed_repo = _opt_int(repo_id)
+        parsed_days = _opt_int(days)
+        if parsed_days == 0:
+            parsed_days = None
+        clean_model = model.strip() if model and model.strip() else None
+        try:
+            payload = db.compare_analytics(
+                dimension=dimension,
+                left=left,
+                right=right,
+                repo_id=parsed_repo,
+                model=clean_model,
+                days=parsed_days,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(payload)
 
     @app.get("/api/tasks/{task_id}/audit")
     async def get_task_audit(task_id: int) -> JSONResponse:

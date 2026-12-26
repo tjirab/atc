@@ -10,6 +10,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from atc.analytics import (
+    compare_analytics as _compare_analytics,
+)
+from atc.analytics import (
+    enrich_analytics as _enrich_analytics,
+)
+from atc.analytics import (
+    format_analytics_sections as _format_analytics_sections,
+)
 from atc.config import DEFAULT_SETTINGS
 from atc.escalation import analyze_escalation
 from atc.progress import build_task_progress
@@ -1885,7 +1894,7 @@ class Database:
         step_sum_tok = sum(int(r["total_tokens"] or 0) for r in step_type_rows)
         step_sum_dur = sum(float(r["total_duration_seconds"] or 0.0) for r in step_type_rows)
 
-        return {
+        result = {
             "filters": {"repo_id": repo_id, "model": model or "", "days": days or 0},
             "available_models": [str(r["model_label"]) for r in model_rows],
             "summary": {
@@ -2057,6 +2066,29 @@ class Database:
                 for r in slowest_step_rows
             ],
         }
+        with self.connect() as conn:
+            return _enrich_analytics(conn, result, repo_id=repo_id, model=model, days=days)
+
+    def compare_analytics(
+        self,
+        *,
+        dimension: str = "window",
+        left: str | None = None,
+        right: str | None = None,
+        repo_id: int | None = None,
+        model: str | None = None,
+        days: int | None = 30,
+    ) -> dict[str, Any]:
+        """Compare two analytics slices across time windows, models, or repositories."""
+        return _compare_analytics(
+            self,
+            dimension=dimension,
+            left=left,
+            right=right,
+            repo_id=repo_id,
+            model=model,
+            days=days,
+        )
 
     def export_audit_rows(
         self,
@@ -2293,6 +2325,7 @@ class Database:
                     f"{rt['affected_turns']} turn(s) (~{rt['wasted_duration_seconds']:.1f}s) — "
                     f"`{rt['label'][:80]}`"
                 )
+        lines.extend(_format_analytics_sections(analytics))
         return "\n".join(lines) + "\n"
 
     # --- KPI & Aggregates ---
@@ -2328,6 +2361,20 @@ class Database:
                     COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
                     COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                     COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN kind = 'implement' OR (kind = 'review' AND round = 1)
+                            THEN total_tokens ELSE 0 END
+                        ),
+                        0
+                    ) AS first_pass_tokens,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN kind = 'fix' OR (kind = 'review' AND round > 1)
+                            THEN total_tokens ELSE 0 END
+                        ),
+                        0
+                    ) AS rework_tokens,
                     COALESCE(SUM(duration_seconds), 0.0) AS duration_seconds
                 FROM turns
                 """
@@ -2353,9 +2400,15 @@ class Database:
         cache_read = int(token_totals["cache_read_tokens"] or 0)
         cache_denom = inp + cache_read
         cache_hit_pct = round((cache_read / cache_denom) * 100.0, 1) if cache_denom > 0 else 0.0
+        total_tasks = int(task_counts["total_tasks"] or 0)
+        total_tokens = int(token_totals["total_tokens"] or 0)
+        first_pass_tokens = int(token_totals["first_pass_tokens"] or 0)
+        rework_tokens = int(token_totals["rework_tokens"] or 0)
+        rework_denom = first_pass_tokens + rework_tokens
+        rework_pct = round((rework_tokens / rework_denom) * 100.0, 1) if rework_denom > 0 else 0.0
 
         return {
-            "total_tasks": int(task_counts["total_tasks"] or 0),
+            "total_tasks": total_tasks,
             "approved_count": int(task_counts["approved_count"] or 0),
             "done_count": int(task_counts["done_count"] or 0),
             "needs_human_count": int(task_counts["needs_human_count"] or 0),
@@ -2372,7 +2425,10 @@ class Database:
             "output_tokens": int(token_totals["output_tokens"] or 0),
             "thinking_tokens": int(token_totals["thinking_tokens"] or 0),
             "cache_read_tokens": cache_read,
-            "total_tokens": int(token_totals["total_tokens"] or 0),
+            "total_tokens": total_tokens,
+            "avg_task_tokens": round(total_tokens / total_tasks) if total_tasks > 0 else 0,
+            "rework_tokens": rework_tokens,
+            "rework_pct": rework_pct,
             "cache_hit_pct": cache_hit_pct,
             "duration_seconds": round(float(token_totals["duration_seconds"] or 0.0), 1),
             "per_repo": [

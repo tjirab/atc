@@ -613,3 +613,58 @@ def test_task_progress_bar_and_manual_mark_done_api(tmp_path: Path) -> None:
         assert 'title="Session ID: 2a6c8445-e4d2-4039-bb0e-75371edce019"' in r_session.text
 
 
+def test_dashboard_ergonomics_xss_hardening_and_kpi_efficiency(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir))
+    task = db.create_task(repo["id"], 77, issue_title="<img src=x onerror=alert(1)>", status="done")
+    t1 = db.create_turn(task["id"], kind="implement", round_num=1, model="m1")
+    db.finish_turn(t1, status="success", total_tokens=600, duration_seconds=10.0)
+    t2 = db.create_turn(task["id"], kind="fix", round_num=2, model="m1")
+    db.finish_turn(t2, status="success", total_tokens=400, duration_seconds=5.0)
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        r_home = client.get("/")
+        assert r_home.status_code == 200
+        html = r_home.text
+
+        # Ergonomics UI controls
+        for token in (
+            'id="filter-search"',
+            'id="filter-sort"',
+            'id="clear-task-filters-btn"',
+            'id="task-status-pills"',
+            'id="tasks-count-label"',
+            'id="kpi-efficiency-strip"',
+            "/analytics?repo_id=",
+            "function safeHttpUrl(",
+            "rel=\"noopener noreferrer\"",
+        ):
+            assert token in html
+
+        # XSS hardening: dynamic fields escaped and no inline r.name in removeRepo
+        assert "escHtml(t.issue_title" in html
+        assert "escHtml(t.repo_name)" in html
+        assert "escHtml(STATE.quota_error" in html
+        assert "escHtml(r.name)" in html
+        assert "removeRepo(${rid})" in html
+        assert "removeRepo(${r.id}, '${r.name}')" not in html
+        assert "triggerQueueItem(this)" in html
+
+        # KPI efficiency fields exposed via /api/state
+        state = client.get("/api/state").json()
+        kpis = state["kpis"]
+        assert kpis["avg_task_tokens"] == 1000
+        assert kpis["rework_tokens"] == 400
+        assert kpis["rework_pct"] == 40.0
+
+
