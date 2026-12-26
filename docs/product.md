@@ -54,6 +54,7 @@
 | Provider | Capabilities |
 | :--- | :--- |
 | `github` | GitHub Issues & PRs via `gh` CLI + `git`: queue polling, label transitions, draft PR creation/updates, remote CI check gating, merge-conflict detection, anti-self-feeding follow-up issue creation |
+| `azdo` | Azure DevOps Boards & Repos via `az` CLI + `git`: work item polling/tag transitions, draft PR creation/updates, policy/status CI check gating, merge-conflict detection, anti-self-feeding follow-up work item creation |
 | `local` | File-backed queue at `<workspace>/.atc/tasks.json` for offline or local-only workflows |
 
 ### Platform Features
@@ -71,6 +72,6 @@
 2. **Core Modular Refactoring** — Decompose `src/atc/coordinator.py` (~3.2k LOC) and `src/atc/db.py` (~2.4k LOC) into cohesive submodules, and formalize duck-typed `TaskProvider` methods onto the base protocol (see [architecture.md](architecture.md)).
 3. **Parallel Multi-Repo / Multi-Task Execution & Worktree Lifecycle** — Move beyond a single active task to concurrent isolated workers across repositories, paired with automated post-merge and stale worktree cleanup.
 4. **Agent Provider Expansion** — Bring `claude` and `codex` to full parity (graduating them from experimental), and add **Cursor** and **Grok** agent providers.
-5. **Task Provider Expansion** — Add **Azure DevOps (`azdo`)** and **Jira** task providers.
+5. **Task Provider Expansion** — Add **Jira** task provider (**Azure DevOps (`azdo`)** shipped).
 6. **GUI & Analytics Evolution** — Deeper task-composition profiling, cross-run trend comparisons, bottleneck insights, and richer dashboard ergonomics.
 7. **Sandboxed Execution & Federated Local Teams** — Optional container/OS-level sandboxing per worktree (a milestone prior to parallel or untrusted unattended runs) and version-controlled per-repository configuration (`.atc.toml`).

@@ -10,6 +10,7 @@
   - `codex` *(experimental)* (best-effort CLI wrapper, no live quota API)
 - **Task Providers (`atc.providers`)**: Pluggable issue/PR backends implementing `TaskProvider`:
   - `github` (GitHub Issues & PRs)
+  - `azdo` (Azure DevOps Boards & Repos)
   - `local` (`.atc/tasks.json` local file queue)
 - **Coordinator (`atc.coordinator`)**: Round-robin multi-repo scheduler with 5-hour/weekly quota gating, graceful draining pause, SSE live telemetry, execution waterfalls, token I/O analytics, and SQLite persistence.
 

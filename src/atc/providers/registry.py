@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from importlib.metadata import entry_points
 
+from atc.providers.azdo import AzureDevOpsTaskProvider
 from atc.providers.base import TaskProvider
 from atc.providers.github import GitHubTaskProvider
 from atc.providers.local import LocalTaskProvider
@@ -17,6 +18,7 @@ class TaskProviderRegistry:
         if load_builtins:
             self.register(GitHubTaskProvider())
             self.register(LocalTaskProvider())
+            self.register(AzureDevOpsTaskProvider())
         if load_entry_points:
             self._discover_entry_points()
 

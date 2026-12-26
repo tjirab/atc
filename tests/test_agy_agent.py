@@ -120,7 +120,8 @@ def test_registries_builtin_and_custom() -> None:
 
     providers = TaskProviderRegistry(load_entry_points=False)
     assert providers.get("github").name == "github"
-    assert [p["name"] for p in providers.list_providers()] == ["github", "local"]
+    assert providers.get("azdo").name == "azdo"
+    assert [p["name"] for p in providers.list_providers()] == ["github", "local", "azdo"]
 
     with pytest.raises(KeyError, match="Unknown agent provider"):
         agents.get("missing")
