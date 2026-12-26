@@ -305,14 +305,14 @@ def resolve_backend(config: SandboxConfig, *, platform: str | None = None) -> st
 
 
 def is_sensitive_host_path(path: Path, *, home_dir: Path | None = None) -> bool:
-    """Return True if `path` (following symlinks) targets `$HOME` or sensitive host paths."""
+    """Return True if `path` targets `$HOME`, its ancestors, or sensitive host paths."""
     resolved = path.resolve()
     home = (home_dir or Path.home()).resolve()
-    if resolved == home:
+    if home.is_relative_to(resolved):
         return True
     for rel in (*SENSITIVE_HOME_DIRS, *SENSITIVE_HOME_FILES):
         target = (home / rel).resolve()
-        if resolved == target or resolved.is_relative_to(target):
+        if resolved.is_relative_to(target) or target.is_relative_to(resolved):
             return True
     return False
 
@@ -333,41 +333,115 @@ def _escape_sbpl_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def resolve_worktree_git_common_dir(worktree_path: Path) -> Path | None:
-    """Resolve the shared git metadata dir for a linked git worktree, if applicable."""
-    dot_git = worktree_path / ".git"
+def _read_git_pointer_file(path: Path, *, label: str) -> str:
+    if path.is_symlink():
+        raise SandboxError(f"Refusing symlinked {label}: {path}")
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError as exc:
+        raise SandboxError(f"Failed to read {label} {path}: {exc}") from exc
+    if not content or any(ch in content for ch in ("\x00", "\n", "\r")):
+        raise SandboxError(f"Refusing invalid {label} content in {path}")
+    return content
+
+
+def _is_git_metadata_dir(path: Path) -> bool:
+    head = path / "HEAD"
+    objects = path / "objects"
+    return (
+        not head.is_symlink()
+        and head.is_file()
+        and not objects.is_symlink()
+        and objects.is_dir()
+    )
+
+
+def _verify_worktree_backpointer(gitdir_resolved: Path, dot_git: Path) -> None:
+    backptr_file = gitdir_resolved / "gitdir"
+    if not backptr_file.is_symlink() and not backptr_file.is_file():
+        raise SandboxError(
+            f"Refusing worktree gitdir without gitdir back-pointer: {gitdir_resolved}"
+        )
+    raw_backptr = _read_git_pointer_file(backptr_file, label="worktree gitdir back-pointer")
+    backptr_path = Path(raw_backptr)
+    if not backptr_path.is_absolute():
+        backptr_path = gitdir_resolved / backptr_path
+    if backptr_path.resolve() != dot_git:
+        raise SandboxError(
+            f"Refusing worktree gitdir whose back-pointer does not match {dot_git}: "
+            f"{gitdir_resolved}"
+        )
+
+
+def resolve_worktree_git_common_dir(
+    worktree_path: Path,
+    *,
+    home_dir: Path | None = None,
+) -> Path | None:
+    """Resolve and validate the shared git metadata dir for a linked git worktree."""
+    worktree_resolved = worktree_path.resolve()
+    dot_git = worktree_resolved / ".git"
+    if dot_git.is_symlink():
+        raise SandboxError(f"Refusing symlinked worktree .git: {dot_git}")
     if not dot_git.is_file():
         return None
-    try:
-        content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
+    content = _read_git_pointer_file(dot_git, label="worktree .git")
     if not content.startswith("gitdir:"):
-        return None
+        raise SandboxError(f"Refusing malformed worktree .git file: {dot_git}")
     raw_gitdir = content.removeprefix("gitdir:").strip()
     if not raw_gitdir:
-        return None
+        raise SandboxError(f"Refusing empty gitdir pointer in worktree .git: {dot_git}")
     gitdir_path = Path(raw_gitdir)
     if not gitdir_path.is_absolute():
-        gitdir_path = worktree_path / gitdir_path
+        gitdir_path = worktree_resolved / gitdir_path
+    if gitdir_path.is_symlink():
+        raise SandboxError(f"Refusing symlinked worktree gitdir target: {gitdir_path}")
     gitdir_resolved = gitdir_path.resolve()
+    if is_sensitive_host_path(gitdir_resolved, home_dir=home_dir):
+        raise SandboxError(
+            f"Refusing sensitive host path in worktree gitdir: {gitdir_resolved}"
+        )
     if not gitdir_resolved.is_dir():
-        return None
+        raise SandboxError(f"Refusing missing worktree gitdir directory: {gitdir_resolved}")
+    if gitdir_resolved.is_relative_to(worktree_resolved):
+        raise SandboxError(
+            f"Refusing worktree gitdir inside worktree: {gitdir_resolved}"
+        )
+    _verify_worktree_backpointer(gitdir_resolved, dot_git)
 
     commondir_file = gitdir_resolved / "commondir"
-    if commondir_file.is_file():
-        try:
-            raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            return gitdir_resolved
-        if raw_common:
-            common_path = Path(raw_common)
-            if not common_path.is_absolute():
-                common_path = gitdir_resolved / common_path
-            common_resolved = common_path.resolve()
-            if common_resolved.is_dir():
-                return common_resolved
-    return gitdir_resolved
+    if commondir_file.is_symlink() or commondir_file.is_file():
+        raw_common = _read_git_pointer_file(commondir_file, label="worktree commondir")
+        common_path = Path(raw_common)
+        if not common_path.is_absolute():
+            common_path = gitdir_resolved / common_path
+        if common_path.is_symlink():
+            raise SandboxError(f"Refusing symlinked worktree commondir target: {common_path}")
+        common_resolved = common_path.resolve()
+        if is_sensitive_host_path(common_resolved, home_dir=home_dir):
+            raise SandboxError(
+                f"Refusing sensitive host path in worktree commondir: {common_resolved}"
+            )
+        if not common_resolved.is_dir():
+            raise SandboxError(
+                f"Refusing missing worktree commondir directory: {common_resolved}"
+            )
+        if gitdir_resolved.parent != common_resolved / "worktrees":
+            raise SandboxError(
+                f"Refusing worktree gitdir outside commondir worktrees/: {gitdir_resolved}"
+            )
+    else:
+        common_resolved = gitdir_resolved
+
+    if worktree_resolved.is_relative_to(common_resolved):
+        raise SandboxError(
+            f"Refusing worktree git common dir containing worktree: {common_resolved}"
+        )
+    if not _is_git_metadata_dir(common_resolved):
+        raise SandboxError(
+            f"Refusing invalid git metadata dir without HEAD/objects: {common_resolved}"
+        )
+    return common_resolved
 
 
 def build_sandbox_env(
@@ -664,7 +738,7 @@ def wrap_command(
     if is_sensitive_host_path(worktree_resolved, home_dir=home_dir):
         raise SandboxError(f"Refusing to mount sensitive host path as workdir: {worktree_resolved}")
 
-    common_git_dir = resolve_worktree_git_common_dir(worktree_resolved)
+    common_git_dir = resolve_worktree_git_common_dir(worktree_resolved, home_dir=home_dir)
     if common_git_dir is not None:
         common_git_dir = _validate_mount_path(common_git_dir, forbid_colon=forbid_colon)
 
