@@ -179,6 +179,7 @@
   <div class="card">
     <h2 class="card-title">Lifetime Telemetry</h2>
     <div class="grid-4" id="kpi-grid"></div>
+    <div class="efficiency-strip" id="kpi-efficiency-strip"></div>
   </div>
 </div>
 
@@ -220,13 +221,15 @@
 
 <!-- Tasks History -->
 <div class="card">
-  <div class="row-flex" style="margin-bottom: 12px;">
+  <div class="row-flex" style="margin-bottom: 10px;">
     <h2 class="card-title" style="margin:0;">Task History</h2>
+    <span id="tasks-count-label" class="muted mono" style="font-size:11px;"></span>
     <div class="spacer"></div>
+    <input id="filter-search" type="search" placeholder="Search issue #, title, repo... (/)" oninput="renderTasks()" style="width:230px;" />
     <select id="filter-repo" onchange="renderTasks()">
       <option value="">All Repos</option>
     </select>
-    <select id="filter-status" onchange="renderTasks()">
+    <select id="filter-status" onchange="onStatusSelectChange()">
       <option value="">All Statuses</option>
       <option value="approved">approved</option>
       <option value="done">done</option>
@@ -238,7 +241,15 @@
       <option value="failed">failed</option>
       <option value="cancelled">cancelled</option>
     </select>
+    <select id="filter-sort" onchange="renderTasks()" title="Sort tasks">
+      <option value="recent">Sort: Recent</option>
+      <option value="tokens">Sort: Most Tokens</option>
+      <option value="duration">Sort: Slowest</option>
+      <option value="rounds">Sort: Most Rounds</option>
+    </select>
+    <button type="button" id="clear-task-filters-btn" class="btn-sm" onclick="clearTaskFilters()">Clear</button>
   </div>
+  <div class="filter-pills" id="task-status-pills" style="margin-bottom: 12px;" role="group" aria-label="Quick status filters"></div>
   <div style="overflow-x:auto;">
     <table>
       <thead>
@@ -263,6 +274,7 @@
 <script>
   let STATE = {{ initial_state | tojson }};
   const EDITING_REPOS = new Set();
+  let STATUS_GROUP = 'all';
 
   function toggleSettings() {
     document.getElementById('settings-card').classList.toggle('hidden');
@@ -284,20 +296,20 @@
     const modelList = document.getElementById('known-models-list');
 
     if (defAgent) {
-      defAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`).join('');
+      defAgent.innerHTML = agents.map(a => `<option value="${escHtml(a.name)}">${escHtml(a.name)} (${escHtml(a.display_name)})${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`).join('');
     }
     if (revAgent) {
       revAgent.innerHTML = '<option value="">same as worker</option>' +
-        agents.map(a => `<option value="${a.name}">${a.name} (${a.display_name})${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`).join('');
+        agents.map(a => `<option value="${escHtml(a.name)}">${escHtml(a.name)} (${escHtml(a.display_name)})${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`).join('');
     }
     if (defProv) {
-      defProv.innerHTML = providers.map(p => `<option value="${p.name}">${p.name} (${p.display_name})</option>`).join('');
+      defProv.innerHTML = providers.map(p => `<option value="${escHtml(p.name)}">${escHtml(p.name)} (${escHtml(p.display_name)})</option>`).join('');
     }
     if (addProv && !addProv.options.length) {
-      addProv.innerHTML = providers.map(p => `<option value="${p.name}">${p.name}</option>`).join('');
+      addProv.innerHTML = providers.map(p => `<option value="${escHtml(p.name)}">${escHtml(p.name)}</option>`).join('');
     }
     if (addAgent && !addAgent.options.length) {
-      addAgent.innerHTML = agents.map(a => `<option value="${a.name}">${a.name}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' (not installed)' : ''}</option>`).join('');
+      addAgent.innerHTML = agents.map(a => `<option value="${escHtml(a.name)}">${escHtml(a.name)}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' (not installed)' : ''}</option>`).join('');
     }
     if (modelList) {
       const seen = new Set();
@@ -306,7 +318,7 @@
         for (const m of (a.models || [])) {
           if (!seen.has(m.id)) {
             seen.add(m.id);
-            opts.push(`<option value="${m.id}">${a.name}: ${m.label}</option>`);
+            opts.push(`<option value="${escHtml(m.id)}">${escHtml(a.name)}: ${escHtml(m.label)}</option>`);
           }
         }
       }
@@ -327,23 +339,23 @@
       return `
         <div style="padding:8px; border:1px solid var(--border); border-radius:7px; margin-bottom:8px; background:var(--surface-2);">
           <div class="row-flex">
-            <strong class="mono">${a.name}</strong>
+            <strong class="mono">${escHtml(a.name)}</strong>
             <span class="badge ${avail ? 'badge-idle' : 'badge-paused'}">${avail ? 'installed' : 'not installed'}</span>
             ${expBadge}
             <span class="spacer"></span>
             <span class="mono muted">${models.length} models</span>
           </div>
-          <div class="muted" style="font-size:12px; margin-top:3px;">${a.display_name}</div>
+          <div class="muted" style="font-size:12px; margin-top:3px;">${escHtml(a.display_name)}</div>
         </div>`;
     }).join('');
 
     const provHtml = providers.map(p => `
       <div style="padding:8px; border:1px solid var(--border); border-radius:7px; margin-bottom:8px; background:var(--surface-2);">
         <div class="row-flex">
-          <strong class="mono">${p.name}</strong>
+          <strong class="mono">${escHtml(p.name)}</strong>
           <span class="badge badge-idle">ready</span>
         </div>
-        <div class="muted" style="font-size:12px; margin-top:3px;">${p.display_name}</div>
+        <div class="muted" style="font-size:12px; margin-top:3px;">${escHtml(p.display_name)}</div>
       </div>`).join('');
 
     body.innerHTML = `
@@ -443,10 +455,12 @@
     }
   }
 
-  async function removeRepo(repoId, name) {
+  async function removeRepo(repoId) {
+    const repo = (STATE.repos || []).find(r => Number(r.id) === Number(repoId));
+    const name = repo ? repo.name : `#${repoId}`;
     if (!confirm(`Remove ${name} from atc? Task history for it will also be deleted.`)) return;
     try {
-      const res = await apiDelete(`/api/repos/${repoId}`);
+      const res = await apiDelete(`/api/repos/${Number(repoId)}`);
       applyState(res.snapshot);
       showToast(`Removed ${name}`);
     } catch (err) {
@@ -469,12 +483,16 @@
     try {
       const payload = { issue_number: num };
       if (provider) payload.provider = provider;
-      const res = await apiPost(`/api/repos/${repoId}/trigger`, payload);
+      const res = await apiPost(`/api/repos/${Number(repoId)}/trigger`, payload);
       applyState(res.snapshot);
       showToast(`Queued issue #${num}`);
     } catch (err) {
       showToast(err.message, true);
     }
+  }
+
+  function triggerQueueItem(btn) {
+    triggerIssue(btn.dataset.repoId, btn.dataset.issue, btn.dataset.provider || null);
   }
 
   function toggleEditRepo(repoId) {
@@ -551,7 +569,7 @@
     const lbl = document.getElementById('quota-group-label');
     lbl.textContent = q ? `(${q.selected_group})` : '';
     if (!q) {
-      container.innerHTML = `<span class="muted">${STATE.quota_error || 'Unavailable'}</span>`;
+      container.innerHTML = `<span class="muted">${escHtml(STATE.quota_error || 'Unavailable')}</span>`;
       return;
     }
     let html = '';
@@ -559,25 +577,25 @@
       const activeTag = grp.name === q.selected_group ? ' <span class="badge badge-idle">active</span>' : '';
       const f = grp.five_h || {};
       const w = grp.weekly || {};
-      const fp = f.remaining_pct ?? 0;
-      const wp = w.remaining_pct ?? 0;
+      const fp = Number(f.remaining_pct ?? 0);
+      const wp = Number(w.remaining_pct ?? 0);
       html += `
         <div style="margin-bottom:12px;">
           <div class="row-flex" style="font-size:13px; font-weight:600; margin-bottom:4px;">
-            <span>${grp.name}${activeTag}</span>
+            <span>${escHtml(grp.name)}${activeTag}</span>
           </div>
           <div class="grid-2" style="gap:10px;">
             <div>
               <div class="row-flex" style="font-size:12px;">
                 <span>5-Hour Window</span><span class="spacer"></span>
-                <span class="mono">${fp}% ${f.reset_time ? '(resets ' + f.reset_time.slice(11,16) + 'Z)' : ''}</span>
+                <span class="mono">${fp}% ${f.reset_time ? '(resets ' + escHtml(String(f.reset_time).slice(11,16)) + 'Z)' : ''}</span>
               </div>
               <div class="progress-track"><div class="progress-fill ${barClass(fp)}" style="width:${fp}%"></div></div>
             </div>
             <div>
               <div class="row-flex" style="font-size:12px;">
                 <span>Weekly Window</span><span class="spacer"></span>
-                <span class="mono">${wp}% ${w.reset_time ? '(resets ' + w.reset_time.slice(0,10) + ')' : ''}</span>
+                <span class="mono">${wp}% ${w.reset_time ? '(resets ' + escHtml(String(w.reset_time).slice(0,10)) + ')' : ''}</span>
               </div>
               <div class="progress-track"><div class="progress-fill ${barClass(wp)}" style="width:${wp}%"></div></div>
             </div>
@@ -591,21 +609,30 @@
     const k = STATE.kpis || {};
     document.getElementById('kpi-grid').innerHTML = `
       <div>
-        <div class="kpi-value" style="color:var(--sage)">${k.approved_count || 0}</div>
-        <div class="kpi-sub">Approved PRs (avg ${k.avg_rounds_approved || 0} rounds)${k.done_count > 0 ? ` · ${k.done_count} done` : ''}</div>
+        <div class="kpi-value" style="color:var(--sage)">${Number(k.approved_count || 0)}</div>
+        <div class="kpi-sub">Approved PRs (avg ${Number(k.avg_rounds_approved || 0)} rounds)${k.done_count > 0 ? ` · ${Number(k.done_count)} done` : ''}</div>
       </div>
       <div>
-        <div class="kpi-value" style="color:var(--apricot)">${k.needs_human_count || 0}</div>
-        <div class="kpi-sub">Needs Human (${k.failed_count || 0} failed)</div>
+        <div class="kpi-value" style="color:var(--apricot)">${Number(k.needs_human_count || 0)}</div>
+        <div class="kpi-sub">Needs Human (${Number(k.failed_count || 0)} failed)</div>
       </div>
       <div>
         <div class="kpi-value" style="color:var(--sky)">${fmtNum(k.total_tokens)}</div>
         <div class="kpi-sub">In ${fmtNum(k.input_tokens)} · Out ${fmtNum(k.output_tokens)} · Think ${fmtNum(k.thinking_tokens)}</div>
       </div>
       <div>
-        <div class="kpi-value">${k.cache_hit_pct || 0}%</div>
+        <div class="kpi-value">${Number(k.cache_hit_pct || 0)}%</div>
         <div class="kpi-sub">Cache Read (${fmtNum(k.cache_read_tokens)} tok)</div>
       </div>`;
+    const strip = document.getElementById('kpi-efficiency-strip');
+    if (strip) {
+      strip.innerHTML = `
+        <span class="efficiency-item">Avg / Task: <strong>${fmtNum(k.avg_task_tokens)} tok</strong></span>
+        <span class="efficiency-item">Rework Tax: <strong>${Number(k.rework_pct || 0)}%</strong> (${fmtNum(k.rework_tokens)} tok)</span>
+        <span class="efficiency-item">Active Time: <strong>${fmtDur(k.duration_seconds)}</strong></span>
+        <span class="spacer"></span>
+        <a href="/analytics" class="mono">Open Analytics &rarr;</a>`;
+    }
   }
 
   function fmtClockTime(iso) {
@@ -743,7 +770,7 @@
     const filterSel = document.getElementById('filter-repo');
     const prevFilter = filterSel.value;
     filterSel.innerHTML = '<option value="">All Repos</option>' +
-      repos.map(r => `<option value="${r.id}">${r.name}</option>`).join('');
+      repos.map(r => `<option value="${Number(r.id)}">${escHtml(r.name)}</option>`).join('');
     filterSel.value = prevFilter;
 
     if (!repos.length) {
@@ -762,17 +789,23 @@
     const allProviders = STATE.available_task_providers || [{ name: 'github', display_name: 'GitHub' }];
 
     grid.innerHTML = repos.map(r => {
+      const rid = Number(r.id);
       const tps = r.task_providers && r.task_providers.length ? r.task_providers : [r.task_provider || 'github'];
-      const queue = (STATE.repo_queues || {})[String(r.id)] || [];
+      const queue = (STATE.repo_queues || {})[String(rid)] || [];
       const queueHtml = queue.length
-        ? queue.slice(0, 4).map(q =>
-            `<div class="row-flex" style="font-size:12px; margin-top:4px;">
-              ${tps.length > 1 && q.provider ? `<span class="badge badge-provider">${q.provider}</span>` : ''}
-              <a href="${q.url || '#'}" target="_blank">#${q.number}</a>
-              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:240px;">${q.title}</span>
+        ? queue.slice(0, 4).map(q => {
+            const safeUrl = safeHttpUrl(q.url);
+            const issueLink = safeUrl
+              ? `<a href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">#${Number(q.number)}</a>`
+              : `<span class="mono">#${Number(q.number)}</span>`;
+            return `<div class="row-flex" style="font-size:12px; margin-top:4px;">
+              ${tps.length > 1 && q.provider ? `<span class="badge badge-provider">${escHtml(q.provider)}</span>` : ''}
+              ${issueLink}
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:240px;" title="${escHtml(q.title)}">${escHtml(q.title)}</span>
               <span class="spacer"></span>
-              <button class="btn-sm" onclick="triggerIssue(${r.id}, ${q.number}, '${q.provider || ''}')">Run</button>
-            </div>`).join('')
+              <button class="btn-sm" data-repo-id="${rid}" data-issue="${Number(q.number)}" data-provider="${escHtml(q.provider || '')}" onclick="triggerQueueItem(this)">Run</button>
+            </div>`;
+          }).join('')
         : '<div class="muted" style="font-size:12px; margin-top:4px;">No queued items cached</div>';
 
       const ap = r.agent_provider || 'agy';
@@ -780,23 +813,23 @@
       const agentTag = rp && rp !== ap ? `${ap} / rev:${rp}` : ap;
       const modelTag = r.worker_model ? `model:${r.worker_model}` : '';
       const qgTag = r.quota_group ? `quota:${r.quota_group}` : '';
-      const isEditing = EDITING_REPOS.has(r.id);
+      const isEditing = EDITING_REPOS.has(rid);
 
-      const tpBadges = tps.map(p => `<span class="badge badge-provider">${p}</span>`).join(' ');
+      const tpBadges = tps.map(p => `<span class="badge badge-provider">${escHtml(p)}</span>`).join(' ');
       const providerChecks = allProviders.map(p => `
         <label class="row-flex" style="gap:5px; font-size:12px;">
-          <input type="checkbox" name="task_providers" value="${p.name}" ${tps.includes(p.name) ? 'checked' : ''} />
-          <span class="mono">${p.name}</span>
+          <input type="checkbox" name="task_providers" value="${escHtml(p.name)}" ${tps.includes(p.name) ? 'checked' : ''} />
+          <span class="mono">${escHtml(p.name)}</span>
         </label>`).join('');
       const agentOpts = agents.map(a =>
-        `<option value="${a.name}" ${ap === a.name ? 'selected' : ''}>${a.name}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`
+        `<option value="${escHtml(a.name)}" ${ap === a.name ? 'selected' : ''}>${escHtml(a.name)}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`
       ).join('');
       const revOpts = '<option value="">same as worker</option>' + agents.map(a =>
-        `<option value="${a.name}" ${rp === a.name ? 'selected' : ''}>${a.name}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`
+        `<option value="${escHtml(a.name)}" ${rp === a.name ? 'selected' : ''}>${escHtml(a.name)}${a.experimental ? ' [experimental]' : ''}${a.available === false ? ' [not installed]' : ''}</option>`
       ).join('');
 
       const editPanel = isEditing ? `
-        <form id="repo-edit-form-${r.id}" onsubmit="saveRepoConfig(event, ${r.id})" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+        <form id="repo-edit-form-${rid}" onsubmit="saveRepoConfig(event, ${rid})" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
           <div style="margin-bottom:8px;">
             <div class="muted" style="font-size:12px; margin-bottom:4px;">Task Providers</div>
             <div class="row-flex" style="gap:12px;">${providerChecks}</div>
@@ -812,19 +845,19 @@
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Worker Model (override)</div>
-              <input name="worker_model" list="known-models-list" value="${r.worker_model || ''}" placeholder="global default" style="width:100%" />
+              <input name="worker_model" list="known-models-list" value="${escHtml(r.worker_model || '')}" placeholder="global default" style="width:100%" />
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Review Model (override)</div>
-              <input name="review_model" list="known-models-list" value="${r.review_model || ''}" placeholder="same / global" style="width:100%" />
+              <input name="review_model" list="known-models-list" value="${escHtml(r.review_model || '')}" placeholder="same / global" style="width:100%" />
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Worker Effort</div>
-              <input name="worker_effort" value="${r.worker_effort || ''}" placeholder="global default" style="width:100%" />
+              <input name="worker_effort" value="${escHtml(r.worker_effort || '')}" placeholder="global default" style="width:100%" />
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Review Effort</div>
-              <input name="review_effort" value="${r.review_effort || ''}" placeholder="global default" style="width:100%" />
+              <input name="review_effort" value="${escHtml(r.review_effort || '')}" placeholder="global default" style="width:100%" />
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Quota Group</div>
@@ -836,50 +869,51 @@
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Queue Label</div>
-              <input name="queue_label" value="${r.queue_label || 'auto-ready'}" style="width:100%" />
+              <input name="queue_label" value="${escHtml(r.queue_label || 'auto-ready')}" style="width:100%" />
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Max Rounds</div>
-              <input name="max_rounds" type="number" min="1" value="${r.max_rounds || 3}" style="width:100%" />
+              <input name="max_rounds" type="number" min="1" value="${Number(r.max_rounds || 3)}" style="width:100%" />
             </label>
             <label>
               <div class="muted" style="font-size:11px;">Max Open PRs</div>
-              <input name="max_open_prs" type="number" min="0" value="${r.max_open_prs ?? 5}" style="width:100%" />
+              <input name="max_open_prs" type="number" min="0" value="${Number(r.max_open_prs ?? 5)}" style="width:100%" />
             </label>
           </div>
           <div class="row-flex" style="justify-content:flex-end; margin-top:10px;">
-            <button type="button" class="btn-sm" onclick="toggleEditRepo(${r.id})">Cancel</button>
+            <button type="button" class="btn-sm" onclick="toggleEditRepo(${rid})">Cancel</button>
             <button type="submit" class="btn-primary btn-sm">Save</button>
           </div>
         </form>` : '';
 
       return `
-        <div class="card" id="repo-card-${r.id}" style="margin:0; background:var(--surface-2);">
+        <div class="card" id="repo-card-${rid}" style="margin:0; background:var(--surface-2);">
           <div class="row-flex" style="margin-bottom:8px;">
-            <strong class="mono" style="font-size:15px;">${r.name}</strong>
+            <strong class="mono" style="font-size:15px;">${escHtml(r.name)}</strong>
             <span class="badge ${r.enabled ? 'badge-idle' : 'badge-paused'}">${r.enabled ? 'enabled' : 'disabled'}</span>
             ${tpBadges}
-            <span class="badge badge-provider">${agentTag}</span>
-            ${modelTag ? `<span class="badge badge-provider">${modelTag}</span>` : ''}
-            ${qgTag ? `<span class="badge badge-provider">${qgTag}</span>` : ''}
+            <span class="badge badge-provider">${escHtml(agentTag)}</span>
+            ${modelTag ? `<span class="badge badge-provider">${escHtml(modelTag)}</span>` : ''}
+            ${qgTag ? `<span class="badge badge-provider">${escHtml(qgTag)}</span>` : ''}
             <span class="spacer"></span>
-            <button class="btn-sm" onclick="toggleEditRepo(${r.id})">${isEditing ? 'Close' : 'Edit'}</button>
-            <button class="btn-sm" onclick="toggleRepo(${r.id}, ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
-            <button class="btn-sm" onclick="initRepoLabels(${r.id})">Init Labels</button>
-            <button class="btn-sm btn-danger" onclick="removeRepo(${r.id}, '${r.name}')">Remove</button>
+            <a class="btn btn-sm" href="/analytics?repo_id=${rid}">Analytics</a>
+            <button class="btn-sm" onclick="toggleEditRepo(${rid})">${isEditing ? 'Close' : 'Edit'}</button>
+            <button class="btn-sm" onclick="toggleRepo(${rid}, ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn-sm" onclick="initRepoLabels(${rid})">Init Labels</button>
+            <button class="btn-sm btn-danger" onclick="removeRepo(${rid})">Remove</button>
           </div>
-          <div class="mono muted" style="margin-bottom:8px;">${r.path}</div>
+          <div class="mono muted" style="margin-bottom:8px;">${escHtml(r.path)}</div>
           <div class="row-flex" style="font-size:12px; margin-bottom:8px;">
-            <span>Open PRs: <strong>${r.open_prs_count}/${r.max_open_prs}</strong></span>
-            <span>Queue label: <code>${r.queue_label}</code></span>
-            <span>Max rounds: <strong>${r.max_rounds}</strong></span>
+            <span>Open PRs: <strong>${Number(r.open_prs_count || 0)}/${Number(r.max_open_prs || 0)}</strong></span>
+            <span>Queue label: <code>${escHtml(r.queue_label)}</code></span>
+            <span>Max rounds: <strong>${Number(r.max_rounds || 0)}</strong></span>
           </div>
           <div style="border-top:1px solid var(--border); padding-top:8px;">
             <div class="row-flex" style="margin-bottom:4px;">
-              <span class="muted" style="font-size:12px;">Queued (${r.queued_issues_count})</span>
+              <span class="muted" style="font-size:12px;">Queued (${Number(r.queued_issues_count || 0)})</span>
               <span class="spacer"></span>
-              <input id="trigger-input-${r.id}" type="number" placeholder="Issue #" style="width:90px; padding:3px 6px;" />
-              <button class="btn-sm" onclick="triggerIssue(${r.id}, document.getElementById('trigger-input-${r.id}').value)">Run #</button>
+              <input id="trigger-input-${rid}" type="number" placeholder="Issue #" style="width:90px; padding:3px 6px;" />
+              <button class="btn-sm" onclick="triggerIssue(${rid}, document.getElementById('trigger-input-${rid}').value)">Run #</button>
             </div>
             ${queueHtml}
           </div>
@@ -896,54 +930,158 @@
     }
   }
 
+  const ACTIVE_STATUSES = new Set(['queued', 'implementing', 'reviewing', 'fixing', 'waiting_quota']);
+  const ATTENTION_STATUSES = new Set(['needs_human', 'failed', 'cancelled']);
+
+  function setStatusGroup(group) {
+    STATUS_GROUP = group;
+    if (group !== 'custom') {
+      document.getElementById('filter-status').value = '';
+    }
+    renderTasks();
+  }
+
+  function onStatusSelectChange() {
+    STATUS_GROUP = document.getElementById('filter-status').value ? 'custom' : 'all';
+    renderTasks();
+  }
+
+  function clearTaskFilters() {
+    STATUS_GROUP = 'all';
+    document.getElementById('filter-search').value = '';
+    document.getElementById('filter-repo').value = '';
+    document.getElementById('filter-status').value = '';
+    document.getElementById('filter-sort').value = 'recent';
+    renderTasks();
+  }
+
+  function renderStatusPills(allTasks) {
+    const el = document.getElementById('task-status-pills');
+    if (!el) return;
+    const counts = {
+      all: allTasks.length,
+      active: allTasks.filter(t => ACTIVE_STATUSES.has(t.status)).length,
+      attention: allTasks.filter(t => ATTENTION_STATUSES.has(t.status)).length,
+      approved: allTasks.filter(t => t.status === 'approved').length,
+      done: allTasks.filter(t => t.status === 'done').length,
+    };
+    const pills = [
+      { key: 'all', label: 'All' },
+      { key: 'active', label: 'Active' },
+      { key: 'attention', label: 'Needs Attention' },
+      { key: 'approved', label: 'Approved' },
+      { key: 'done', label: 'Done' },
+    ];
+    el.innerHTML = pills.map(p =>
+      `<button type="button" class="filter-pill ${STATUS_GROUP === p.key ? 'active' : ''}" onclick="setStatusGroup('${p.key}')">${escHtml(p.label)} <span class="muted">${counts[p.key]}</span></button>`
+    ).join('');
+  }
+
   function renderTasks() {
+    const allTasks = STATE.tasks || [];
+    renderStatusPills(allTasks);
     const repoFilter = document.getElementById('filter-repo').value;
     const statusFilter = document.getElementById('filter-status').value;
-    const tasks = (STATE.tasks || []).filter(t => {
+    const query = (document.getElementById('filter-search')?.value || '').trim().toLowerCase();
+    const sortMode = document.getElementById('filter-sort')?.value || 'recent';
+
+    let tasks = allTasks.filter(t => {
       if (repoFilter && String(t.repo_id) !== repoFilter) return false;
-      if (statusFilter && t.status !== statusFilter) return false;
+      if (statusFilter) {
+        if (t.status !== statusFilter) return false;
+      } else if (STATUS_GROUP === 'active' && !ACTIVE_STATUSES.has(t.status)) {
+        return false;
+      } else if (STATUS_GROUP === 'attention' && !ATTENTION_STATUSES.has(t.status)) {
+        return false;
+      } else if (STATUS_GROUP === 'approved' && t.status !== 'approved') {
+        return false;
+      } else if (STATUS_GROUP === 'done' && t.status !== 'done') {
+        return false;
+      }
+      if (query) {
+        const hay = `${t.repo_name || ''}#${t.issue_number || ''} ${t.issue_title || ''} ${t.status || ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
       return true;
     });
+
+    if (sortMode === 'tokens') {
+      tasks = [...tasks].sort((a, b) => Number(b.total_tokens || 0) - Number(a.total_tokens || 0));
+    } else if (sortMode === 'duration') {
+      tasks = [...tasks].sort((a, b) => Number(b.total_duration_seconds || 0) - Number(a.total_duration_seconds || 0));
+    } else if (sortMode === 'rounds') {
+      tasks = [...tasks].sort((a, b) => Number(b.round || 0) - Number(a.round || 0));
+    }
+
+    const countEl = document.getElementById('tasks-count-label');
+    if (countEl) countEl.textContent = `${tasks.length} / ${allTasks.length} shown`;
+
     const tbody = document.getElementById('tasks-tbody');
     if (!tasks.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="muted">No tasks recorded yet.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="muted">No tasks match the current filters.</td></tr>';
       return;
     }
     tbody.innerHTML = tasks.map(t => {
+      const tid = Number(t.id);
+      const safePrUrl = safeHttpUrl(t.pr_url);
       const prLink = t.pr_number > 0
-        ? (t.pr_url ? `<a href="${t.pr_url}" target="_blank">#${t.pr_number}</a>` : `#${t.pr_number}`)
+        ? (safePrUrl ? `<a href="${escHtml(safePrUrl)}" target="_blank" rel="noopener noreferrer">#${Number(t.pr_number)}</a>` : `#${Number(t.pr_number)}`)
         : '<span class="muted">-</span>';
       const canRetry = ['needs_human', 'failed', 'cancelled'].includes(t.status);
-      const canMarkDone = !['approved', 'done'].includes(t.status) && t.id !== STATE.active_task_id;
+      const canMarkDone = !['approved', 'done'].includes(t.status) && tid !== STATE.active_task_id;
       const tokTitle = `in=${fmtNum(t.input_tokens)} out=${fmtNum(t.output_tokens)} think=${fmtNum(t.thinking_tokens)} cache=${fmtNum(t.cache_read_tokens)}`;
+      const roundBadge = Number(t.round || 1) > 1
+        ? ` <span class="badge badge-paused" style="padding:1px 6px; font-size:10px;">r${Number(t.round)}</span>`
+        : '';
       const escNote = (t.escalation_title && ['needs_human', 'failed'].includes(t.status))
         ? `<div class="muted" style="font-size:11px; color:var(--danger); margin-top:3px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(t.escalation_title)}">${escHtml(t.escalation_title)}</div>`
         : '';
       return `
         <tr>
-          <td class="mono">#${t.id}</td>
+          <td class="mono">#${tid}</td>
           <td>
-            <strong class="mono">${t.repo_name}#${t.issue_number}</strong>
-            <div class="muted" style="font-size:12px; max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${t.issue_title || ''}</div>
+            <a href="/tasks/${tid}" class="mono"><strong>${escHtml(t.repo_name)}#${Number(t.issue_number)}</strong></a>${roundBadge}
+            <div class="muted" style="font-size:12px; max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(t.issue_title || '')}">${escHtml(t.issue_title || '')}</div>
           </td>
           <td>
-            <span class="badge badge-${t.status}">${t.status}</span>
+            <span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span>
             ${escNote}
           </td>
           <td>${renderPhaseMiniHtml(t.progress, t)}</td>
           <td class="mono">${prLink}</td>
-          <td class="mono" title="${tokTitle}">${fmtNum(t.total_tokens)}</td>
+          <td class="mono" title="${escHtml(tokTitle)}">${fmtNum(t.total_tokens)}</td>
           <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
           <td>
             <div class="row-flex">
-              <a class="btn btn-sm" href="/tasks/${t.id}">Details</a>
-              ${canRetry ? `<button class="btn-sm" onclick="retryTask(${t.id})">Retry</button>` : ''}
-              ${canMarkDone ? `<button class="btn-sm" onclick="markTaskDone(${t.id})">Mark Done</button>` : ''}
+              <a class="btn btn-sm" href="/tasks/${tid}">Details</a>
+              ${canRetry ? `<button class="btn-sm" onclick="retryTask(${tid})">Retry</button>` : ''}
+              ${canMarkDone ? `<button class="btn-sm" onclick="markTaskDone(${tid})">Mark Done</button>` : ''}
             </div>
           </td>
         </tr>`;
     }).join('');
   }
+
+  document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    const isField = tag === 'input' || tag === 'textarea' || tag === 'select';
+    if (e.key === '/' && !isField && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const search = document.getElementById('filter-search');
+      if (search) {
+        e.preventDefault();
+        search.focus();
+      }
+    } else if (e.key === 'Escape') {
+      const search = document.getElementById('filter-search');
+      if (document.activeElement === search && search.value) {
+        search.value = '';
+        renderTasks();
+        return;
+      }
+      document.getElementById('settings-card')?.classList.add('hidden');
+      document.getElementById('plugins-card')?.classList.add('hidden');
+    }
+  });
 
   function applyState(snap) {
     if (!snap) return;
