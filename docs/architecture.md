@@ -10,7 +10,12 @@
 flowchart TD
     CLI["cli.py (atc CLI)"] --> App["web.py (FastAPI + Jinja2 + SSE)"]
     App --> UI["templates/ (Dashboard, Task Detail, Analytics)"]
-    App --> Coord["coordinator.py (Coordinator + EventBus)"]
+    App --> Coord["coordinator.py (Coordinator Facade)"]
+    Coord --> Events["events.py (EventBus)"]
+    Coord --> Sched["scheduler.py (Scheduler Loop & Quota)"]
+    Coord --> Phases["phases/ (Implement, Review, Fix, Turn Runner)"]
+    Coord --> CIGate["ci_gate.py (Remote CI Gating)"]
+    Coord --> Followup["followup.py (Follow-up Chat)"]
     CLI --> DB["db.py (SQLite WAL + Analytics)"]
     App --> DB
     Coord --> DB
@@ -37,7 +42,12 @@ flowchart TD
 | `src/atc/cli.py` | CLI commands: `serve`, `add-repo`, `edit-repo`, `list-repos`, `list-providers`, `install-skills` | ~310 LOC |
 | `src/atc/config.py` | Cross-platform DB paths, `DEFAULT_SETTINGS`, label defaults, package asset paths | ~70 LOC |
 | `src/atc/web.py` | FastAPI app, REST endpoints, CSV/JSON/Markdown exports, SSE `/events` stream | ~580 LOC |
-| `src/atc/coordinator.py` | Scheduler loop, quota gating, phase runners (implement/review/fix), CI gating, follow-up chat, `EventBus` | ~3,200 LOC |
+| `src/atc/coordinator.py` | Thin `Coordinator` facade: provider resolution, lifecycle, controls, task state machine, delegators | ~915 LOC |
+| `src/atc/events.py` | `EventBus` pub/sub ring buffer, `CoordinatorConflictError`, timestamp, step-label, and desktop notification helpers | ~120 LOC |
+| `src/atc/scheduler.py` | `Scheduler`: background polling loop, quota gating, model discovery, round-robin task selection | ~325 LOC |
+| `src/atc/ci_gate.py` | `CIGate`: remote CI polling, on-demand check/self-heal, CI and merge-conflict formatting helpers | ~325 LOC |
+| `src/atc/followup.py` | `FollowupRunner`: streaming in-task follow-up chat and re-verification queuing | ~350 LOC |
+| `src/atc/phases/` | Phase runners: `implement.py` (draft PR finalization), `review.py`, `fix.py` (cache-aware resume, merge prep), `turn_runner.py` (retries, step handler, escalation) | ~1,720 LOC |
 | `src/atc/workflow.py` | Deterministic worktree provisioning, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,090 LOC |
 | `src/atc/sandbox.py` | Optional OS/container sandboxing (`seatbelt`, `bwrap`, `docker`, `podman`), env scrubbing, fail-closed backend resolution | ~500 LOC |
 | `src/atc/db.py` | SQLite WAL schema, idempotent column migrations, CRUD, waterfalls, analytics, optimization reports | ~2,390 LOC |
@@ -105,11 +115,11 @@ stateDiagram-v2
 
 ### Key Efficiency & Recovery Mechanisms
 - **Delta-diff re-reviews**: Subsequent review rounds pass `git diff <last_reviewed_sha>..HEAD` alongside previous blocking issues instead of re-sending the full PR diff.
-- **Cache-aware fresh fix sessions**: `_resolve_fix_resume_conv_id` starts a fresh worker session (with compact issue/file context) when the previous session is older than `fix_resume_max_age_sec` or exceeded `_ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS` (100k tokens), avoiding expensive cold-cache re-prefills.
+- **Cache-aware fresh fix sessions**: `resolve_fix_resume_conv_id` (`src/atc/phases/fix.py`) starts a fresh worker session (with compact issue/file context) when the previous session is older than `fix_resume_max_age_sec` or exceeded `ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS` (100k tokens), avoiding expensive cold-cache re-prefills.
 - **Automated merge prep**: When a PR has merge conflicts or human guidance asks to sync the base branch, `prepare_base_merge` fetches and initiates the merge before invoking the fix turn; after the agent resolves conflict markers, `atc` verifies zero remaining markers, commits, and pushes.
-- **CI check gating & self-heal**: After review approves, `Coordinator._wait_for_ci_checks` polls remote checks before marking the draft PR ready. Failures feed trimmed job logs back into a fix round (subject to `max_rounds`).
-- **In-task follow-up chat**: Persisted in `task_messages`, allowing interactive inspection or follow-up edits inside the existing worktree (with optional `reverify`).
-- **Escalations**: `_escalate_needs_human` classifies failures (`escalation.py`), extracts high-signal lines, records dashboard CTAs (`<agent> --resume <conv_id>`, `cd <worktree_dir>`, PR/issue links), and posts a bounded comment to the tracker.
+- **CI check gating & self-heal**: After review approves, `CIGate.wait_for_ci_checks` (`src/atc/ci_gate.py`) polls remote checks before marking the draft PR ready. Failures feed trimmed job logs back into a fix round (subject to `max_rounds`).
+- **In-task follow-up chat**: Persisted in `task_messages` and executed by `FollowupRunner` (`src/atc/followup.py`), allowing interactive inspection or follow-up edits inside the existing worktree (with optional `reverify`).
+- **Escalations**: `escalate_needs_human` (`src/atc/phases/turn_runner.py`) classifies failures (`escalation.py`), extracts high-signal lines, records dashboard CTAs (`<agent> --resume <conv_id>`, `cd <worktree_dir>`, PR/issue links), and posts a bounded comment to the tracker.
 
 ---
 
@@ -156,7 +166,7 @@ Defined by `TaskProvider` in `src/atc/providers/base.py`:
 
 ## Known Structural Debt & Refactoring Direction
 
-1. **Decompose `src/atc/coordinator.py` (~3.2k LOC)**: Split into cohesive modules — e.g., `events.py` (`EventBus`), `scheduler.py` (polling & round-robin selection), `phases/` (implement, review, fix), `ci_gate.py`, and `followup.py`.
+1. **Decompose `src/atc/coordinator.py`** *(completed)*: Extracted into `events.py` (`EventBus`), `scheduler.py` (`Scheduler`), `phases/` (`implement.py`, `review.py`, `fix.py`, `turn_runner.py`), `ci_gate.py` (`CIGate`), and `followup.py` (`FollowupRunner`), keeping `Coordinator` as a thin facade.
 2. **Extract analytics from `src/atc/db.py` (~2.4k LOC)**: Keep `db.py` focused on schema, migrations, and CRUD; move waterfall construction, duplicate-tool aggregation, analytics queries, and Markdown report formatting into `src/atc/analytics.py`.
 3. **Formalize `TaskProvider` protocol**: Eliminate duck-typed checks for extended PR/CI/follow-up methods so new providers (`azdo`, `jira`) implement an explicit contract.
 4. **Worktree lifecycle cleanup**: Add safe pruning for merged/closed/stale task worktrees.
