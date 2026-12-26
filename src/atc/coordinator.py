@@ -78,6 +78,7 @@ from atc.workflow import (
     CheckResult,
     CommitPushResult,
     MergePrepResult,
+    WorktreeCleanupResult,
     WorktreeSetup,
     _tail,
     commit_and_push_worktree,
@@ -85,6 +86,7 @@ from atc.workflow import (
     provision_worktree,
     run_repo_checks,
 )
+from atc.worktree_cleanup import CleanupSummary, WorktreeCleaner
 
 __all__ = [
     "Coordinator",
@@ -135,6 +137,11 @@ class Coordinator:
         self._scheduler = Scheduler(self)
         self._ci_gate = CIGate(self)
         self._followup = FollowupRunner(self)
+        self._worktree_cleaner = WorktreeCleaner(
+            self.db,
+            task_providers=self.task_providers,
+            coordinator=self,
+        )
 
         self.engine_state: str = "paused"
         self.current_activity: str = "Coordinator paused."
@@ -550,7 +557,22 @@ class Coordinator:
                                 repo_path, str(task["issue_number"]), lbl, None
                             )
 
+        if (
+            self.db.get_settings().get("auto_cleanup_worktrees", "true") == "true"
+            and str(task.get("worktree_dir") or "").strip()
+        ):
+            await self._worktree_cleaner.cleanup_task_worktree(task_id, auto=True)
+            updated = self.db.get_task(task_id) or updated
+
         return updated
+
+    async def cleanup_worktrees(self, **kwargs: Any) -> CleanupSummary:
+        """Clean up done, merged/closed PR, and stale task worktrees."""
+        return await self._worktree_cleaner.cleanup_worktrees(**kwargs)
+
+    async def cleanup_task_worktree(self, task_id: int, **kwargs: Any) -> WorktreeCleanupResult:
+        """Clean up the worktree recorded on a single task."""
+        return await self._worktree_cleaner.cleanup_task_worktree(task_id, **kwargs)
 
     async def _run_manual_task_wrapper(self, task: dict[str, Any]) -> None:
         try:

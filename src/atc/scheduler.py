@@ -87,6 +87,13 @@ class Scheduler:
         self._coord.db.update_repo_poll_stats(repo["id"], open_prs, len(serialized))
         self._coord.repo_queues[str(repo["id"])] = serialized
         self._coord.last_poll_at = utc_iso()
+        try:
+            await self._coord._worktree_cleaner.cleanup_repo_if_enabled(repo)
+        except Exception as exc:
+            self._coord._record_log(
+                f"Worktree cleanup failed for {repo['name']}: {exc}",
+                update_activity=False,
+            )
         return serialized
 
     def idle_activity_message(self) -> str:

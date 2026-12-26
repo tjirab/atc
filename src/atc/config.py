@@ -44,6 +44,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "fix_agy_mode": "auto",
     "fix_resume_max_age_sec": "300",
     "auto_worktree": "true",
+    "auto_cleanup_worktrees": "true",
+    "worktree_stale_days": "14",
     "skip_permissions": "false",
     "worker_timeout": "30m",
     "review_timeout": "20m",

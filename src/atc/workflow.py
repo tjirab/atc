@@ -11,6 +11,7 @@ import textwrap
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from atc.agents.base import subprocess_session_kwargs, terminate_process_group
 from atc.sandbox import SandboxConfig, SandboxError, wrap_command
@@ -77,6 +78,40 @@ class WorktreeSetup:
     synced: bool = False
     sync_command: str = ""
     sync_output: str = ""
+
+
+@dataclass(slots=True)
+class GitWorktreeInfo:
+    """Parsed entry from `git worktree list --porcelain`."""
+
+    path: Path
+    head: str = ""
+    branch: str = ""
+    is_main: bool = False
+    locked: bool = False
+    prunable: bool = False
+
+
+@dataclass(slots=True)
+class WorktreeCleanupResult:
+    """Outcome of attempting to safely remove or inspect a single task worktree."""
+
+    worktree_dir: Path
+    status: str  # removed | would_remove | already_missing | skipped_* | error
+    reason: str = ""
+    branch: str = ""
+    task_id: int | None = None
+    repo_name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "worktree_dir": str(self.worktree_dir),
+            "status": self.status,
+            "reason": self.reason,
+            "branch": self.branch,
+            "task_id": self.task_id,
+            "repo_name": self.repo_name,
+        }
 
 
 @dataclass(slots=True)
@@ -301,6 +336,20 @@ async def get_head_sha(worktree_path: Path) -> str:
     return ""
 
 
+def compute_worktree_base_dir(
+    repo_path: Path,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Return the resolved root directory under which isolated task worktrees live."""
+    if base_dir is not None:
+        root = base_dir
+    else:
+        env_dir = os.environ.get("AGENT_WORKTREES_DIR", "").strip()
+        root = Path(env_dir).expanduser() if env_dir else (repo_path.parent / "agent-worktrees")
+    return root.resolve()
+
+
 def compute_worktree_dir(
     repo_path: Path,
     branch: str,
@@ -308,13 +357,224 @@ def compute_worktree_dir(
     base_dir: Path | None = None,
 ) -> Path:
     """Compute the isolated worktree path for `(repo_path, branch)`."""
-    if base_dir is not None:
-        root = base_dir
-    else:
-        env_dir = os.environ.get("AGENT_WORKTREES_DIR", "").strip()
-        root = Path(env_dir).expanduser() if env_dir else (repo_path.parent / "agent-worktrees")
+    root = compute_worktree_base_dir(repo_path, base_dir=base_dir)
     branch_slug = branch.replace("/", "-")
     return (root / f"{repo_path.name}-{branch_slug}").resolve()
+
+
+async def list_git_worktrees(repo_path: Path) -> list[GitWorktreeInfo]:
+    """List registered git worktrees for `repo_path` via `git worktree list --porcelain`."""
+    if not is_git_repo(repo_path):
+        return []
+    rc, out = await _run_cmd(
+        ["git", "-C", str(repo_path), "worktree", "list", "--porcelain"],
+        cwd=repo_path,
+        timeout_seconds=15.0,
+    )
+    if rc != 0 or not out.strip():
+        return []
+
+    repo_resolved = repo_path.resolve()
+    entries: list[GitWorktreeInfo] = []
+    current: dict[str, Any] | None = None
+
+    def _flush() -> None:
+        if current is None or "path" not in current:
+            return
+        wt_path = Path(str(current["path"])).resolve()
+        entries.append(
+            GitWorktreeInfo(
+                path=wt_path,
+                head=str(current.get("head") or ""),
+                branch=str(current.get("branch") or ""),
+                is_main=(wt_path == repo_resolved),
+                locked=bool(current.get("locked", False)),
+                prunable=bool(current.get("prunable", False)),
+            )
+        )
+
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush()
+            current = None
+            continue
+        if line.startswith("worktree "):
+            _flush()
+            current = {"path": line.removeprefix("worktree ").strip()}
+        elif current is not None:
+            if line.startswith("HEAD "):
+                current["head"] = line.removeprefix("HEAD ").strip()
+            elif line.startswith("branch "):
+                ref = line.removeprefix("branch ").strip()
+                current["branch"] = ref.removeprefix("refs/heads/")
+            elif line == "locked" or line.startswith("locked "):
+                current["locked"] = True
+            elif line == "prunable" or line.startswith("prunable "):
+                current["prunable"] = True
+    _flush()
+    return entries
+
+
+async def is_worktree_dirty(worktree_path: Path) -> tuple[bool, str]:
+    """Return `(dirty, reason)` for `worktree_path`, failing closed on git errors."""
+    rc, out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "status", "--porcelain"],
+        cwd=worktree_path,
+        timeout_seconds=20.0,
+    )
+    if rc != 0:
+        return True, f"git status failed: {_tail(out, 200)}"
+    if await is_merge_in_progress(worktree_path):
+        return True, "merge in progress"
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if lines:
+        return True, f"{len(lines)} uncommitted change(s)"
+    return False, ""
+
+
+async def prune_worktree_metadata(repo_path: Path) -> bool:
+    """Run `git worktree prune` on `repo_path` to remove stale admin entries."""
+    if not is_git_repo(repo_path):
+        return False
+    rc, _ = await _run_cmd(
+        ["git", "-C", str(repo_path), "worktree", "prune"],
+        cwd=repo_path,
+        timeout_seconds=20.0,
+    )
+    return rc == 0
+
+
+async def remove_worktree(
+    repo_path: Path,
+    worktree_path: Path,
+    *,
+    active_paths: set[Path] | None = None,
+    base_dir: Path | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> WorktreeCleanupResult:
+    """Safely remove an isolated git worktree after boundary, active, and dirty checks."""
+    if not is_git_repo(repo_path):
+        return WorktreeCleanupResult(
+            worktree_dir=worktree_path,
+            status="skipped_unsafe",
+            reason="Repository is not a git repo",
+        )
+    if worktree_path.is_symlink():
+        return WorktreeCleanupResult(
+            worktree_dir=worktree_path,
+            status="skipped_unsafe",
+            reason="Refusing to remove symlink path",
+        )
+
+    repo_resolved = repo_path.resolve()
+    wt_root = compute_worktree_base_dir(repo_path, base_dir=base_dir)
+    wt_resolved = worktree_path.resolve()
+
+    if wt_resolved == repo_resolved or repo_resolved.is_relative_to(wt_resolved):
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="skipped_unsafe",
+            reason="Refusing to remove primary repository worktree",
+        )
+    if wt_resolved == wt_root or not wt_resolved.is_relative_to(wt_root):
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="skipped_unsafe",
+            reason=f"Worktree path is outside allowed worktrees root ({wt_root})",
+        )
+
+    resolved_active = {p.resolve() for p in (active_paths or set())}
+    if wt_resolved in resolved_active:
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="skipped_active",
+            reason="Worktree is currently in use by an active task",
+        )
+    if Path.cwd().resolve().is_relative_to(wt_resolved):
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="skipped_active",
+            reason="Refusing to remove current working directory worktree",
+        )
+
+    if not wt_resolved.exists():
+        if not dry_run:
+            await prune_worktree_metadata(repo_path)
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="already_missing",
+            reason="Worktree directory already absent on disk",
+        )
+
+    wt_info = next(
+        (
+            entry
+            for entry in await list_git_worktrees(repo_path)
+            if entry.path == wt_resolved and not entry.is_main
+        ),
+        None,
+    )
+    if wt_info is None:
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="skipped_unsafe",
+            reason="Path is not a registered git worktree for this repository",
+        )
+
+    if wt_info.locked and not force:
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="skipped_locked",
+            reason="Worktree is locked in git",
+            branch=wt_info.branch,
+        )
+
+    dirty, dirty_reason = await is_worktree_dirty(wt_resolved)
+    if dirty and not force:
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="skipped_dirty",
+            reason=f"Worktree has uncommitted changes ({dirty_reason})",
+            branch=wt_info.branch,
+        )
+
+    if dry_run:
+        reason = (
+            "Would force-remove worktree"
+            if force and (dirty or wt_info.locked)
+            else "Would remove clean worktree"
+        )
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="would_remove",
+            reason=reason,
+            branch=wt_info.branch,
+        )
+
+    cmd = ["git", "-C", str(repo_path), "worktree", "remove"]
+    if force:
+        cmd.append("--force")
+        if wt_info.locked:
+            cmd.append("--force")
+    cmd.append(str(wt_resolved))
+    rc, out = await _run_cmd(cmd, cwd=repo_path, timeout_seconds=60.0)
+    if rc != 0:
+        return WorktreeCleanupResult(
+            worktree_dir=wt_resolved,
+            status="error",
+            reason=f"git worktree remove failed: {_tail(out, 300)}",
+            branch=wt_info.branch,
+        )
+
+    await prune_worktree_metadata(repo_path)
+    return WorktreeCleanupResult(
+        worktree_dir=wt_resolved,
+        status="removed",
+        reason="Force-removed worktree" if force else "Removed clean worktree",
+        branch=wt_info.branch,
+    )
 
 
 async def detect_default_branch(repo_path: Path) -> str:

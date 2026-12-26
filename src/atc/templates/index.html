@@ -18,6 +18,7 @@
   <div class="actions">
     <button id="toggle-runner-btn" class="btn-primary" onclick="toggleRunner()">Enable Coordinator</button>
     <button onclick="refreshAll()">Refresh</button>
+    <button id="cleanup-worktrees-btn" onclick="cleanupWorktrees()">Clean Worktrees</button>
     <a href="/analytics" class="btn">Analytics</a>
     <button onclick="togglePlugins()">Plugins</button>
     <button onclick="toggleSettings()">Settings</button>
@@ -131,6 +132,17 @@
           <option value="true">true</option>
           <option value="false">false</option>
         </select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Auto Cleanup Worktrees</div>
+        <select name="auto_cleanup_worktrees" style="width:100%">
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Stale Worktree Days</div>
+        <input name="worktree_stale_days" type="number" min="0" style="width:100%" />
       </label>
       <label>
         <div class="muted" style="font-size:12px;">Skip Permissions</div>
@@ -499,6 +511,24 @@
     try {
       await apiPost(`/api/repos/${repoId}/init-labels`);
       showToast('Provider tags initialized');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function cleanupWorktrees(repoId = null) {
+    try {
+      const payload = repoId === null ? {} : { repo_id: Number(repoId) };
+      const res = await apiPost('/api/worktrees/cleanup', payload);
+      applyState(res.snapshot);
+      const c = res.cleanup || {};
+      const parts = [
+        `${Number(c.removed_count || 0)} removed`,
+        `${Number(c.skipped_count || 0)} skipped`,
+      ];
+      if (Number(c.missing_count || 0) > 0) parts.push(`${Number(c.missing_count)} already missing`);
+      if (Number(c.error_count || 0) > 0) parts.push(`${Number(c.error_count)} errors`);
+      showToast(`Worktree cleanup: ${parts.join(', ')}`, Number(c.error_count || 0) > 0);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -957,6 +987,7 @@
             <button class="btn-sm" onclick="toggleEditRepo(${rid})">${isEditing ? 'Close' : 'Edit'}</button>
             <button class="btn-sm" onclick="toggleRepo(${rid}, ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
             <button class="btn-sm" onclick="initRepoLabels(${rid})">Init Labels</button>
+            <button class="btn-sm" onclick="cleanupWorktrees(${rid})">Clean Worktrees</button>
             <button class="btn-sm btn-danger" onclick="removeRepo(${rid})">Remove</button>
           </div>
           <div class="mono muted" style="margin-bottom:8px;">${escHtml(r.path)}</div>

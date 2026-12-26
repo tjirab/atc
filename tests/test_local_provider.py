@@ -101,3 +101,20 @@ async def test_local_task_provider_lifecycle(tmp_path: Path) -> None:
     fu_item = await provider.get_item(ws, "103")
     assert fu_item.body == "Follow-up"
     assert fu_item.labels == ["chore"]
+
+    # get_review_state
+    assert await provider.get_review_state(ws, "1") == "open"
+    assert await provider.get_review_state(ws, "999") == "unknown"
+    saved = json.loads(qfile.read_text(encoding="utf-8"))
+    for entry in saved["tasks"]:
+        if entry.get("pr_number") == 1:
+            entry["state"] = "MERGED"
+    qfile.write_text(json.dumps(saved), encoding="utf-8")
+    assert await provider.get_review_state(ws, "1") == "merged"
+    saved["tasks"][-1]["pr_number"] = 2
+    saved["tasks"][-1]["state"] = "CLOSED"
+    saved["tasks"].append({"id": "pr-3", "pr_number": 3, "state": "WEIRD"})
+    qfile.write_text(json.dumps(saved), encoding="utf-8")
+    assert await provider.get_review_state(ws, "2") == "closed"
+    assert await provider.get_review_state(ws, "3") == "unknown"
+

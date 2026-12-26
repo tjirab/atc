@@ -18,6 +18,7 @@ from atc.workflow import (
     _tail,
     bootstrap_worktree_deps,
     commit_and_push_worktree,
+    compute_worktree_base_dir,
     compute_worktree_dir,
     derive_branch_name,
     detect_check_commands,
@@ -30,10 +31,14 @@ from atc.workflow import (
     is_git_repo,
     is_merge_in_progress,
     is_recoverable_commit_push_error,
+    is_worktree_dirty,
     list_changed_files,
+    list_git_worktrees,
     list_unmerged_files,
     prepare_base_merge,
     provision_worktree,
+    prune_worktree_metadata,
+    remove_worktree,
     run_repo_checks,
     update_pr_body_verification,
 )
@@ -1273,6 +1278,220 @@ async def test_workflow_sandbox_wrapping_and_fail_closed(
     assert cp_ok.committed is True
     assert seen_calls[-1][0][0] == "docker"
     assert "commit" in seen_calls[-1][0]
+
+
+async def test_list_dirty_prune_and_remove_worktree_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    assert await list_git_worktrees(non_git) == []
+    assert await prune_worktree_metadata(non_git) is False
+    res_non_git = await remove_worktree(non_git, tmp_path / "agent-worktrees" / "x")
+    assert res_non_git.status == "skipped_unsafe"
+    assert res_non_git.to_dict()["status"] == "skipped_unsafe"
+
+    repo, _ = _init_repo_with_remote(tmp_path)
+    wt_root = tmp_path / "agent-worktrees"
+    assert compute_worktree_base_dir(repo, base_dir=wt_root) == wt_root.resolve()
+
+    # Provision two worktrees
+    s_clean = await provision_worktree(
+        repo, "feat/1-clean", base_dir=wt_root, sync_deps=False
+    )
+    s_dirty = await provision_worktree(
+        repo, "feat/2-dirty", base_dir=wt_root, sync_deps=False
+    )
+    s_lock = await provision_worktree(
+        repo, "feat/3-lock", base_dir=wt_root, sync_deps=False
+    )
+
+    # Lock feat/3-lock
+    _git(repo, "worktree", "lock", str(s_lock.worktree_dir))
+
+    # list_git_worktrees parses main, clean, dirty, locked
+    listed = await list_git_worktrees(repo)
+    by_branch = {w.branch: w for w in listed}
+    assert by_branch["main"].is_main is True
+    assert by_branch["feat/1-clean"].locked is False
+    assert by_branch["feat/3-lock"].locked is True
+
+    # Symlink refusal (checked before resolve)
+    link_path = wt_root / "myrepo-link"
+    link_path.symlink_to(s_clean.worktree_dir)
+    res_sym = await remove_worktree(repo, link_path, base_dir=wt_root)
+    assert res_sym.status == "skipped_unsafe"
+    assert "symlink" in res_sym.reason.lower()
+    link_path.unlink()
+
+    # Primary repo refusal
+    res_main = await remove_worktree(repo, repo, base_dir=wt_root)
+    assert res_main.status == "skipped_unsafe"
+    assert "primary" in res_main.reason.lower()
+
+    # Outside allowed root refusal & root itself refusal
+    outside = tmp_path / "outside-wt"
+    outside.mkdir()
+    assert (await remove_worktree(repo, outside, base_dir=wt_root)).status == "skipped_unsafe"
+    assert (await remove_worktree(repo, wt_root, base_dir=wt_root)).status == "skipped_unsafe"
+
+    # Unregistered directory inside wt_root refusal
+    unreg = wt_root / "myrepo-unregistered"
+    unreg.mkdir()
+    res_unreg = await remove_worktree(repo, unreg, base_dir=wt_root)
+    assert res_unreg.status == "skipped_unsafe"
+    assert "not a registered" in res_unreg.reason.lower()
+
+    # Active paths refusal (even with force=True)
+    res_act = await remove_worktree(
+        repo,
+        s_clean.worktree_dir,
+        active_paths={s_clean.worktree_dir},
+        base_dir=wt_root,
+        force=True,
+    )
+    assert res_act.status == "skipped_active"
+
+    # Current working directory refusal (even with force=True)
+    monkeypatch.chdir(s_clean.worktree_dir)
+    res_cwd = await remove_worktree(repo, s_clean.worktree_dir, base_dir=wt_root, force=True)
+    assert res_cwd.status == "skipped_active"
+    monkeypatch.chdir(tmp_path)
+
+    # Dry-run clean worktree
+    res_dry_clean = await remove_worktree(
+        repo, s_clean.worktree_dir, base_dir=wt_root, dry_run=True
+    )
+    assert res_dry_clean.status == "would_remove"
+    assert res_dry_clean.reason == "Would remove clean worktree"
+    assert s_clean.worktree_dir.exists()
+
+    # Clean removal succeeds
+    res_rm = await remove_worktree(repo, s_clean.worktree_dir, base_dir=wt_root)
+    assert res_rm.status == "removed"
+    assert res_rm.branch == "feat/1-clean"
+    assert not s_clean.worktree_dir.exists()
+
+    # Already-missing dry-run and non-dry-run prune
+    res_miss_dry = await remove_worktree(
+        repo, s_clean.worktree_dir, base_dir=wt_root, dry_run=True
+    )
+    assert res_miss_dry.status == "already_missing"
+    res_miss = await remove_worktree(repo, s_clean.worktree_dir, base_dir=wt_root)
+    assert res_miss.status == "already_missing"
+
+    # Dirty worktree: uncommitted change skipped unless force=True
+    (s_dirty.worktree_dir / "wip.txt").write_text("dirty\n", encoding="utf-8")
+    dirty, dirty_reason = await is_worktree_dirty(s_dirty.worktree_dir)
+    assert dirty is True
+    assert "uncommitted" in dirty_reason
+    res_dirty = await remove_worktree(repo, s_dirty.worktree_dir, base_dir=wt_root)
+    assert res_dirty.status == "skipped_dirty"
+    assert s_dirty.worktree_dir.exists()
+
+    res_dry_force = await remove_worktree(
+        repo, s_dirty.worktree_dir, base_dir=wt_root, force=True, dry_run=True
+    )
+    assert res_dry_force.status == "would_remove"
+    assert res_dry_force.reason == "Would force-remove worktree"
+
+    res_force_dirty = await remove_worktree(
+        repo, s_dirty.worktree_dir, base_dir=wt_root, force=True
+    )
+    assert res_force_dirty.status == "removed"
+    assert not s_dirty.worktree_dir.exists()
+
+    # Locked worktree skipped unless force=True (uses double --force)
+    res_locked = await remove_worktree(repo, s_lock.worktree_dir, base_dir=wt_root)
+    assert res_locked.status == "skipped_locked"
+    res_force_lock = await remove_worktree(
+        repo, s_lock.worktree_dir, base_dir=wt_root, force=True
+    )
+    assert res_force_lock.status == "removed"
+    assert not s_lock.worktree_dir.exists()
+
+    # Prunable worktree parsed in list_git_worktrees
+    s_prune = await provision_worktree(
+        repo, "feat/4-prune", base_dir=wt_root, sync_deps=False
+    )
+    shutil.rmtree(s_prune.worktree_dir)
+    listed_prune = await list_git_worktrees(repo)
+    prune_entry = next(w for w in listed_prune if w.branch == "feat/4-prune")
+    assert prune_entry.prunable is True
+    assert await prune_worktree_metadata(repo) is True
+
+
+async def test_worktree_cleanup_error_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _init_repo_with_remote(tmp_path)
+    wt_root = tmp_path / "agent-worktrees"
+    setup = await provision_worktree(repo, "feat/5-err", base_dir=wt_root, sync_deps=False)
+
+    import atc.workflow as wf
+
+    orig_run = wf._run_cmd
+
+    async def fail_status(args: list[str], **kwargs):
+        if "status" in args:
+            return 128, "fatal: bad index"
+        return await orig_run(args, **kwargs)
+
+    monkeypatch.setattr(wf, "_run_cmd", fail_status)
+    dirty, reason = await is_worktree_dirty(setup.worktree_dir)
+    assert dirty is True
+    assert "git status failed" in reason
+
+    async def fail_list(args: list[str], **kwargs):
+        if "list" in args:
+            return 1, "boom"
+        return await orig_run(args, **kwargs)
+
+    monkeypatch.setattr(wf, "_run_cmd", fail_list)
+    assert await list_git_worktrees(repo) == []
+
+    async def fake_merge_in_progress(_path: Path) -> bool:
+        return True
+
+    async def ok_status(args: list[str], **kwargs):
+        if "status" in args:
+            return 0, ""
+        return await orig_run(args, **kwargs)
+
+    monkeypatch.setattr(wf, "_run_cmd", ok_status)
+    monkeypatch.setattr(wf, "is_merge_in_progress", fake_merge_in_progress)
+    dirty_m, reason_m = await is_worktree_dirty(setup.worktree_dir)
+    assert dirty_m is True
+    assert reason_m == "merge in progress"
+
+    monkeypatch.setattr(wf, "is_merge_in_progress", lambda _p: asyncio.sleep(0, result=False))
+
+    async def fail_remove(args: list[str], **kwargs):
+        if "remove" in args:
+            return 1, "permission denied"
+        return await orig_run(args, **kwargs)
+
+    monkeypatch.setattr(wf, "_run_cmd", fail_remove)
+    res_err = await remove_worktree(repo, setup.worktree_dir, base_dir=wt_root)
+    assert res_err.status == "error"
+    assert "permission denied" in res_err.reason
+
+    # Parser handles blank line & stanza without trailing fields cleanly
+    async def custom_list(args: list[str], **kwargs):
+        if "list" in args:
+            return (
+                0,
+                f"worktree {setup.worktree_dir}\nHEAD abcdef\n\n"
+                f"worktree {repo}\nHEAD 123456\nbranch refs/heads/main\n",
+            )
+        return await orig_run(args, **kwargs)
+
+    monkeypatch.setattr(wf, "_run_cmd", custom_list)
+    parsed = await list_git_worktrees(repo)
+    assert len(parsed) == 2
+    assert parsed[0].head == "abcdef"
+    assert parsed[1].is_main is True
+
 
 
 

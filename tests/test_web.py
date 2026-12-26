@@ -842,4 +842,69 @@ def test_xss_payloads_escaped_and_unsafe_urls_blocked(tmp_path: Path) -> None:
         )
 
 
+def test_worktree_cleanup_endpoints_and_settings_validation(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "cleanup.db")
+    repo = db.add_repo("alpha", str(repo_dir))
+    task = db.create_task(repo["id"], 7, status="done", phase="done")
+    db.update_task(task["id"], worktree_dir="/nonexistent/wt")
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # Dashboard & task detail render cleanup controls and settings
+        home = client.get("/").text
+        assert 'id="cleanup-worktrees-btn"' in home
+        assert 'name="auto_cleanup_worktrees"' in home
+        assert 'name="worktree_stale_days"' in home
+        assert "cleanupWorktrees(" in home
+
+        detail = client.get(f"/tasks/{task['id']}").text
+        assert 'id="cleanup-worktree-btn"' in detail
+        assert "cleanupTaskWorktree(" in detail
+
+        # Settings validation
+        r_bad_bool = client.post("/api/settings", json={"auto_cleanup_worktrees": "maybe"})
+        assert r_bad_bool.status_code == 400
+        r_bad_days = client.post("/api/settings", json={"worktree_stale_days": "-2"})
+        assert r_bad_days.status_code == 400
+        r_ok = client.post(
+            "/api/settings",
+            json={"auto_cleanup_worktrees": "FALSE", "worktree_stale_days": "7"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["settings"]["auto_cleanup_worktrees"] == "false"
+        assert r_ok.json()["settings"]["worktree_stale_days"] == "7"
+
+        # POST /api/worktrees/cleanup
+        assert client.post("/api/worktrees/cleanup", json={"repo_id": 999}).status_code == 404
+        assert client.post("/api/worktrees/cleanup", json={"stale_days": -1}).status_code == 400
+        r_clean = client.post("/api/worktrees/cleanup", json={"dry_run": True})
+        assert r_clean.status_code == 200
+        assert r_clean.json()["cleanup"]["dry_run"] is True
+
+        # POST /api/tasks/{task_id}/cleanup-worktree
+        assert client.post("/api/tasks/999/cleanup-worktree", json={}).status_code == 404
+        r_task_clean = client.post(
+            f"/api/tasks/{task['id']}/cleanup-worktree", json={"dry_run": True}
+        )
+        assert r_task_clean.status_code == 200
+        assert r_task_clean.json()["cleanup"]["status"] == "skipped_unsafe"
+
+        # ValueError -> 400 mapping on task cleanup endpoint
+        async def raise_val(_tid, **kwargs):
+            raise ValueError("bad request")
+
+        coord.cleanup_task_worktree = raise_val  # type: ignore[method-assign]
+        assert client.post(f"/api/tasks/{task['id']}/cleanup-worktree", json={}).status_code == 400
+
+
+
 

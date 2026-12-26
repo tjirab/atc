@@ -578,6 +578,35 @@ class AzureDevOpsTaskProvider:
         cmd.extend(["--output", "json"])
         await self._run(*cmd, cwd=workspace)
 
+    async def get_review_state(self, workspace: Path, review_id: str) -> str:
+        """Return normalized Azure Repos PR state (`open`, `merged`, `closed`, or `unknown`)."""
+        rid = _validate_numeric_id(review_id, kind="pull request")
+        ctx = await self._resolve_context(workspace)
+        out = await self._run(
+            "az",
+            "repos",
+            "pr",
+            "show",
+            "--id",
+            rid,
+            "--org",
+            ctx.organization,
+            "--output",
+            "json",
+            cwd=workspace,
+        )
+        data = _parse_json(out, "az repos pr show")
+        if not isinstance(data, dict):
+            raise TaskProviderError("Expected JSON object from az repos pr show")
+        status = str(data.get("status") or "").strip().lower()
+        if status == "active":
+            return "open"
+        if status == "completed":
+            return "merged"
+        if status == "abandoned":
+            return "closed"
+        return "unknown"
+
     async def mark_review_ready(self, workspace: Path, review_id: str) -> None:
         """Publish a draft Azure Repos PR as ready for review (idempotent)."""
         rid = _validate_numeric_id(review_id, kind="pull request")

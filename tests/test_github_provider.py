@@ -430,3 +430,28 @@ async def test_mark_review_ready_is_idempotent(
     mode = "other_error"
     with pytest.raises(TaskProviderError, match="gh auth failed"):
         await provider.mark_review_ready(tmp_path, "556")
+
+
+async def test_get_review_state_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = GitHubTaskProvider()
+    payload = '{"state": "OPEN"}'
+
+    async def fake_run(self, *args: str, cwd: Path | None = None) -> str:
+        assert args == ("gh", "pr", "view", "42", "--json", "state")
+        return payload
+
+    monkeypatch.setattr(GitHubTaskProvider, "_run", fake_run)
+
+    assert await provider.get_review_state(tmp_path, "42") == "open"
+    payload = '{"state": "MERGED"}'
+    assert await provider.get_review_state(tmp_path, "42") == "merged"
+    payload = '{"state": "CLOSED"}'
+    assert await provider.get_review_state(tmp_path, "42") == "closed"
+    payload = '{"state": "DRAFT"}'
+    assert await provider.get_review_state(tmp_path, "42") == "unknown"
+    payload = "not-json"
+    with pytest.raises(TaskProviderError, match="Invalid JSON"):
+        await provider.get_review_state(tmp_path, "42")
+

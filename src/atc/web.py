@@ -162,6 +162,19 @@ class CheckCIRequest(BaseModel):
     auto_fix: bool = False
 
 
+class CleanupWorktreesRequest(BaseModel):
+    repo_id: int | None = None
+    force: bool = False
+    dry_run: bool = False
+    include_stale: bool = True
+    stale_days: int | None = None
+
+
+class CleanupTaskWorktreeRequest(BaseModel):
+    force: bool = False
+    dry_run: bool = False
+
+
 def create_app(
     db: Database,
     coordinator: Coordinator | None = None,
@@ -454,6 +467,16 @@ def create_app(
                 cleaned["sandbox_env_allowlist"] = ",".join(
                     parse_env_allowlist(cleaned["sandbox_env_allowlist"])
                 )
+            if "auto_cleanup_worktrees" in cleaned:
+                raw_cleanup = cleaned["auto_cleanup_worktrees"].strip().lower()
+                if raw_cleanup not in ("true", "false"):
+                    raise ValueError("auto_cleanup_worktrees must be 'true' or 'false'")
+                cleaned["auto_cleanup_worktrees"] = raw_cleanup
+            if "worktree_stale_days" in cleaned:
+                raw_days = cleaned["worktree_stale_days"].strip()
+                if not raw_days.isdigit():
+                    raise ValueError("worktree_stale_days must be a non-negative integer")
+                cleaned["worktree_stale_days"] = str(int(raw_days))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         settings = db.update_settings(cleaned)
@@ -678,5 +701,39 @@ def create_app(
         except TaskProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return JSONResponse(result)
+
+    @app.post("/api/worktrees/cleanup")
+    async def cleanup_worktrees(body: CleanupWorktreesRequest | None = None) -> JSONResponse:
+        req = body or CleanupWorktreesRequest()
+        try:
+            summary = await coord.cleanup_worktrees(
+                repo_id=req.repo_id,
+                force=req.force,
+                dry_run=req.dry_run,
+                include_stale=req.include_stale,
+                stale_days=req.stale_days,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"cleanup": summary.to_dict(), "snapshot": coord.snapshot()})
+
+    @app.post("/api/tasks/{task_id}/cleanup-worktree")
+    async def cleanup_task_worktree(
+        task_id: int, body: CleanupTaskWorktreeRequest | None = None
+    ) -> JSONResponse:
+        req = body or CleanupTaskWorktreeRequest()
+        try:
+            result = await coord.cleanup_task_worktree(
+                task_id,
+                force=req.force,
+                dry_run=req.dry_run,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"cleanup": result.to_dict(), "snapshot": coord.snapshot()})
 
     return app

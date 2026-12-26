@@ -24,6 +24,7 @@ from atc.sandbox import (
 )
 from atc.web import create_app
 from atc.web_security import MIN_AUTH_TOKEN_LENGTH, is_loopback_host, normalize_host
+from atc.worktree_cleanup import WorktreeCleaner
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -169,6 +170,39 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite existing SKILL.md files",
     )
+
+    clean_p = sub.add_parser(
+        "cleanup-worktrees",
+        help="Clean up done, merged/closed PR, and stale task worktrees",
+    )
+    clean_p.add_argument(
+        "--repo",
+        type=int,
+        default=None,
+        help="Restrict cleanup to a specific repository ID",
+    )
+    clean_p.add_argument(
+        "--stale-days",
+        type=int,
+        default=None,
+        help="Override stale age threshold in days (0 disables stale cleanup)",
+    )
+    clean_p.add_argument(
+        "--no-stale",
+        action="store_true",
+        help="Skip stale task and untracked worktree cleanup",
+    )
+    clean_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Force removal of dirty or locked inactive worktrees",
+    )
+    clean_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report eligible worktrees without removing them",
+    )
+    clean_p.add_argument("--db", default=None, help="Path to SQLite database")
 
     return parser
 
@@ -426,6 +460,40 @@ def _cmd_install_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cleanup_worktrees(args: argparse.Namespace) -> int:
+    db = Database(resolve_db_path(args.db))
+    cleaner = WorktreeCleaner(db, task_providers=TaskProviderRegistry())
+    try:
+        summary = asyncio.run(
+            cleaner.cleanup_worktrees(
+                repo_id=args.repo,
+                force=args.force,
+                dry_run=args.dry_run,
+                include_stale=not args.no_stale,
+                stale_days=args.stale_days,
+            )
+        )
+    except (LookupError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if not summary.results:
+        print("No eligible worktrees found to clean up.")
+        return 0
+
+    for res in summary.results:
+        target = f"{res.repo_name}:{res.worktree_dir.name}" if res.repo_name else str(
+            res.worktree_dir
+        )
+        print(f"[{res.status}] {target} — {res.reason}")
+    print(
+        f"Summary: removed={summary.removed_count}, would_remove={summary.would_remove_count}, "
+        f"skipped={summary.skipped_count}, missing={summary.missing_count}, "
+        f"errors={summary.error_count}"
+    )
+    return 1 if summary.error_count > 0 else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -441,6 +509,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_list_providers()
     if args.command == "install-skills":
         return _cmd_install_skills(args)
+    if args.command == "cleanup-worktrees":
+        return _cmd_cleanup_worktrees(args)
     parser.print_help()
     return 1
 

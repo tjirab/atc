@@ -716,6 +716,33 @@ class Database:
             ).fetchone()
         return row is not None
 
+    def list_tasks_with_worktrees(self, *, repo_id: int | None = None) -> list[dict[str, Any]]:
+        """Return tasks that record a non-empty `worktree_dir`, ordered oldest-first."""
+        clauses = ["t.worktree_dir != ''"]
+        params: list[Any] = []
+        if repo_id is not None:
+            clauses.append("t.repo_id = ?")
+            params.append(repo_id)
+        where = f"WHERE {' AND '.join(clauses)}"
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    t.*,
+                    r.name AS repo_name,
+                    r.path AS repo_path,
+                    r.task_provider AS task_provider,
+                    r.agent_provider AS agent_provider,
+                    r.review_agent_provider AS review_agent_provider
+                FROM tasks t
+                JOIN repos r ON r.id = t.repo_id
+                {where}
+                ORDER BY t.id ASC
+                """,
+                params,
+            ).fetchall()
+        return [self._decode_task_row(row) for row in rows]
+
     # --- Turns ---
 
     def create_turn(

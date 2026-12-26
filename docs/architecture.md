@@ -21,6 +21,7 @@ flowchart TD
     App --> DB
     Coord --> DB
     Coord --> Workflow["workflow.py (Worktrees, Checks, Merge Prep, Git/PR)"]
+    Coord --> Cleanup["worktree_cleanup.py (Merged/Closed/Stale Pruning)"]
     Coord --> Prompts["prompts.py + skills/ + schemas/"]
     Coord --> Progress["progress.py (6-Stage Tracker)"]
     Coord --> Escalation["escalation.py (Diagnostics & CTAs)"]
@@ -40,7 +41,7 @@ flowchart TD
 
 | Module | Responsibility | Approx. Size |
 | :--- | :--- | :--- |
-| `src/atc/cli.py` | CLI commands: `serve`, `add-repo`, `edit-repo`, `list-repos`, `list-providers`, `install-skills` | ~310 LOC |
+| `src/atc/cli.py` | CLI commands: `serve`, `add-repo`, `edit-repo`, `list-repos`, `list-providers`, `install-skills`, `cleanup-worktrees` | ~380 LOC |
 | `src/atc/config.py` | Cross-platform DB paths, `DEFAULT_SETTINGS`, label defaults, package asset paths | ~70 LOC |
 | `src/atc/web.py` | FastAPI app, REST endpoints, CSV/JSON/Markdown exports, SSE `/events` stream | ~580 LOC |
 | `src/atc/coordinator.py` | Thin `Coordinator` facade: provider resolution, lifecycle, controls, task state machine, delegators | ~915 LOC |
@@ -49,7 +50,8 @@ flowchart TD
 | `src/atc/ci_gate.py` | `CIGate`: remote CI polling, on-demand check/self-heal, CI and merge-conflict formatting helpers | ~325 LOC |
 | `src/atc/followup.py` | `FollowupRunner`: streaming in-task follow-up chat and re-verification queuing | ~350 LOC |
 | `src/atc/phases/` | Phase runners: `implement.py` (draft PR finalization), `review.py`, `fix.py` (cache-aware resume, merge prep), `turn_runner.py` (retries, step handler, escalation) | ~1,720 LOC |
-| `src/atc/workflow.py` | Deterministic worktree provisioning, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,090 LOC |
+| `src/atc/workflow.py` | Deterministic worktree provisioning, safe removal, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,350 LOC |
+| `src/atc/worktree_cleanup.py` | `WorktreeCleaner`: automated/manual pruning of done, merged/closed PR, and stale task worktrees | ~370 LOC |
 | `src/atc/sandbox.py` | Optional OS/container sandboxing (`seatbelt`, `bwrap`, `docker`, `podman`), env scrubbing, fail-closed backend resolution | ~500 LOC |
 | `src/atc/db.py` | SQLite WAL schema, idempotent column migrations, CRUD, thin analytics delegators | ~1,010 LOC |
 | `src/atc/analytics.py` | Step/task waterfalls, token I/O diagnostics, duplicate-tool aggregation, rollups, exports, KPI stats, optimization reports | ~2,710 LOC |
@@ -171,5 +173,5 @@ Defined by `TaskProvider` in `src/atc/providers/base.py`:
 1. **Decompose `src/atc/coordinator.py`** *(completed)*: Extracted into `events.py` (`EventBus`), `scheduler.py` (`Scheduler`), `phases/` (`implement.py`, `review.py`, `fix.py`, `turn_runner.py`), `ci_gate.py` (`CIGate`), and `followup.py` (`FollowupRunner`), keeping `Coordinator` as a thin facade.
 2. **Extract analytics from `src/atc/db.py`** *(completed)*: Kept `db.py` focused on schema, migrations, CRUD, and thin delegators; moved waterfall construction, token I/O diagnostics, duplicate-tool aggregation, analytics queries, exports, KPI stats, and Markdown report formatting into `src/atc/analytics.py`.
 3. **Formalize `TaskProvider` protocol**: Eliminate duck-typed checks for extended PR/CI/follow-up methods so new providers (`azdo`, `jira`) implement an explicit contract.
-4. **Worktree lifecycle cleanup**: Add safe pruning for merged/closed/stale task worktrees.
+4. **Worktree lifecycle cleanup** *(completed)*: Added safe worktree removal helpers in `workflow.py`, `WorktreeCleaner` in `worktree_cleanup.py`, automatic post-done/post-poll pruning (configurable via `auto_cleanup_worktrees` and `worktree_stale_days`), REST endpoints, dashboard actions, and `atc cleanup-worktrees`.
 5. **Parallel multi-task execution**: Replace the single `active_task_id` constraint with per-repo/per-worktree concurrency control and quota reservation.
