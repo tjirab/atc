@@ -1405,3 +1405,147 @@ def test_get_analytics_single_connection_shared_timestamp_and_safe_defaults(
     assert enriched["by_repo"][0]["first_pass_approval_rate_pct"] == 0.0
     assert enriched["by_model"][0]["rework_pct"] == 0.0
     assert enriched["by_model"][0]["first_pass_approval_rate_pct"] == 0.0
+
+
+def test_analytics_edge_cases_and_direct_module_api(tmp_path: Path) -> None:
+    """Cover waterfall clamping, timestamp parsing, input-spike reports, and direct exports."""
+    from datetime import UTC, datetime
+
+    from atc.analytics import (
+        aggregate_duplicate_tool_rows,
+        build_io_breakdown,
+        build_optimization_report,
+        build_task_waterfall,
+        build_turn_step_waterfall,
+        export_audit_rows,
+        get_analytics,
+        get_kpi_stats,
+        get_task_audit,
+        parse_iso_ts,
+    )
+
+    # parse_iso_ts edge cases
+    assert parse_iso_ts(None) is None
+    assert parse_iso_ts("") is None
+    assert parse_iso_ts("   ") is None
+    assert parse_iso_ts("not-a-timestamp") is None
+    naive_dt = parse_iso_ts("2026-01-01T12:00:00")
+    assert naive_dt == datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    assert parse_iso_ts("2026-01-01T12:00:00Z") == naive_dt
+
+    # build_turn_step_waterfall: missing timestamps + floating-point width clamp
+    wf_steps, wf_meta = build_turn_step_waterfall(
+        {"duration_seconds": 1.6},
+        [
+            {
+                "step_index": 0,
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "duration_seconds": 0.67,
+            },
+            {
+                "step_index": 1,
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "duration_seconds": 0.93,
+            },
+        ],
+    )
+    assert wf_meta["waterfall_timing_mode"] == "estimated"
+    assert wf_steps[1]["pct_start"] == 41.88
+    assert wf_steps[1]["pct_start"] + wf_steps[1]["pct_width"] <= 100.0
+    assert wf_steps[1]["pct_width"] == 58.12
+
+    # build_task_waterfall: floating-point width clamp
+    task_wf = build_task_waterfall(
+        {},
+        [
+            {"id": 1, "kind": "implement", "round": 1, "duration_seconds": 0.03},
+            {"id": 2, "kind": "review", "round": 1, "duration_seconds": 0.29},
+        ],
+    )
+    assert task_wf["turns"][1]["pct_start"] + task_wf["turns"][1]["pct_width"] <= 100.0
+    assert task_wf["turns"][1]["pct_width"] == 90.62
+
+    # format_task_optimization_report with input_spikes + direct module API parity
+    db = Database(tmp_path / "direct_analytics.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    task = db.create_task(repo["id"], 7, issue_title="Input spike task", status="approved")
+    tid = db.create_turn(task["id"], kind="implement", round_num=1, model="model-a")
+    db.record_turn_step(
+        tid,
+        task["id"],
+        step_index=0,
+        step_type="agent_response",
+        input_tokens=500,
+        cache_read_tokens=100,
+        total_tokens=600,
+        duration_seconds=1.0,
+    )
+    db.record_turn_step(
+        tid,
+        task["id"],
+        step_index=1,
+        step_type="tool",
+        tool_name="run_command",
+        label="pytest -q",
+        duration_seconds=2.0,
+    )
+    db.record_turn_step(
+        tid,
+        task["id"],
+        step_index=2,
+        step_type="agent_response",
+        input_tokens=15000,
+        cache_read_tokens=2000,
+        total_tokens=17000,
+        duration_seconds=3.0,
+    )
+    db.finish_turn(
+        tid,
+        status="success",
+        input_tokens=15500,
+        output_tokens=200,
+        cache_read_tokens=2100,
+        total_tokens=17600,
+        duration_seconds=6.0,
+    )
+
+    task_report = db.build_optimization_report(task_id=task["id"])
+    assert task_report is not None
+    assert "## Large Input Spikes" in task_report
+    assert "15,000 uncached input tok" in task_report
+
+    # Standalone module-level calls (including now=None default in get_analytics)
+    direct_audit = get_task_audit(db, task["id"])
+    assert direct_audit is not None
+    assert direct_audit["task"]["id"] == task["id"]
+
+    direct_analytics = get_analytics(db, days=None)
+    assert direct_analytics["summary"]["total_tasks"] == 1
+
+    direct_turns_export = export_audit_rows(db, scope="turns")
+    assert len(direct_turns_export) == 1
+
+    direct_report = build_optimization_report(db, days=None)
+    assert direct_report is not None
+    assert "ATC Token I/O & Bottleneck Optimization Brief" in direct_report
+
+    direct_kpis = get_kpi_stats(db)
+    assert direct_kpis["total_tasks"] == 1
+    assert direct_kpis["approved_count"] == 1
+
+    io = build_io_breakdown(100, 300, 50, 50, 500)
+    assert io["cache_hit_pct"] == 75.0
+    assert io["thinking_share_of_output_pct"] == 50.0
+
+    dup_count, dup_wasted, top_dups = aggregate_duplicate_tool_rows(
+        [
+            {"turn_id": tid, "tool_name": "read_file", "label": "a.py", "duration_seconds": 1.0},
+            {"turn_id": tid, "tool_name": "read_file", "label": "a.py", "duration_seconds": 2.5},
+        ]
+    )
+    assert dup_count == 1
+    assert dup_wasted == 2.5
+    assert top_dups[0]["tool_name"] == "read_file"
+

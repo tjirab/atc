@@ -16,7 +16,8 @@ flowchart TD
     Coord --> Phases["phases/ (Implement, Review, Fix, Turn Runner)"]
     Coord --> CIGate["ci_gate.py (Remote CI Gating)"]
     Coord --> Followup["followup.py (Follow-up Chat)"]
-    CLI --> DB["db.py (SQLite WAL + Analytics)"]
+    CLI --> DB["db.py (SQLite WAL)"]
+    DB --> Analytics["analytics.py (Waterfalls, Rollups, Reports)"]
     App --> DB
     Coord --> DB
     Coord --> Workflow["workflow.py (Worktrees, Checks, Merge Prep, Git/PR)"]
@@ -50,7 +51,8 @@ flowchart TD
 | `src/atc/phases/` | Phase runners: `implement.py` (draft PR finalization), `review.py`, `fix.py` (cache-aware resume, merge prep), `turn_runner.py` (retries, step handler, escalation) | ~1,720 LOC |
 | `src/atc/workflow.py` | Deterministic worktree provisioning, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,090 LOC |
 | `src/atc/sandbox.py` | Optional OS/container sandboxing (`seatbelt`, `bwrap`, `docker`, `podman`), env scrubbing, fail-closed backend resolution | ~500 LOC |
-| `src/atc/db.py` | SQLite WAL schema, idempotent column migrations, CRUD, waterfalls, analytics, optimization reports | ~2,390 LOC |
+| `src/atc/db.py` | SQLite WAL schema, idempotent column migrations, CRUD, thin analytics delegators | ~1,010 LOC |
+| `src/atc/analytics.py` | Step/task waterfalls, token I/O diagnostics, duplicate-tool aggregation, rollups, exports, KPI stats, optimization reports | ~2,710 LOC |
 | `src/atc/prompts.py` | Prompt builders for worker, review, fix, and follow-up turns; bundled skill loader | ~490 LOC |
 | `src/atc/progress.py` | Canonical 6-stage progress model (`triage → plan → implement → test → review → done`) | ~215 LOC |
 | `src/atc/escalation.py` | Error classification, highlight extraction, dashboard CTAs, bounded GitHub comments | ~465 LOC |
@@ -123,7 +125,7 @@ stateDiagram-v2
 
 ---
 
-## Persistence & Analytics (`src/atc/db.py`)
+## Persistence & Analytics (`src/atc/db.py` + `src/atc/analytics.py`)
 
 SQLite runs in **WAL mode** with short-lived connections (`PRAGMA foreign_keys=ON`). Default location resolves cross-platform (`${XDG_STATE_HOME:-~/.local/state}/atc/atc.db` on POSIX, `%LOCALAPPDATA%\atc\atc.db` on Windows, overridable via `--db` or `ATC_DB`).
 
@@ -138,7 +140,7 @@ SQLite runs in **WAL mode** with short-lived connections (`PRAGMA foreign_keys=O
 Schema upgrades are strictly **additive and idempotent** via `Database._ensure_columns`.
 
 ### Telemetry Pipeline
-`step_update` NDJSON events → `turn_steps` → `get_task_audit` / `get_analytics` (step waterfalls, token I/O & cache breakdowns, repeated tool detection, slowest steps, per-repo/model aggregates) → CSV/JSON exports (`/api/audit/export`) and Markdown optimization reports (`/api/audit/optimization-report`).
+`step_update` NDJSON events → `turn_steps` → `atc.analytics` (`get_task_audit` / `get_analytics`: step waterfalls, token I/O & cache breakdowns, repeated tool detection, slowest steps, per-repo/model aggregates) → CSV/JSON exports (`/api/audit/export`) and Markdown optimization reports (`/api/audit/optimization-report`).
 
 ---
 
@@ -167,7 +169,7 @@ Defined by `TaskProvider` in `src/atc/providers/base.py`:
 ## Known Structural Debt & Refactoring Direction
 
 1. **Decompose `src/atc/coordinator.py`** *(completed)*: Extracted into `events.py` (`EventBus`), `scheduler.py` (`Scheduler`), `phases/` (`implement.py`, `review.py`, `fix.py`, `turn_runner.py`), `ci_gate.py` (`CIGate`), and `followup.py` (`FollowupRunner`), keeping `Coordinator` as a thin facade.
-2. **Extract analytics from `src/atc/db.py` (~2.4k LOC)**: Keep `db.py` focused on schema, migrations, and CRUD; move waterfall construction, duplicate-tool aggregation, analytics queries, and Markdown report formatting into `src/atc/analytics.py`.
+2. **Extract analytics from `src/atc/db.py`** *(completed)*: Kept `db.py` focused on schema, migrations, CRUD, and thin delegators; moved waterfall construction, token I/O diagnostics, duplicate-tool aggregation, analytics queries, exports, KPI stats, and Markdown report formatting into `src/atc/analytics.py`.
 3. **Formalize `TaskProvider` protocol**: Eliminate duck-typed checks for extended PR/CI/follow-up methods so new providers (`azdo`, `jira`) implement an explicit contract.
 4. **Worktree lifecycle cleanup**: Add safe pruning for merged/closed/stale task worktrees.
 5. **Parallel multi-task execution**: Replace the single `active_task_id` constraint with per-repo/per-worktree concurrency control and quota reservation.

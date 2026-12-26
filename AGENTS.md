@@ -22,7 +22,8 @@ src/atc/
   followup.py      # FollowupRunner streaming chat and re-verify queuing
   phases/          # Phase runners: implement.py, review.py, fix.py, turn_runner.py
   workflow.py      # Deterministic git worktree, dep sync, merge prep, checks, commit/push, PR body helpers
-  db.py            # SQLite WAL persistence, migrations, analytics/reports (large — do not grow)
+  db.py            # SQLite WAL persistence, migrations, CRUD, thin analytics delegators
+  analytics.py     # Waterfalls, token I/O diagnostics, analytics rollups, exports, reports
   progress.py      # 6-stage canonical progress tracker
   escalation.py    # Escalation classifier, CTAs, bounded GitHub comments
   prompts.py       # Worker/review/fix/followup prompt builders
