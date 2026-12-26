@@ -1143,6 +1143,32 @@ async def test_detect_uv_sync_workspace_and_extras(
     assert ok_bn is True and cmd_bn == "uv sync"
 
 
+async def test_run_repo_checks_custom_commands_and_safety(tmp_path: Path) -> None:
+    wt = tmp_path / "wt"
+    wt.mkdir()
+
+    # Custom passing argv command
+    res_ok = await run_repo_checks(wt, commands=[["python3", "-c", "print('hello')"]])
+    assert res_ok is not None
+    assert res_ok.passed is True
+    assert "hello" in res_ok.output
+
+    # Missing executable returns clean failed CheckResult instead of crashing
+    res_missing = await run_repo_checks(wt, commands=[["definitely-no-such-atc-binary-xyz"]])
+    assert res_missing is not None
+    assert res_missing.passed is False
+    assert "Failed to execute check command" in res_missing.output
+
+    # Symlink escape in relative executable is blocked at execution time
+    outside = tmp_path / "outside.sh"
+    outside.write_text("#!/bin/sh\necho evil\n", encoding="utf-8")
+    (wt / "escape_link").symlink_to(outside)
+    res_escape = await run_repo_checks(wt, commands=[["./escape_link"]])
+    assert res_escape is not None
+    assert res_escape.passed is False
+    assert "Blocked unsafe check executable" in res_escape.output
+
+
 async def test_git_diff_between_and_list_changed_files(tmp_path: Path) -> None:
     repo, _remote = _init_repo_with_remote(tmp_path / "diff-repo")
     _git(repo, "checkout", "-b", "feat/42-diff")

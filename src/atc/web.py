@@ -22,6 +22,7 @@ from atc.config import ASSETS_DIR, RUNNER_LABEL_SPECS
 from atc.coordinator import Coordinator, CoordinatorConflictError
 from atc.db import Database
 from atc.providers import TaskProviderError
+from atc.repo_config import RepoConfigError, summarize_repo_runtime, validate_local_overrides
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -105,6 +106,8 @@ class AddRepoRequest(BaseModel):
     needs_human_label: str = "auto-needs-human"
     max_rounds: int = 3
     max_open_prs: int = 5
+    trust_repo_checks: bool = False
+    local_overrides: dict[str, Any] | None = None
 
 
 class UpdateRepoRequest(BaseModel):
@@ -125,6 +128,8 @@ class UpdateRepoRequest(BaseModel):
     needs_human_label: str | None = None
     max_rounds: int | None = None
     max_open_prs: int | None = None
+    trust_repo_checks: bool | None = None
+    local_overrides: dict[str, Any] | None = None
 
 
 class TriggerIssueRequest(BaseModel):
@@ -400,6 +405,13 @@ def create_app(
         except (KeyError, ValueError, TaskProviderError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        cleaned_overrides: dict[str, Any] | None = None
+        if body.local_overrides is not None:
+            try:
+                cleaned_overrides = validate_local_overrides(body.local_overrides)
+            except RepoConfigError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         repo_name = (body.name or root.name).strip() or root.name
         try:
             repo = db.add_repo(
@@ -421,6 +433,8 @@ def create_app(
                 needs_human_label=body.needs_human_label,
                 max_rounds=max(1, body.max_rounds),
                 max_open_prs=max(0, body.max_open_prs),
+                trust_repo_checks=body.trust_repo_checks,
+                local_overrides=cleaned_overrides,
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(
@@ -447,7 +461,10 @@ def create_app(
                 coord.agents.get(body.agent_provider)
             if body.review_agent_provider:
                 coord.agents.get(body.review_agent_provider)
-        except (KeyError, ValueError) as exc:
+            cleaned_overrides: dict[str, Any] | None = None
+            if body.local_overrides is not None:
+                cleaned_overrides = validate_local_overrides(body.local_overrides)
+        except (KeyError, ValueError, RepoConfigError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         repo = db.update_repo(
@@ -469,6 +486,8 @@ def create_app(
             needs_human_label=body.needs_human_label,
             max_rounds=max(1, body.max_rounds) if body.max_rounds is not None else None,
             max_open_prs=max(0, body.max_open_prs) if body.max_open_prs is not None else None,
+            trust_repo_checks=body.trust_repo_checks,
+            local_overrides=cleaned_overrides,
         )
         coord._wake_event.set()
         coord._broadcast_state()
@@ -482,13 +501,30 @@ def create_app(
         coord._broadcast_state()
         return JSONResponse({"deleted": True, "snapshot": coord.snapshot()})
 
+    @app.get("/api/repos/{repo_id}/config")
+    async def get_repo_config(repo_id: int) -> JSONResponse:
+        repo = db.get_repo(repo_id)
+        if not repo:
+            raise HTTPException(status_code=404, detail="Repository not found")
+        runtime = coord.resolve_repo_runtime(repo)
+        return JSONResponse(
+            {
+                "repo_id": repo_id,
+                "trust_repo_checks": bool(repo.get("trust_repo_checks", False)),
+                **summarize_repo_runtime(runtime),
+            }
+        )
+
     @app.post("/api/repos/{repo_id}/init-labels")
     async def init_repo_labels(repo_id: int) -> JSONResponse:
         repo = db.get_repo(repo_id)
         if not repo:
             raise HTTPException(status_code=404, detail="Repository not found")
+        eff_repo = coord.resolve_repo_runtime(repo).repo
         tags = {
-            repo[field]: spec for field, spec in RUNNER_LABEL_SPECS.items() if repo.get(field)
+            eff_repo[field]: spec
+            for field, spec in RUNNER_LABEL_SPECS.items()
+            if eff_repo.get(field)
         }
         try:
             for provider in coord.resolve_task_providers(repo):

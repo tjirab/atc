@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from atc.agents.base import subprocess_session_kwargs, terminate_process_group
+from atc.repo_config import is_safe_relative_exec_path
 
 _FIX_LABELS = frozenset({"bug", "fix", "bugfix", "defect"})
 _CHORE_LABELS = frozenset({"chore", "docs", "documentation", "maintenance", "ci", "dependencies"})
@@ -756,19 +757,46 @@ async def run_repo_checks(
     worktree_path: Path,
     *,
     timeout_seconds: float = 300.0,
+    commands: list[list[str]] | None = None,
 ) -> CheckResult | None:
-    """Run detected repository checks sequentially and return bounded results."""
-    commands = detect_check_commands(worktree_path)
-    if not commands:
+    """Run detected or explicit repository checks sequentially and return bounded results."""
+    resolved_commands = (
+        commands if commands is not None else detect_check_commands(worktree_path)
+    )
+    if not resolved_commands:
         return None
 
     t0 = asyncio.get_running_loop().time()
     rendered_cmds: list[str] = []
     outputs: list[str] = []
-    for cmd in commands:
+    for cmd in resolved_commands:
         cmd_str = " ".join(cmd)
         rendered_cmds.append(cmd_str)
-        rc, out = await _run_cmd(cmd, cwd=worktree_path, timeout_seconds=timeout_seconds)
+        exe = cmd[0]
+        if "/" in exe or "\\" in exe:
+            path_err = is_safe_relative_exec_path(exe, repo_root=worktree_path)
+            if path_err:
+                outputs.append(f"$ {cmd_str}\nBlocked unsafe check executable: {path_err}")
+                elapsed = round(max(0.0, asyncio.get_running_loop().time() - t0), 2)
+                return CheckResult(
+                    passed=False,
+                    commands=rendered_cmds,
+                    output="\n\n".join(outputs),
+                    duration_seconds=elapsed,
+                    failed_command=cmd_str,
+                )
+        try:
+            rc, out = await _run_cmd(cmd, cwd=worktree_path, timeout_seconds=timeout_seconds)
+        except OSError as exc:
+            outputs.append(f"$ {cmd_str}\nFailed to execute check command: {exc}")
+            elapsed = round(max(0.0, asyncio.get_running_loop().time() - t0), 2)
+            return CheckResult(
+                passed=False,
+                commands=rendered_cmds,
+                output="\n\n".join(outputs),
+                duration_seconds=elapsed,
+                failed_command=cmd_str,
+            )
         outputs.append(f"$ {cmd_str}\n{_tail(out)}")
         if rc != 0:
             elapsed = round(max(0.0, asyncio.get_running_loop().time() - t0), 2)

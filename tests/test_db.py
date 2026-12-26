@@ -107,6 +107,51 @@ def test_repo_crud_with_providers(tmp_path: Path) -> None:
     assert db.list_repos() == []
 
 
+def test_repo_trust_and_local_overrides(tmp_path: Path) -> None:
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo(
+        "alpha",
+        str(tmp_path / "alpha"),
+        trust_repo_checks=True,
+        local_overrides={"queue_label": "local-q", "worker_timeout": "10m"},
+    )
+    assert repo["trust_repo_checks"] is True
+    assert repo["local_overrides"] == {"queue_label": "local-q", "worker_timeout": "10m"}
+
+    # Updating non-empty field records override; clearing empty-default string removes it
+    updated = db.update_repo(
+        repo["id"],
+        trust_repo_checks=False,
+        max_rounds=4,
+        worker_model="custom-model",
+    )
+    assert updated is not None
+    assert updated["trust_repo_checks"] is False
+    assert updated["local_overrides"]["max_rounds"] == 4
+    assert updated["local_overrides"]["worker_model"] == "custom-model"
+
+    cleared = db.update_repo(
+        repo["id"],
+        worker_model="",
+        local_overrides={"queue_label": None, "task_providers": None},
+    )
+    assert cleared is not None
+    assert "worker_model" not in cleared["local_overrides"]
+    assert "queue_label" not in cleared["local_overrides"]
+    assert cleared["queue_label"] == "auto-ready"
+    assert cleared["task_providers"] == ["github"]
+
+    # Corrupt local_overrides_json decodes safely to {}
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE repos SET local_overrides_json = '{bad' WHERE id = ?",
+            (repo["id"],),
+        )
+    corrupt = db.get_repo(repo["id"])
+    assert corrupt is not None
+    assert corrupt["local_overrides"] == {}
+
+
 def test_legacy_db_migration(tmp_path: Path) -> None:
     """Pointing atc Database at a legacy SQLite DB upgrades columns without data loss."""
     legacy_path = tmp_path / "runner.db"

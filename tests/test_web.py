@@ -613,3 +613,108 @@ def test_task_progress_bar_and_manual_mark_done_api(tmp_path: Path) -> None:
         assert 'title="Session ID: 2a6c8445-e4d2-4039-bb0e-75371edce019"' in r_session.text
 
 
+def test_repo_config_api_and_init_labels(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "cfg-repo"
+    repo_dir.mkdir()
+    (repo_dir / ".atc.toml").write_text(
+        """
+[labels]
+queue = "team-ready"
+in_progress = "team-wip"
+pr_open = "team-pr"
+needs_human = "team-human"
+
+[workflow]
+max_rounds = 4
+
+[checks]
+commands = [["make", "check"]]
+""",
+        encoding="utf-8",
+    )
+
+    class LabelRecordingProvider(StubTaskProvider):
+        def __init__(self) -> None:
+            self.last_tags: dict[str, tuple[str, str]] = {}
+
+        async def init_tags(self, workspace: Path, tags: dict[str, tuple[str, str]]) -> None:
+            self.last_tags = dict(tags)
+
+    db = Database(tmp_path / "atc.db")
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    provider = LabelRecordingProvider()
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(provider)
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # 404 on missing repo config
+        assert client.get("/api/repos/999/config").status_code == 404
+
+        # Reject forbidden local_overrides on POST /api/repos
+        bad_add = client.post(
+            "/api/repos",
+            json={
+                "path": str(repo_dir),
+                "local_overrides": {"skip_permissions": "true"},
+            },
+        )
+        assert bad_add.status_code == 400
+        assert "Forbidden override key" in bad_add.json()["detail"]
+
+        # Valid POST /api/repos
+        ok_add = client.post(
+            "/api/repos",
+            json={
+                "path": str(repo_dir),
+                "trust_repo_checks": False,
+                "local_overrides": {"worker_timeout": "25m"},
+            },
+        )
+        assert ok_add.status_code == 201
+        repo_id = ok_add.json()["repo"]["id"]
+
+        # GET /api/repos/{id}/config shows effective values & untrusted checks
+        r_cfg = client.get(f"/api/repos/{repo_id}/config")
+        assert r_cfg.status_code == 200
+        body = r_cfg.json()
+        assert body["repo_config"]["present"] is True
+        assert body["repo_config"]["valid"] is True
+        assert body["effective"]["queue_label"] == "team-ready"
+        assert body["effective"]["max_rounds"] == 4
+        assert body["effective"]["worker_timeout"] == "25m"
+        assert body["repo_config"]["untrusted_check_commands"] == [["make", "check"]]
+
+        # Reject forbidden local_overrides on PATCH /api/repos/{id}
+        bad_patch = client.patch(
+            f"/api/repos/{repo_id}",
+            json={"local_overrides": {"skip_permissions": "true"}},
+        )
+        assert bad_patch.status_code == 400
+
+        # Allowlist check commands via /api/settings
+        r_settings = client.post(
+            "/api/settings",
+            json={"allowed_check_commands": "make check"},
+        )
+        assert r_settings.status_code == 200
+        assert r_settings.json()["settings"]["allowed_check_commands"] == "make check"
+
+        r_cfg2 = client.get(f"/api/repos/{repo_id}/config")
+        assert r_cfg2.json()["effective"]["check_commands"] == [["make", "check"]]
+        assert r_cfg2.json()["repo_config"]["untrusted_check_commands"] == []
+
+        # init-labels uses effective .atc.toml labels
+        r_labels = client.post(f"/api/repos/{repo_id}/init-labels")
+        assert r_labels.status_code == 200
+        assert set(provider.last_tags.keys()) == {
+            "team-ready",
+            "team-wip",
+            "team-pr",
+            "team-human",
+        }
+
+
+

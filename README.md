@@ -31,8 +31,10 @@ uv tool install .
 ### 2. Register or edit repositories
 ```bash
 uv run atc add-repo ~/code/my-app
+uv run atc add-repo ~/code/my-app --trust-checks
 uv run atc add-repo ~/code/my-lib --provider github --provider local --worker-model claude-opus-5-5-high
 uv run atc edit-repo 1 --worker-model gemini-4-neon-high --quota-group "Gemini Models"
+uv run atc validate-config ~/code/my-app
 uv run atc list-repos
 uv run atc list-providers
 ```
@@ -105,6 +107,7 @@ Each repository can specify multiple `task_providers`, its worker `agent_provide
 
 - [Product Vision & Roadmap](docs/product.md)
 - [Architecture](docs/architecture.md)
+- [Repository Configuration (`.atc.toml`)](docs/repo-config.md)
 - [Security Policy & Threat Model](SECURITY.md)
 - [Agent Engineering Playbook](AGENTS.md)
 - [Contributing & Plugin Guide](docs/contributing.md)
