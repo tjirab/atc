@@ -440,6 +440,40 @@ async def test_cursor_run_turn_streaming_errors_timeout_and_cancel(
     assert len(terminated) == 2
 
 
+async def test_cursor_run_turn_wall_clock_duration_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = CursorAgentProvider()
+    monkeypatch.setattr(shutil, "which", _make_which_patch({"cursor-agent"}))
+    orig_exec = asyncio.create_subprocess_exec
+
+    # Result event omitting both duration_ms and duration_seconds -> wall-clock fallback
+    events = [
+        {"type": "result", "session_id": "cur-wall", "result": '{"status": "done"}'},
+    ]
+    script = _write_fake_script(
+        tmp_path / "cursor_wall_duration.py",
+        "import time\n"
+        "time.sleep(0.02)\n"
+        f"for line in {json.dumps([json.dumps(e) for e in events])}:\n"
+        "    print(line, flush=True)\n",
+    )
+
+    async def patched_exec(*args: str, **kwargs: Any):
+        return await orig_exec(sys.executable, str(script), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_exec)
+    res = await provider.run_turn(
+        AgentTurnRequest(workdir=tmp_path, prompt="task", schema_path=None, timeout="30s"),
+    )
+    assert res.status == "SUCCESS"
+    assert res.conversation_id == "cur-wall"
+    assert res.structured_output == {"status": "done"}
+    assert res.duration_seconds > 0.0
+    assert res.duration_seconds < 10.0
+    assert cursor_mod._parse_duration_seconds({}, 2.345) == pytest.approx(2.345)
+
+
 def test_grok_executable_and_model_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = GrokAgentProvider()
     monkeypatch.setattr(shutil, "which", _make_which_patch(set()))
