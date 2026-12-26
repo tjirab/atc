@@ -1199,3 +1199,209 @@ def test_period_comparison_and_compare_api_endpoints(tmp_path: Path) -> None:
         assert client.get("/api/analytics/compare?dimension=repo&right=xyz").status_code == 400
         assert client.get("/api/analytics/compare?dimension=repo&left=99999").status_code == 404
         assert client.get("/api/analytics/compare?dimension=repo&right=99999").status_code == 404
+
+
+def test_rework_attribution_approved_lifecycle_and_propagation(tmp_path: Path) -> None:
+    from atc.analytics import classify_rework_cause
+
+    assert (
+        classify_rework_cause(
+            {"kind": "review", "round": 2},
+            {"kind": "fix", "status": "success", "summary": "Ran pytest and fixed bug"},
+            {
+                "last_verdict": "APPROVE",
+                "blocking_issues_json": "[]",
+                "last_review_blocking_json": "[]",
+            },
+            prev_cause="review_changes",
+        )
+        == "review_changes"
+    )
+
+    db = Database(tmp_path / "rw_lifecycle.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+
+    # Approved task: implement -> review(REQUEST_CHANGES) -> fix -> review(APPROVE)
+    t1 = db.create_task(repo["id"], 1, issue_title="Approved rework", status="approved")
+    impl1 = db.create_turn(t1["id"], kind="implement", round_num=1, model="worker-model")
+    db.finish_turn(impl1, status="success", total_tokens=1000, duration_seconds=20.0)
+    rev1 = db.create_turn(t1["id"], kind="review", round_num=1, model="reviewer-model")
+    db.finish_turn(
+        rev1,
+        status="success",
+        verdict="REQUEST_CHANGES",
+        summary="Missing validation",
+        total_tokens=200,
+        duration_seconds=5.0,
+    )
+    fix1 = db.create_turn(t1["id"], kind="fix", round_num=1, model="worker-model")
+    db.finish_turn(
+        fix1,
+        status="success",
+        summary="Added validation and ran pytest",
+        total_tokens=400,
+        duration_seconds=10.0,
+    )
+    rev2 = db.create_turn(t1["id"], kind="review", round_num=2, model="reviewer-model")
+    db.finish_turn(
+        rev2,
+        status="success",
+        verdict="APPROVE",
+        summary="LGTM",
+        total_tokens=150,
+        duration_seconds=4.0,
+    )
+    db.update_task(
+        t1["id"],
+        status="approved",
+        round=2,
+        last_verdict="APPROVE",
+        blocking_issues=[],
+        last_review_blocking=[],
+    )
+
+    rw = db.get_analytics(days=None)["rework_attribution"]
+    assert rw["total_rework_turns"] == 2
+    assert rw["total_rework_tasks"] == 1
+    assert len(rw["causes"]) == 1
+    assert rw["causes"][0]["cause"] == "review_changes"
+    assert rw["causes"][0]["turn_count"] == 2
+    assert rw["recent_rework_tasks"][0]["cause"] == "review_changes"
+    assert rw["recent_rework_tasks"][0]["cause_label"] == "Code Review Findings"
+
+    rw_rev = db.get_analytics(model="reviewer-model", days=None)["rework_attribution"]
+    assert rw_rev["total_rework_turns"] == 1
+    assert rw_rev["causes"][0]["cause"] == "review_changes"
+    assert rw_rev["recent_rework_tasks"][0]["cause"] == "review_changes"
+
+    # Multi-round task: r1 review_changes -> r2 ci_failure -> r3 APPROVE
+    t2 = db.create_task(repo["id"], 2, issue_title="Multi-round rework", status="approved")
+    impl2 = db.create_turn(t2["id"], kind="implement", round_num=1, model="worker-model")
+    db.finish_turn(impl2, status="success", total_tokens=1000, duration_seconds=20.0)
+    r2_1 = db.create_turn(t2["id"], kind="review", round_num=1, model="reviewer-model")
+    db.finish_turn(
+        r2_1,
+        status="success",
+        verdict="REQUEST_CHANGES",
+        summary="Fix edge case",
+        total_tokens=200,
+        duration_seconds=5.0,
+    )
+    f2_1 = db.create_turn(t2["id"], kind="fix", round_num=1, model="worker-model")
+    db.finish_turn(f2_1, status="success", total_tokens=300, duration_seconds=8.0)
+    r2_2 = db.create_turn(t2["id"], kind="review", round_num=2, model="reviewer-model")
+    db.finish_turn(
+        r2_2,
+        status="success",
+        verdict="REQUEST_CHANGES",
+        summary="Remote CI failure in workflow",
+        total_tokens=200,
+        duration_seconds=5.0,
+    )
+    f2_2 = db.create_turn(t2["id"], kind="fix", round_num=2, model="worker-model")
+    db.finish_turn(f2_2, status="success", total_tokens=350, duration_seconds=9.0)
+    r2_3 = db.create_turn(t2["id"], kind="review", round_num=3, model="reviewer-model")
+    db.finish_turn(
+        r2_3,
+        status="success",
+        verdict="APPROVE",
+        summary="LGTM",
+        total_tokens=150,
+        duration_seconds=4.0,
+    )
+    db.update_task(
+        t2["id"],
+        status="approved",
+        round=3,
+        last_verdict="APPROVE",
+        blocking_issues=[],
+        last_review_blocking=[],
+    )
+
+    rw_all = db.get_analytics(days=None)["rework_attribution"]
+    causes_by_key = {c["cause"]: c for c in rw_all["causes"]}
+    assert "other" not in causes_by_key
+    assert causes_by_key["review_changes"]["turn_count"] == 4
+    assert causes_by_key["ci_failure"]["turn_count"] == 2
+    recent_by_task = {item["task_id"]: item for item in rw_all["recent_rework_tasks"]}
+    assert recent_by_task[t2["id"]]["cause"] == "ci_failure"
+
+
+def test_get_analytics_single_connection_shared_timestamp_and_safe_defaults(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import contextmanager
+    from datetime import UTC, datetime, timedelta
+
+    import atc.analytics as analytics_mod
+    import atc.db as db_mod
+    from atc.analytics import enrich_analytics
+
+    fixed_now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    boundary_ts = (fixed_now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    db = Database(tmp_path / "single_conn.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    task = db.create_task(repo["id"], 1, issue_title="Boundary task", status="approved")
+    tid = db.create_turn(task["id"], kind="implement", round_num=1, model="model-a")
+    db.finish_turn(
+        tid,
+        status="success",
+        input_tokens=600,
+        output_tokens=200,
+        cache_read_tokens=400,
+        total_tokens=800,
+        duration_seconds=10.0,
+    )
+    with db.connect() as conn:
+        conn.execute("UPDATE turns SET started_at = ? WHERE id = ?", (boundary_ts, tid))
+
+    class _DbClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+
+    class _DriftedAnalyticsClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now + timedelta(seconds=10)
+
+    connect_calls = 0
+    real_connect = db.connect
+
+    @contextmanager
+    def _counting_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        with real_connect() as conn:
+            yield conn
+
+    monkeypatch.setattr(db_mod, "datetime", _DbClock)
+    monkeypatch.setattr(analytics_mod, "datetime", _DriftedAnalyticsClock)
+    monkeypatch.setattr(db, "connect", _counting_connect)
+
+    data = db.get_analytics(days=7)
+    assert connect_calls == 1
+    assert data["summary"]["total_turns"] == 1
+    assert data["by_repo"][0]["cache_hit_pct"] == 40.0
+    assert data["by_model"][0]["first_pass_approval_rate_pct"] == 100.0
+    assert data["period_comparison"]["current"]["total_turns"] == 1
+
+    # Direct enrich_analytics fallback path (where_sql/params omitted) and stale entries
+    stale_base = {
+        "summary": {
+            "total_tasks": 1,
+            "total_turns": 1,
+            "total_tokens": 800,
+            "total_duration_seconds": 10.0,
+        },
+        "by_repo": [{"repo_id": 99999, "repo_name": "deleted"}],
+        "by_model": [{"model": "deleted-model", "agent_provider": "agy"}],
+    }
+    with real_connect() as conn:
+        enriched = enrich_analytics(conn, stale_base, days=30)
+    assert enriched["by_repo"][0]["cache_hit_pct"] == 0.0
+    assert enriched["by_repo"][0]["rework_pct"] == 0.0
+    assert enriched["by_repo"][0]["first_pass_approval_rate_pct"] == 0.0
+    assert enriched["by_model"][0]["rework_pct"] == 0.0
+    assert enriched["by_model"][0]["first_pass_approval_rate_pct"] == 0.0

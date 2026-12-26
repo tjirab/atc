@@ -408,6 +408,8 @@ def classify_rework_cause(
     turn: dict[str, Any],
     prev_turn: dict[str, Any] | None,
     task: dict[str, Any],
+    *,
+    prev_cause: str | None = None,
 ) -> str:
     """Attribute a rework turn (`fix` or round > 1 `review`) to a primary cause."""
     prev_kind = str(prev_turn.get("kind") or "") if prev_turn else ""
@@ -439,6 +441,9 @@ def classify_rework_cause(
         if _has_any(review_text, _CI_FAILURE_SIGNALS):
             return "ci_failure"
         return "review_changes"
+
+    if str(turn.get("kind") or "") == "review" and int(turn.get("round") or 0) > 1 and prev_cause:
+        return prev_cause
 
     if _has_any(diag_text, _MERGE_CONFLICT_SIGNALS):
         return "merge_conflict"
@@ -538,13 +543,24 @@ def compute_rework_attribution(
         """,
         task_ids,
     ).fetchall()
-    prev_turn_by_id: dict[int, dict[str, Any] | None] = {}
+    cause_by_turn_id: dict[int, str] = {}
     task_total_tok_from_turns: dict[int, int] = {}
     last_turn_by_task: dict[int, dict[str, Any]] = {}
+    last_rework_cause_by_task: dict[int, str] = {}
     for tr in all_turn_rows:
         td = dict(tr)
         tid = int(td["task_id"])
-        prev_turn_by_id[int(td["id"])] = last_turn_by_task.get(tid)
+        turn_id = int(td["id"])
+        prev_turn = last_turn_by_task.get(tid)
+        if td["kind"] == "fix" or (td["kind"] == "review" and int(td["round"] or 0) > 1):
+            cause = classify_rework_cause(
+                td,
+                prev_turn,
+                tasks_by_id[tid],
+                prev_cause=last_rework_cause_by_task.get(tid),
+            )
+            cause_by_turn_id[turn_id] = cause
+            last_rework_cause_by_task[tid] = cause
         last_turn_by_task[tid] = td
         task_total_tok_from_turns[tid] = task_total_tok_from_turns.get(tid, 0) + int(
             td["total_tokens"] or 0
@@ -560,7 +576,7 @@ def compute_rework_attribution(
         turn_id = int(rd["id"])
         task_id = int(rd["task_id"])
         task = tasks_by_id[task_id]
-        cause = classify_rework_cause(rd, prev_turn_by_id.get(turn_id), task)
+        cause = cause_by_turn_id[turn_id]
         tok = int(rd["total_tokens"] or 0)
         dur = float(rd["duration_seconds"] or 0.0)
         total_rework_tokens += tok
@@ -899,9 +915,14 @@ def enrich_analytics(
     repo_id: int | None = None,
     model: str | None = None,
     days: int | None = 30,
+    now: datetime | None = None,
+    where_sql: str | None = None,
+    params: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Attach composition profiling, rework attribution, and period trend comparisons."""
-    where_sql, params = analytics_where(repo_id=repo_id, model=model, days=days)
+    ref = now or datetime.now(UTC)
+    if where_sql is None or params is None:
+        where_sql, params = analytics_where(repo_id=repo_id, model=model, days=days, now=ref)
     summary = base["summary"]
 
     base["composition"] = compute_composition_breakdown(
@@ -915,14 +936,23 @@ def enrich_analytics(
     )
     base["rework_attribution"] = compute_rework_attribution(conn, where_sql, params)
     base["period_comparison"] = compute_period_comparison(
-        conn, repo_id=repo_id, model=model, days=days
+        conn, repo_id=repo_id, model=model, days=days, now=ref
     )
 
     repo_eff, model_eff = compute_repo_and_model_efficiency(conn, where_sql, params)
+    default_repo_eff = {
+        "cache_hit_pct": 0.0,
+        "rework_pct": 0.0,
+        "first_pass_approval_rate_pct": 0.0,
+    }
+    default_model_eff = {
+        "rework_pct": 0.0,
+        "first_pass_approval_rate_pct": 0.0,
+    }
     for r in base.get("by_repo", []):
-        r.update(repo_eff[int(r["repo_id"])])
+        r.update(repo_eff.get(int(r["repo_id"]), default_repo_eff))
     for m in base.get("by_model", []):
-        m.update(model_eff[(str(m["model"]), str(m["agent_provider"]))])
+        m.update(model_eff.get((str(m["model"]), str(m["agent_provider"])), default_model_eff))
 
     return base
 
