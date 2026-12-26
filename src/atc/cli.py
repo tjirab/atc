@@ -12,9 +12,10 @@ from pathlib import Path
 import uvicorn
 
 from atc.agents import AgentRegistry
-from atc.config import SKILLS_DIR, resolve_db_path
+from atc.config import DEFAULT_REPO_VALUES, REPO_CONFIG_FILENAME, SKILLS_DIR, resolve_db_path
 from atc.db import Database
 from atc.providers import TaskProviderError, TaskProviderRegistry
+from atc.repo_config import RepoConfigError, inspect_repo_config, load_repo_config
 from atc.web import create_app
 
 
@@ -46,24 +47,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Task provider plugin name (repeatable; default: github)",
     )
     add_p.add_argument(
-        "--agent", default="agy", help="Worker agent plugin name (default: agy)"
+        "--agent", default=None, help="Worker agent plugin name override (default: agy)"
     )
     add_p.add_argument(
         "--review-agent",
-        default="",
-        help="Optional distinct review agent plugin name (default: same as --agent)",
+        default=None,
+        help="Optional distinct review agent plugin name override",
     )
-    add_p.add_argument("--worker-model", default="", help="Per-repo worker model override")
-    add_p.add_argument("--review-model", default="", help="Per-repo review model override")
-    add_p.add_argument("--quota-group", default="", help="Per-repo quota group override")
+    add_p.add_argument("--worker-model", default=None, help="Per-repo worker model override")
+    add_p.add_argument("--review-model", default=None, help="Per-repo review model override")
+    add_p.add_argument("--quota-group", default=None, help="Per-repo quota group override")
     add_p.add_argument(
-        "--queue-label", default="auto-ready", help="Queue label (default: auto-ready)"
-    )
-    add_p.add_argument(
-        "--max-rounds", type=int, default=3, help="Max review/fix rounds (default: 3)"
+        "--queue-label", default=None, help="Queue label override (default: auto-ready)"
     )
     add_p.add_argument(
-        "--max-open-prs", type=int, default=5, help="Open PR cap (default: 5)"
+        "--max-rounds", type=int, default=None, help="Max review/fix rounds override (default: 3)"
+    )
+    add_p.add_argument(
+        "--max-open-prs", type=int, default=None, help="Open PR cap override (default: 5)"
+    )
+    add_p.add_argument(
+        "--trust-checks",
+        action="store_true",
+        help="Trust [checks].commands defined in this repository's .atc.toml",
     )
     add_p.add_argument("--disabled", action="store_true", help="Register repository as disabled")
     add_p.add_argument("--db", default=None, help="Path to SQLite database")
@@ -85,9 +91,30 @@ def build_parser() -> argparse.ArgumentParser:
     edit_p.add_argument("--queue-label", default=None, help="Queue label")
     edit_p.add_argument("--max-rounds", type=int, default=None, help="Max review/fix rounds")
     edit_p.add_argument("--max-open-prs", type=int, default=None, help="Open PR cap")
+    edit_p.add_argument(
+        "--trust-checks",
+        action="store_true",
+        help="Trust [checks].commands defined in this repository's .atc.toml",
+    )
+    edit_p.add_argument(
+        "--no-trust-checks",
+        action="store_true",
+        help="Revoke trust for [checks].commands defined in this repository's .atc.toml",
+    )
     edit_p.add_argument("--enable", action="store_true", help="Enable repository")
     edit_p.add_argument("--disable", action="store_true", help="Disable repository")
     edit_p.add_argument("--db", default=None, help="Path to SQLite database")
+
+    val_p = sub.add_parser(
+        "validate-config",
+        help="Validate a repository's .atc.toml configuration file",
+    )
+    val_p.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Path to repository root (default: current directory)",
+    )
 
     list_p = sub.add_parser("list-repos", help="List registered repositories")
     list_p.add_argument("--db", default=None, help="Path to SQLite database")
@@ -135,13 +162,38 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
 
     try:
         resolved_providers = [providers.get(p) for p in provider_names]
-        agents.get(args.agent)
+        if args.agent is not None:
+            agents.get(args.agent)
         if args.review_agent:
             agents.get(args.review_agent)
         root = asyncio.run(resolved_providers[0].validate_workspace(args.path))
     except (KeyError, TaskProviderError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    loaded_cfg = inspect_repo_config(root)
+    if loaded_cfg.error:
+        print(f"Warning: invalid {REPO_CONFIG_FILENAME}: {loaded_cfg.error}", file=sys.stderr)
+
+    local_overrides: dict[str, object] = {}
+    if args.providers is not None:
+        local_overrides["task_providers"] = provider_names
+    if args.agent is not None:
+        local_overrides["agent_provider"] = args.agent
+    if args.review_agent:
+        local_overrides["review_agent_provider"] = args.review_agent
+    if args.worker_model:
+        local_overrides["worker_model"] = args.worker_model
+    if args.review_model:
+        local_overrides["review_model"] = args.review_model
+    if args.quota_group:
+        local_overrides["quota_group"] = args.quota_group
+    if args.queue_label is not None:
+        local_overrides["queue_label"] = args.queue_label
+    if args.max_rounds is not None:
+        local_overrides["max_rounds"] = max(1, args.max_rounds)
+    if args.max_open_prs is not None:
+        local_overrides["max_open_prs"] = max(0, args.max_open_prs)
 
     name = (args.name or root.name).strip() or root.name
     try:
@@ -151,14 +203,24 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
             enabled=not args.disabled,
             task_provider=provider_names[0],
             task_providers=provider_names,
-            agent_provider=args.agent,
-            review_agent_provider=args.review_agent,
-            worker_model=args.worker_model,
-            review_model=args.review_model,
-            quota_group=args.quota_group,
-            queue_label=args.queue_label,
-            max_rounds=max(1, args.max_rounds),
-            max_open_prs=max(0, args.max_open_prs),
+            agent_provider=args.agent
+            if args.agent is not None
+            else str(DEFAULT_REPO_VALUES["agent_provider"]),
+            review_agent_provider=args.review_agent or "",
+            worker_model=args.worker_model or "",
+            review_model=args.review_model or "",
+            quota_group=args.quota_group or "",
+            queue_label=args.queue_label
+            if args.queue_label is not None
+            else str(DEFAULT_REPO_VALUES["queue_label"]),
+            max_rounds=max(1, args.max_rounds)
+            if args.max_rounds is not None
+            else int(DEFAULT_REPO_VALUES["max_rounds"]),  # type: ignore[arg-type]
+            max_open_prs=max(0, args.max_open_prs)
+            if args.max_open_prs is not None
+            else int(DEFAULT_REPO_VALUES["max_open_prs"]),  # type: ignore[arg-type]
+            trust_repo_checks=bool(args.trust_checks),
+            local_overrides=local_overrides,
         )
     except sqlite3.IntegrityError:
         print(f"Repository already registered: {root}", file=sys.stderr)
@@ -201,6 +263,15 @@ def _cmd_edit_repo(args: argparse.Namespace) -> int:
     elif args.disable:
         enabled_val = False
 
+    trust_checks_val: bool | None = None
+    if args.trust_checks and args.no_trust_checks:
+        print("Error: cannot specify both --trust-checks and --no-trust-checks", file=sys.stderr)
+        return 1
+    if args.trust_checks:
+        trust_checks_val = True
+    elif args.no_trust_checks:
+        trust_checks_val = False
+
     repo = db.update_repo(
         args.repo_id,
         enabled=enabled_val,
@@ -213,6 +284,7 @@ def _cmd_edit_repo(args: argparse.Namespace) -> int:
         queue_label=args.queue_label,
         max_rounds=max(1, args.max_rounds) if args.max_rounds is not None else None,
         max_open_prs=max(0, args.max_open_prs) if args.max_open_prs is not None else None,
+        trust_repo_checks=trust_checks_val,
     )
     assert repo is not None
     print(
@@ -290,6 +362,68 @@ def _cmd_install_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_validate_config(args: argparse.Namespace) -> int:
+    repo_root = Path(args.path).expanduser().resolve()
+    try:
+        cfg = load_repo_config(repo_root)
+    except RepoConfigError as exc:
+        print(f"Invalid {REPO_CONFIG_FILENAME} in {repo_root}:", file=sys.stderr)
+        for err in exc.errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    if cfg is None:
+        print(f"No {REPO_CONFIG_FILENAME} found in {repo_root} (using local/global defaults).")
+        return 0
+
+    print(f"Valid {REPO_CONFIG_FILENAME} (schema_version={cfg.schema_version}) in {repo_root}")
+    if cfg.queue_label or cfg.in_progress_label or cfg.pr_open_label or cfg.needs_human_label:
+        print(
+            "  labels: "
+            f"queue={cfg.queue_label or '-'} "
+            f"in_progress={cfg.in_progress_label or '-'} "
+            f"pr_open={cfg.pr_open_label or '-'} "
+            f"needs_human={cfg.needs_human_label or '-'}"
+        )
+    if (
+        cfg.max_rounds is not None
+        or cfg.max_open_prs is not None
+        or cfg.task_providers is not None
+    ):
+        print(
+            "  workflow: "
+            f"max_rounds={cfg.max_rounds if cfg.max_rounds is not None else '-'} "
+            f"max_open_prs={cfg.max_open_prs if cfg.max_open_prs is not None else '-'} "
+            f"task_providers={list(cfg.task_providers) if cfg.task_providers else '-'}"
+        )
+    if any(
+        val is not None
+        for val in (
+            cfg.agent_provider,
+            cfg.review_agent_provider,
+            cfg.worker_model,
+            cfg.review_model,
+            cfg.worker_effort,
+            cfg.review_effort,
+            cfg.quota_group,
+        )
+    ):
+        print(
+            "  agents: "
+            f"worker={cfg.agent_provider or '-'} "
+            f"review={cfg.review_agent_provider or '-'} "
+            f"worker_model={cfg.worker_model or '-'} "
+            f"review_model={cfg.review_model or '-'}"
+        )
+    if cfg.check_commands is not None:
+        cmds = ", ".join(" ".join(c) for c in cfg.check_commands)
+        print(
+            f"  checks: {cmds} "
+            "(requires local --trust-checks or allowed_check_commands to execute)"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -299,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_add_repo(args)
     if args.command == "edit-repo":
         return _cmd_edit_repo(args)
+    if args.command == "validate-config":
+        return _cmd_validate_config(args)
     if args.command == "list-repos":
         return _cmd_list_repos(args)
     if args.command == "list-providers":

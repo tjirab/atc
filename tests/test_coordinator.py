@@ -4661,5 +4661,178 @@ async def test_review_missing_structured_output_and_stale_resumed_fix_diagnostic
     assert fix_turn["steps"][0]["category"] == "error"
 
 
+async def test_coordinator_repo_config_precedence_and_check_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "fed-repo"
+    wt_dir = tmp_path / "fed-wt"
+    repo_dir.mkdir()
+    wt_dir.mkdir()
+
+    (repo_dir / ".atc.toml").write_text(
+        """
+[labels]
+queue = "team-ready"
+in_progress = "team-wip"
+pr_open = "team-pr"
+needs_human = "team-human"
+
+[workflow]
+max_rounds = 4
+
+[agents]
+worker_model = "repo-worker-model"
+review_model = "repo-review-model"
+worker_effort = "high"
+
+[review]
+ci_checks_enabled = false
+worker_timeout = "45m"
+review_timeout = "25m"
+review_agy_mode = "accept-edits"
+
+[checks]
+commands = [["python3", "-c", "print('ok')"]]
+timeout_sec = 42
+""",
+        encoding="utf-8",
+    )
+
+    db = Database(tmp_path / "atc.db")
+    db.update_settings(
+        {
+            "runner_enabled": "true",
+            "auto_worktree": "false",
+            "skip_permissions": "false",
+            "ci_checks_enabled": "true",
+        }
+    )
+    repo = db.add_repo("fed", str(repo_dir))
+    provider = FakeTaskProvider()
+    provider.queued = [
+        WorkItem(id="99", title="Federated config", url="https://github.com/o/r/issues/99")
+    ]
+    agent = FakeAgentProvider("agy", make_quota(), [])
+    ag_reg, tp_reg = make_registries([agent], provider)
+    coord = Coordinator(db, agents=ag_reg, task_providers=tp_reg)
+
+    # Snapshot enriches repo with repo_config + effective metadata
+    snap = coord.snapshot()
+    snap_repo = snap["repos"][0]
+    assert snap_repo["repo_config"]["present"] is True
+    assert snap_repo["repo_config"]["valid"] is True
+    assert snap_repo["effective"]["queue_label"] == "team-ready"
+    assert snap_repo["effective"]["max_rounds"] == 4
+    assert snap_repo["repo_config"]["untrusted_check_commands"] == [
+        ["python3", "-c", "print('ok')"]
+    ]
+
+    # Model/effort resolution uses .atc.toml when local is unset
+    assert coord.resolve_turn_model_and_effort(repo, is_review=False) == (
+        "repo-worker-model",
+        "high",
+    )
+    assert coord.resolve_turn_model_and_effort(repo, is_review=True) == (
+        "repo-review-model",
+        "high",
+    )
+
+    # Local override beats .atc.toml
+    repo_ov = db.update_repo(repo["id"], worker_model="local-override-model")
+    assert repo_ov is not None
+    assert coord.resolve_turn_model_and_effort(repo_ov, is_review=False)[0] == (
+        "local-override-model"
+    )
+
+    # poll_repo uses effective queue_label and logs untrusted check warning once (deduped)
+    seen_labels: list[str] = []
+    orig_list = provider.list_queued_items
+
+    async def spy_list(workspace: Path, queue_filter: str, limit: int = 20):
+        seen_labels.append(queue_filter)
+        return await orig_list(workspace, queue_filter, limit=limit)
+
+    monkeypatch.setattr(provider, "list_queued_items", spy_list)
+    await coord.poll_repo(repo_ov)
+    await coord.poll_repo(repo_ov)
+    assert seen_labels == ["team-ready", "team-ready"]
+    untrusted_logs = [
+        e["message"] for e in coord.bus.history() if "untrusted .atc.toml check" in e["message"]
+    ]
+    assert len(untrusted_logs) == 1
+
+    # _run_checks_for_repo blocks untrusted commands (calls run_repo_checks without commands)
+    check_calls: list[tuple[object, float]] = []
+
+    async def spy_run_checks(
+        wt: Path, *, timeout_seconds: float = 300.0, commands: list[list[str]] | None = None
+    ):
+        check_calls.append((commands, timeout_seconds))
+        return None
+
+    monkeypatch.setattr("atc.coordinator.run_repo_checks", spy_run_checks)
+    rt_untrusted = coord.resolve_repo_runtime(repo_ov)
+    await coord._run_checks_for_repo(wt_dir, rt_untrusted)
+    assert check_calls[-1] == (None, 42.0)
+
+    # Trusted repo passes explicit commands and timeout_sec from .atc.toml
+    repo_trusted = db.update_repo(repo["id"], trust_repo_checks=True)
+    assert repo_trusted is not None
+    rt_trusted = coord.resolve_repo_runtime(repo_trusted)
+    await coord._run_checks_for_repo(wt_dir, rt_trusted)
+    assert check_calls[-1] == ([["python3", "-c", "print('ok')"]], 42.0)
+
+    # skip_permissions stays strictly local and review settings come from .atc.toml
+    task = db.create_task(repo["id"], 99, issue_title="Turn cfg", status="implementing")
+    agent.turns.append(
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="c-cfg",
+            structured_output={"status": "done", "summary": "ok"},
+            response_text="",
+            usage=TokenUsage(1, 1, 0, 0, 2),
+            duration_seconds=0.1,
+            num_turns=1,
+        )
+    )
+    await coord._run_turn_with_retries(
+        task_id=task["id"],
+        repo=repo_trusted,
+        agent=agent,
+        kind="review",
+        round_num=1,
+        workdir=wt_dir,
+        prompt="review",
+        schema_path=coord.review_schema_path,
+        is_review=True,
+        resume_conv_id="",
+    )
+    assert agent.requests[-1].timeout == "25m"
+    assert agent.requests[-1].mode == "accept-edits"
+    assert agent.requests[-1].skip_permissions is False
+
+    # _wait_for_ci_checks honors .atc.toml ci_checks_enabled = false
+    ci_res = await coord._wait_for_ci_checks(
+        task_id=task["id"],
+        pr_number=10,
+        repo_path=repo_dir,
+        worktree_path=wt_dir,
+        provider=provider,
+        settings=rt_trusted.settings,
+    )
+    assert ci_res is None
+
+    # Invalid .atc.toml logs warning and clears warning once fixed
+    (repo_dir / ".atc.toml").write_text("skip_permissions = true\n", encoding="utf-8")
+    rt_bad = coord.resolve_repo_runtime(repo_trusted)
+    coord._log_repo_config_warnings(repo_trusted, rt_bad)
+    assert any("Invalid .atc.toml" in e["message"] for e in coord.bus.history())
+    (repo_dir / ".atc.toml").write_text("schema_version = 1\n", encoding="utf-8")
+    rt_fixed = coord.resolve_repo_runtime(repo_trusted)
+    coord._log_repo_config_warnings(repo_trusted, rt_fixed)
+    assert repo["id"] not in coord._repo_config_warned
+
+
+
 
 

@@ -24,6 +24,26 @@ def default_db_path() -> Path:
 
 DEFAULT_DB_PATH = default_db_path()
 
+REPO_CONFIG_FILENAME = ".atc.toml"
+
+DEFAULT_REPO_VALUES: dict[str, object] = {
+    "task_provider": "github",
+    "task_providers": ["github"],
+    "agent_provider": "agy",
+    "review_agent_provider": "",
+    "worker_model": "",
+    "review_model": "",
+    "worker_effort": "",
+    "review_effort": "",
+    "quota_group": "",
+    "queue_label": "auto-ready",
+    "in_progress_label": "auto-in-progress",
+    "pr_open_label": "auto-pr-open",
+    "needs_human_label": "auto-needs-human",
+    "max_rounds": 3,
+    "max_open_prs": 5,
+}
+
 DEFAULT_SETTINGS: dict[str, str] = {
     "runner_enabled": "false",
     "default_agent": "agy",
@@ -50,6 +70,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ci_checks_enabled": "true",
     "ci_timeout_sec": "600",
     "ci_poll_interval_sec": "15",
+    "allowed_check_commands": "",
 }
 
 RUNNER_LABEL_SPECS: dict[str, tuple[str, str]] = {

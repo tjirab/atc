@@ -162,6 +162,10 @@
         <div class="muted" style="font-size:12px;">CI Poll Interval (sec)</div>
         <input name="ci_poll_interval_sec" type="number" min="1" style="width:100%" />
       </label>
+      <label style="grid-column: 1 / -1;">
+        <div class="muted" style="font-size:12px;">Allowed <code>.atc.toml</code> Check Commands (one per line, exact match)</div>
+        <textarea name="allowed_check_commands" rows="3" placeholder="make check&#10;uv run pytest -v" style="width:100%; font-family:monospace;"></textarea>
+      </label>
     </div>
     <div style="margin-top:12px; display:flex; justify-content:flex-end; gap:8px;">
       <button type="button" onclick="toggleSettings()">Close</button>
@@ -496,8 +500,17 @@
       showToast('Select at least one task provider', true);
       return;
     }
+    const currentRepo = (STATE.repos || []).find(r => r.id === repoId) || {};
+    const curProviders = (currentRepo.task_providers && currentRepo.task_providers.length)
+      ? currentRepo.task_providers
+      : [currentRepo.task_provider || 'github'];
     const payload = {
-      task_providers: checkedProviders,
+      trust_repo_checks: !!form.elements.namedItem('trust_repo_checks').checked,
+    };
+    const sameProviders = checkedProviders.length === curProviders.length
+      && checkedProviders.every((p, i) => p === curProviders[i]);
+    if (!sameProviders) payload.task_providers = checkedProviders;
+    const candidateFields = {
       agent_provider: form.elements.namedItem('agent_provider').value,
       review_agent_provider: form.elements.namedItem('review_agent_provider').value,
       worker_model: form.elements.namedItem('worker_model').value.trim(),
@@ -509,6 +522,12 @@
       max_rounds: Number(form.elements.namedItem('max_rounds').value || 3),
       max_open_prs: Number(form.elements.namedItem('max_open_prs').value || 5),
     };
+    for (const [k, v] of Object.entries(candidateFields)) {
+      const prev = currentRepo[k];
+      if (String(v ?? '') !== String(prev ?? '')) {
+        payload[k] = v;
+      }
+    }
     try {
       const res = await apiPatch(`/api/repos/${repoId}`, payload);
       EDITING_REPOS.delete(repoId);
@@ -847,17 +866,35 @@
               <input name="max_open_prs" type="number" min="0" value="${r.max_open_prs ?? 5}" style="width:100%" />
             </label>
           </div>
+          <label class="row-flex" style="gap:6px; font-size:12px; margin-top:8px;">
+            <input type="checkbox" name="trust_repo_checks" ${r.trust_repo_checks ? 'checked' : ''} />
+            <span>Trust <code>.atc.toml</code> check commands</span>
+          </label>
           <div class="row-flex" style="justify-content:flex-end; margin-top:10px;">
             <button type="button" class="btn-sm" onclick="toggleEditRepo(${r.id})">Cancel</button>
             <button type="submit" class="btn-primary btn-sm">Save</button>
           </div>
         </form>` : '';
 
+      const rc = r.repo_config || {};
+      const eff = r.effective || {};
+      const cfgBadge = rc.present
+        ? (rc.valid
+          ? ((rc.untrusted_check_commands && rc.untrusted_check_commands.length)
+            ? `<span class="badge badge-paused" title="Untrusted check commands in .atc.toml">.atc.toml (untrusted checks)</span>`
+            : `<span class="badge badge-idle" title="Loaded .atc.toml">.atc.toml</span>`)
+          : `<span class="badge badge-paused" title="${escHtml(rc.error || 'Invalid .atc.toml')}">.atc.toml invalid</span>`)
+        : '';
+      const effQueueLabel = escHtml(eff.queue_label || r.queue_label);
+      const effMaxRounds = escHtml(eff.max_rounds ?? r.max_rounds);
+      const effMaxOpenPrs = escHtml(eff.max_open_prs ?? r.max_open_prs);
+
       return `
         <div class="card" id="repo-card-${r.id}" style="margin:0; background:var(--surface-2);">
           <div class="row-flex" style="margin-bottom:8px;">
             <strong class="mono" style="font-size:15px;">${r.name}</strong>
             <span class="badge ${r.enabled ? 'badge-idle' : 'badge-paused'}">${r.enabled ? 'enabled' : 'disabled'}</span>
+            ${cfgBadge}
             ${tpBadges}
             <span class="badge badge-provider">${agentTag}</span>
             ${modelTag ? `<span class="badge badge-provider">${modelTag}</span>` : ''}
@@ -870,9 +907,9 @@
           </div>
           <div class="mono muted" style="margin-bottom:8px;">${r.path}</div>
           <div class="row-flex" style="font-size:12px; margin-bottom:8px;">
-            <span>Open PRs: <strong>${r.open_prs_count}/${r.max_open_prs}</strong></span>
-            <span>Queue label: <code>${r.queue_label}</code></span>
-            <span>Max rounds: <strong>${r.max_rounds}</strong></span>
+            <span>Open PRs: <strong>${r.open_prs_count}/${effMaxOpenPrs}</strong></span>
+            <span>Queue label: <code>${effQueueLabel}</code></span>
+            <span>Max rounds: <strong>${effMaxRounds}</strong></span>
           </div>
           <div style="border-top:1px solid var(--border); padding-top:8px;">
             <div class="row-flex" style="margin-bottom:4px;">

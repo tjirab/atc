@@ -10,9 +10,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from atc.config import DEFAULT_SETTINGS
+from atc.config import DEFAULT_REPO_VALUES, DEFAULT_SETTINGS
 from atc.escalation import analyze_escalation
 from atc.progress import build_task_progress
+from atc.repo_config import (
+    _EMPTY_DEFAULT_STRING_REPO_FIELDS,
+    LOCAL_OVERRIDE_REPO_FIELDS,
+)
 from atc.turn_diagnostics import FAILED_STEP_STATES
 
 RESUMABLE_STATUSES = ("implementing", "reviewing", "fixing", "waiting_quota")
@@ -89,6 +93,8 @@ class Database:
                     needs_human_label TEXT NOT NULL DEFAULT 'auto-needs-human',
                     max_rounds INTEGER NOT NULL DEFAULT 3,
                     max_open_prs INTEGER NOT NULL DEFAULT 5,
+                    trust_repo_checks INTEGER NOT NULL DEFAULT 0,
+                    local_overrides_json TEXT NOT NULL DEFAULT '{}',
                     last_polled_at TEXT,
                     open_prs_count INTEGER NOT NULL DEFAULT 0,
                     queued_issues_count INTEGER NOT NULL DEFAULT 0,
@@ -210,6 +216,8 @@ class Database:
                 ("worker_effort", "TEXT NOT NULL DEFAULT ''"),
                 ("review_effort", "TEXT NOT NULL DEFAULT ''"),
                 ("quota_group", "TEXT NOT NULL DEFAULT ''"),
+                ("trust_repo_checks", "INTEGER NOT NULL DEFAULT 0"),
+                ("local_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
             ],
             "tasks": [
                 ("source_provider", "TEXT NOT NULL DEFAULT 'github'"),
@@ -286,6 +294,17 @@ class Database:
         if not providers:
             providers = [str(item.get("task_provider") or "github")]
         item["task_providers"] = providers
+        item["trust_repo_checks"] = bool(item.get("trust_repo_checks", 0))
+        raw_overrides = item.get("local_overrides_json") or ""
+        overrides: dict[str, Any] = {}
+        if raw_overrides:
+            try:
+                parsed_ov = json.loads(raw_overrides)
+                if isinstance(parsed_ov, dict):
+                    overrides = parsed_ov
+            except json.JSONDecodeError:
+                overrides = {}
+        item["local_overrides"] = overrides
         return item
 
     def _normalize_task_providers(
@@ -333,12 +352,15 @@ class Database:
         needs_human_label: str = "auto-needs-human",
         max_rounds: int = 3,
         max_open_prs: int = 5,
+        trust_repo_checks: bool = False,
+        local_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert a repository and return its row."""
         now = utc_now_iso()
         providers = self._normalize_task_providers(task_providers, fallback=task_provider)
         primary_provider = providers[0]
         providers_json = json.dumps(providers)
+        overrides_json = json.dumps(local_overrides or {})
         with self.connect() as conn:
             cur = conn.execute(
                 """
@@ -347,8 +369,8 @@ class Database:
                     agent_provider, review_agent_provider,
                     worker_model, review_model, worker_effort, review_effort, quota_group,
                     queue_label, in_progress_label, pr_open_label, needs_human_label,
-                    max_rounds, max_open_prs, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_rounds, max_open_prs, trust_repo_checks, local_overrides_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -369,6 +391,8 @@ class Database:
                     needs_human_label,
                     max_rounds,
                     max_open_prs,
+                    1 if trust_repo_checks else 0,
+                    overrides_json,
                     now,
                 ),
             )
@@ -397,20 +421,73 @@ class Database:
             "needs_human_label",
             "max_rounds",
             "max_open_prs",
+            "trust_repo_checks",
+            "local_overrides_json",
         }
+        explicit_overrides = fields.pop("local_overrides", None)
+        explicit_providers: list[str] | None = None
         if "task_providers" in fields and fields["task_providers"] is not None:
             providers = self._normalize_task_providers(fields.pop("task_providers"))
+            explicit_providers = providers
             fields["task_provider"] = providers[0]
             fields["task_providers_json"] = json.dumps(providers)
         elif "task_provider" in fields and fields["task_provider"] is not None:
-            fields["task_providers_json"] = json.dumps([str(fields["task_provider"])])
+            providers = [str(fields["task_provider"])]
+            explicit_providers = providers
+            fields["task_providers_json"] = json.dumps(providers)
+
+        touched_override_field = explicit_overrides is not None or explicit_providers is not None
+        if not touched_override_field:
+            touched_override_field = any(
+                k in LOCAL_OVERRIDE_REPO_FIELDS and v is not None for k, v in fields.items()
+            )
+        if touched_override_field:
+            existing = self.get_repo(repo_id)
+            if existing is not None:
+                stored_ov: dict[str, Any] = dict(existing.get("local_overrides") or {})
+                if isinstance(explicit_overrides, dict):
+                    for ov_key, ov_val in explicit_overrides.items():
+                        if ov_val is None:
+                            stored_ov.pop(ov_key, None)
+                            if (
+                                ov_key in LOCAL_OVERRIDE_REPO_FIELDS
+                                and ov_key in DEFAULT_REPO_VALUES
+                                and fields.get(ov_key) is None
+                            ):
+                                if ov_key == "task_providers" and explicit_providers is None:
+                                    default_tps = list(DEFAULT_REPO_VALUES["task_providers"])  # type: ignore[arg-type]
+                                    fields["task_provider"] = default_tps[0]
+                                    fields["task_providers_json"] = json.dumps(default_tps)
+                                elif ov_key != "task_providers":
+                                    fields[ov_key] = DEFAULT_REPO_VALUES[ov_key]
+                        else:
+                            stored_ov[ov_key] = ov_val
+                if explicit_providers is not None:
+                    stored_ov["task_providers"] = explicit_providers
+                for key in LOCAL_OVERRIDE_REPO_FIELDS:
+                    if key == "task_providers":
+                        continue
+                    val = fields.get(key)
+                    if val is None:
+                        continue
+                    if (
+                        isinstance(explicit_overrides, dict)
+                        and key in explicit_overrides
+                        and explicit_overrides[key] is None
+                    ):
+                        continue
+                    if key in _EMPTY_DEFAULT_STRING_REPO_FIELDS and not str(val).strip():
+                        stored_ov.pop(key, None)
+                    else:
+                        stored_ov[key] = val
+                fields["local_overrides_json"] = json.dumps(stored_ov)
 
         updates: list[str] = []
         params: list[Any] = []
         for key, value in fields.items():
             if key not in allowed or value is None:
                 continue
-            if key == "enabled":
+            if key in ("enabled", "trust_repo_checks"):
                 value = 1 if value else 0
             updates.append(f"{key} = ?")
             params.append(value)

@@ -16,7 +16,7 @@
 | **Browser ↔ Localhost Web Dashboard** | `src/atc/web.py`, `src/atc/templates/*.html` | Unauthenticated local HTTP API; stored XSS from untrusted issue/PR text rendered into HTML, cross-site CSRF from other browser tabs, and DNS rebinding attacks against `127.0.0.1`. |
 | **External Trackers → Agent Prompts** | `src/atc/providers/`, `src/atc/prompts.py` | Indirect prompt injection embedded in issue titles, issue bodies, PR descriptions, review comments, or CI failure logs (especially relevant for future `azdo`/`jira` integrations or shared boards). |
 | **Agent Subprocesses** | `src/atc/agents/*.py` | Unintended file edits, command execution, or credential access inside the task worktree (plus `--add-dir` pointing at the primary git repository root). `skip_permissions` (`--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`) defaults to `false` and is strictly opt-in. |
-| **Host Workflow Subprocesses** | `src/atc/workflow.py` | `bootstrap_worktree_deps` (`uv sync`, `npm install`, `pnpm install`, `go mod download`, `cargo fetch`), `run_repo_checks` (`make check`, `pytest`, etc.), and git hooks execute repository-controlled code directly on the host with the user's environment. |
+| **Host Workflow Subprocesses** | `src/atc/workflow.py`, `src/atc/repo_config.py` | `bootstrap_worktree_deps` (`uv sync`, `npm install`, `pnpm install`, `go mod download`, `cargo fetch`), `run_repo_checks` (`make check`, `pytest`, etc.), and git hooks execute repository-controlled code directly on the host with the user's environment. `.atc.toml` `[checks].commands` are untrusted by default until explicitly trusted locally (`--trust-checks` / `trust_repo_checks`) or matched exactly against `allowed_check_commands`. |
 | **Persistence & Outbound Telemetry** | `src/atc/db.py`, `src/atc/escalation.py` | Local SQLite DB stores task metadata, summaries, turn steps, chat transcripts, and error messages. `format_escalation_comment` posts bounded error tails (up to 4,000 chars) back to GitHub issues/PRs. |
 
 ---
@@ -29,6 +29,7 @@
 - Subprocesses use argument arrays (`asyncio.create_subprocess_exec`) without `shell=True`, and agent subprocesses are isolated in POSIX process groups for clean termination.
 - Protected-branch guards refuse automated commits, pushes, or base merges onto `main`, `master`, or the repository default branch.
 - Workspace glob scans in `_detect_uv_sync_cmd` reject absolute paths, `..` traversal, and symlink escapes outside the worktree root.
+- Repository `.atc.toml` configuration is loaded strictly from the primary repo root (never from task worktrees), rejects host-specific/sensitive keys (`skip_permissions`, DB paths, `auto_worktree`, `runner_enabled`, credentials, `env`, `trust_repo_checks`, `allowed_check_commands`), enforces argv-only check commands (no shell interpreters), bounds `.atc.toml` and relative executable paths within the repo root, and gates `[checks].commands` behind explicit local trust or exact-match `allowed_check_commands` allowlisting.
 
 ### Planned Isolation Milestone
 Before enabling **parallel unattended execution** or operating on **untrusted repositories**, introduce optional **container or OS-level sandboxing** (e.g., Docker/Podman or OS sandbox) that:

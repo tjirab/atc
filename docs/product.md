@@ -59,6 +59,7 @@
 ### Platform Features
 
 - **Execution & Lifecycle**: Isolated git worktrees, automatic toolchain dependency sync (`uv`, `pnpm`, `npm`, `go`, `cargo`), repo-native pre-review checks, deterministic base-branch merge prep, draft-to-ready promotion gated on automated review and remote CI checks.
+- **Federated Local Config**: Version-controlled per-repository `.atc.toml` defaults (labels, workflow caps, recommended agents/models/efforts, review settings, and trust-gated check commands) with strict `local overrides > .atc.toml > global defaults` precedence (see [repo-config.md](repo-config.md)).
 - **Efficiency & Rework Reduction**: Delta-diff follow-up reviews (`last_reviewed_sha`), cache-aware fresh fix sessions (`fix_resume_max_age_sec`), pre-fetched PR/issue/check context, structured JSON outputs (`worker.schema.json`, `review.schema.json`).
 - **Observability & Control**: Live SSE dashboard, light/dark/system theme, 6-stage canonical progress bar (`triage → plan → implement → test → review → done`), in-task follow-up chat, on-demand CI self-heal, manual mark-done, structured escalation diagnostics with CLI resume/worktree CTAs, execution waterfalls, token I/O diagnostics, CSV/JSON exports, and Markdown optimization reports.
 - **Built-in Skills**: Bundled `process-task` and `review` workflows (`src/atc/skills/`) usable unattended or exported via `atc install-skills`.

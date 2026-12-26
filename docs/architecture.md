@@ -33,8 +33,9 @@ flowchart TD
 
 | Module | Responsibility | Approx. Size |
 | :--- | :--- | :--- |
-| `src/atc/cli.py` | CLI commands: `serve`, `add-repo`, `edit-repo`, `list-repos`, `list-providers`, `install-skills` | ~310 LOC |
-| `src/atc/config.py` | Cross-platform DB paths, `DEFAULT_SETTINGS`, label defaults, package asset paths | ~70 LOC |
+| `src/atc/cli.py` | CLI commands: `serve`, `add-repo`, `edit-repo`, `validate-config`, `list-repos`, `list-providers`, `install-skills` | ~450 LOC |
+| `src/atc/config.py` | Cross-platform DB paths, `DEFAULT_SETTINGS`, `DEFAULT_REPO_VALUES`, label defaults, package asset paths | ~90 LOC |
+| `src/atc/repo_config.py` | `.atc.toml` schema validation, trust/allowlist gating, and `local > .atc.toml > global` precedence resolver | ~520 LOC |
 | `src/atc/web.py` | FastAPI app, REST endpoints, CSV/JSON/Markdown exports, SSE `/events` stream | ~580 LOC |
 | `src/atc/coordinator.py` | Scheduler loop, quota gating, phase runners (implement/review/fix), CI gating, follow-up chat, `EventBus` | ~3,200 LOC |
 | `src/atc/workflow.py` | Deterministic worktree provisioning, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,090 LOC |
@@ -117,7 +118,7 @@ SQLite runs in **WAL mode** with short-lived connections (`PRAGMA foreign_keys=O
 
 ### Schema Tables
 - `settings`: Key-value runtime configuration merged with `DEFAULT_SETTINGS`.
-- `repos`: Registered workspaces, provider lists (`task_providers_json`), agent/review overrides, model/effort/quota settings, label specs, caps, and poll stats.
+- `repos`: Registered workspaces, provider lists (`task_providers_json`), agent/review overrides, model/effort/quota settings, label specs, caps, `.atc.toml` trust/override metadata (`trust_repo_checks`, `local_overrides_json`), and poll stats.
 - `tasks`: One row per issue/task lifecycle including branch, worktree, PR reference, round counters, review checkpoints (`last_reviewed_sha`, `last_review_summary`, `last_review_blocking_json`), escalation text, and timestamps.
 - `turns`: One row per worker/review/fix/followup agent execution with token breakdown, duration, model, status, and verdict.
 - `turn_steps`: Per-step telemetry (`UNIQUE(turn_id, step_index)`) capturing tool name, label, duration, start offset, and token usage from streaming events.

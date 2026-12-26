@@ -27,6 +27,7 @@
 
 - [Product Vision & Roadmap](product.md) — positioning, four pillars, non-goals, capabilities, and roadmap
 - [Architecture](architecture.md) — system diagram, deterministic vs. agent boundary, state machine, persistence, and plugin contracts
+- [Repository Configuration (`.atc.toml`)](repo-config.md) — version-controlled per-repo defaults, precedence rules, validation, and check trust model
 - [Contributing & Plugin Guide](contributing.md) — local setup, workflow standards, and adding agent/task providers
 
 Repository-root governance & agent references:

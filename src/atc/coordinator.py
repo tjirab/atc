@@ -41,6 +41,12 @@ from atc.providers import (
     TaskProviderRegistry,
     WorkItem,
 )
+from atc.repo_config import (
+    DEFAULT_CHECK_TIMEOUT_SEC,
+    ResolvedRepoRuntime,
+    resolve_repo_runtime,
+    summarize_repo_runtime,
+)
 from atc.turn_diagnostics import (
     TERMINAL_STEP_STATES,
     TurnStepTracker,
@@ -337,13 +343,61 @@ class Coordinator:
         self._rr_index = 0
         self._last_quota_refresh = 0.0
         self._last_check_results: dict[int, tuple[str, CheckResult]] = {}
+        self._repo_config_warned: dict[int, str] = {}
 
-    # --- Provider Resolution ---
+    # --- Provider & Repo Config Resolution ---
+
+    def resolve_repo_runtime(
+        self, repo: dict[str, Any], *, settings: dict[str, str] | None = None
+    ) -> ResolvedRepoRuntime:
+        base_settings = settings if settings is not None else self.db.get_settings()
+        return resolve_repo_runtime(repo, base_settings)
+
+    def _log_repo_config_warnings(
+        self, repo: dict[str, Any], runtime: ResolvedRepoRuntime, *, task_id: int | None = None
+    ) -> None:
+        repo_id = int(repo.get("id") or 0)
+        parts: list[str] = []
+        if runtime.config_error:
+            parts.append(
+                f"Invalid .atc.toml for {repo['name']} (using local/global defaults): "
+                f"{runtime.config_error}"
+            )
+        elif runtime.untrusted_check_commands:
+            cmds = ", ".join(" ".join(c) for c in runtime.untrusted_check_commands)
+            parts.append(
+                f"Ignoring untrusted .atc.toml check command(s) for {repo['name']} "
+                f"({cmds}); enable trust_repo_checks or allowlist locally."
+            )
+        sig = " | ".join(parts)
+        if not sig:
+            self._repo_config_warned.pop(repo_id, None)
+            return
+        if self._repo_config_warned.get(repo_id) == sig:
+            return
+        self._repo_config_warned[repo_id] = sig
+        for msg in parts:
+            self._record_log(msg, task_id=task_id, update_activity=False)
+
+    async def _run_checks_for_repo(
+        self, wt_path: Path, runtime: ResolvedRepoRuntime
+    ) -> CheckResult | None:
+        if (
+            runtime.check_commands is None
+            and runtime.check_timeout_sec == DEFAULT_CHECK_TIMEOUT_SEC
+        ):
+            return await run_repo_checks(wt_path)
+        return await run_repo_checks(
+            wt_path,
+            timeout_seconds=runtime.check_timeout_sec,
+            commands=runtime.check_commands,
+        )
 
     def resolve_task_providers(self, repo: dict[str, Any]) -> list[TaskProvider]:
         settings = self.db.get_settings()
-        names = repo.get("task_providers") or [
-            repo.get("task_provider") or settings.get("default_task_provider") or "github"
+        eff_repo = self.resolve_repo_runtime(repo, settings=settings).repo
+        names = eff_repo.get("task_providers") or [
+            eff_repo.get("task_provider") or settings.get("default_task_provider") or "github"
         ]
         return [self.task_providers.get(str(n)) for n in names]
 
@@ -353,15 +407,17 @@ class Coordinator:
     def resolve_task_provider_for_task(
         self, task: dict[str, Any], repo: dict[str, Any]
     ) -> TaskProvider:
-        name = task.get("source_provider") or repo.get("task_provider") or "github"
+        eff_repo = self.resolve_repo_runtime(repo).repo
+        name = task.get("source_provider") or eff_repo.get("task_provider") or "github"
         return self.task_providers.get(str(name))
 
     def resolve_agent(self, repo: dict[str, Any], *, is_review: bool) -> AgentProvider:
         settings = self.db.get_settings()
-        worker_name = repo.get("agent_provider") or settings.get("default_agent") or "agy"
+        eff_repo = self.resolve_repo_runtime(repo, settings=settings).repo
+        worker_name = eff_repo.get("agent_provider") or settings.get("default_agent") or "agy"
         if is_review:
             rev_name = (
-                repo.get("review_agent_provider")
+                eff_repo.get("review_agent_provider")
                 or settings.get("default_review_agent")
                 or worker_name
             )
@@ -372,29 +428,31 @@ class Coordinator:
         self, repo: dict[str, Any], *, is_review: bool
     ) -> tuple[str, str]:
         settings = self.db.get_settings()
+        eff_repo = self.resolve_repo_runtime(repo, settings=settings).repo
         if is_review:
             model = (
-                repo.get("review_model")
+                eff_repo.get("review_model")
                 or settings.get("review_model")
-                or repo.get("worker_model")
+                or eff_repo.get("worker_model")
                 or settings.get("worker_model")
                 or ""
             )
             effort = (
-                repo.get("review_effort")
+                eff_repo.get("review_effort")
                 or settings.get("review_effort")
-                or repo.get("worker_effort")
+                or eff_repo.get("worker_effort")
                 or settings.get("worker_effort")
                 or ""
             )
             return model, effort
-        model = repo.get("worker_model") or settings.get("worker_model") or ""
-        effort = repo.get("worker_effort") or settings.get("worker_effort") or ""
+        model = eff_repo.get("worker_model") or settings.get("worker_model") or ""
+        effort = eff_repo.get("worker_effort") or settings.get("worker_effort") or ""
         return model, effort
 
     def resolve_quota_group(self, repo: dict[str, Any], *, is_review: bool) -> str:
         settings = self.db.get_settings()
-        explicit = str(repo.get("quota_group") or "").strip()
+        eff_repo = self.resolve_repo_runtime(repo, settings=settings).repo
+        explicit = str(eff_repo.get("quota_group") or "").strip()
         if explicit:
             return explicit
         model, _ = self.resolve_turn_model_and_effort(repo, is_review=is_review)
@@ -551,6 +609,7 @@ class Coordinator:
             provider = self.task_providers.get(provider_name)
         else:
             provider = self.resolve_task_provider(repo)
+        eff_repo = self.resolve_repo_runtime(repo).repo
         item = await provider.get_item(Path(repo["path"]), str(issue_number))
         task = self.db.create_task(
             repo_id,
@@ -562,7 +621,7 @@ class Coordinator:
             phase="implement",
             stage="triage",
             round_num=1,
-            max_rounds=int(repo["max_rounds"]),
+            max_rounds=int(eff_repo["max_rounds"]),
         )
         self._record_log(
             f"Manually queued {repo['name']}#{issue_number} ({provider.name}): "
@@ -696,10 +755,11 @@ class Coordinator:
         self._broadcast_state()
 
         if repo and Path(str(repo["path"])).is_dir():
+            eff_repo = self.resolve_repo_runtime(repo).repo
             label_fields = _DONE_CLEANUP_LABEL_FIELDS.get(prev_status, ())
             labels_to_remove: list[str] = []
             for field in label_fields:
-                clean_lbl = str(repo.get(field) or "").strip()
+                clean_lbl = str(eff_repo.get(field) or "").strip()
                 if clean_lbl and clean_lbl not in labels_to_remove:
                     labels_to_remove.append(clean_lbl)
 
@@ -740,11 +800,13 @@ class Coordinator:
         task_id = int(task["id"])
         repo_path = Path(str(repo["path"]))
         agent = self.resolve_agent(repo, is_review=False)
-        settings = self.db.get_settings()
+        local_settings = self.db.get_settings()
+        runtime = self.resolve_repo_runtime(repo, settings=local_settings)
+        settings = runtime.settings
         model, effort = self.resolve_turn_model_and_effort(repo, is_review=False)
         timeout = settings.get("worker_timeout") or "30m"
         mode = self._resolve_turn_mode("followup", settings)
-        skip_perms = settings.get("skip_permissions") == "true"
+        skip_perms = local_settings.get("skip_permissions") == "true"
         resume_conv_id = str(task.get("worker_conv_id") or "")
         round_num = int(task.get("round") or 1)
         prev_engine_state = self.engine_state
@@ -1212,11 +1274,14 @@ class Coordinator:
     async def poll_repo(self, repo: dict[str, Any]) -> list[dict[str, Any]]:
         """Poll open review counts and queued items across all configured task providers."""
         repo_path = Path(repo["path"])
+        runtime = self.resolve_repo_runtime(repo)
+        self._log_repo_config_warnings(repo, runtime)
+        eff_repo = runtime.repo
         open_prs = 0
         serialized: list[dict[str, Any]] = []
         for provider in self.resolve_task_providers(repo):
             open_prs += await provider.count_open_reviews(repo_path)
-            items = await provider.list_queued_items(repo_path, repo["queue_label"], limit=20)
+            items = await provider.list_queued_items(repo_path, eff_repo["queue_label"], limit=20)
             for item in items:
                 serialized.append(
                     {
@@ -1276,7 +1341,10 @@ class Coordinator:
     def snapshot(self) -> dict[str, Any]:
         """Return full dashboard state payload for `/api/state` and SSE."""
         settings = self.db.get_settings()
-        repos = self.db.list_repos()
+        repos = [
+            {**r, **summarize_repo_runtime(self.resolve_repo_runtime(r, settings=settings))}
+            for r in self.db.list_repos()
+        ]
         last_poll_at = self.last_poll_at or max(
             (str(r["last_polled_at"]) for r in repos if r.get("last_polled_at")),
             default=None,
@@ -1461,7 +1529,8 @@ class Coordinator:
                 continue
 
             fresh_repo = self.db.get_repo(repo["id"]) or repo
-            max_prs = int(fresh_repo["max_open_prs"])
+            eff_repo = self.resolve_repo_runtime(fresh_repo).repo
+            max_prs = int(eff_repo["max_open_prs"])
             if max_prs > 0 and int(fresh_repo["open_prs_count"]) >= max_prs:
                 self._record_log(
                     f"Skipping {repo['name']}: open PRs "
@@ -1477,14 +1546,14 @@ class Coordinator:
                 task = self.db.create_task(
                     repo["id"],
                     issue_num,
-                    source_provider=str(issue.get("provider") or repo["task_provider"]),
+                    source_provider=str(issue.get("provider") or eff_repo["task_provider"]),
                     issue_title=issue.get("title", ""),
                     issue_url=issue.get("url", ""),
                     status="queued",
                     phase="implement",
                     stage="triage",
                     round_num=1,
-                    max_rounds=int(fresh_repo["max_rounds"]),
+                    max_rounds=int(eff_repo["max_rounds"]),
                 )
                 self._record_log(
                     f"Picked up {repo['name']}#{issue_num} ({task['source_provider']}): "
@@ -1604,12 +1673,15 @@ class Coordinator:
         self.db.update_task(task_id, status="implementing", phase="implement", stage="triage")
         self._broadcast_state()
 
+        runtime = self.resolve_repo_runtime(repo)
+        self._log_repo_config_warnings(repo, runtime, task_id=task_id)
+        eff_repo = runtime.repo
         with contextlib.suppress(TaskProviderError):
             await provider.transition_item(
-                repo_path, str(issue_num), repo["queue_label"], repo["in_progress_label"]
+                repo_path, str(issue_num), eff_repo["queue_label"], eff_repo["in_progress_label"]
             )
 
-        settings = self.db.get_settings()
+        settings = runtime.settings
         worker_cmd = settings.get("worker_command", "")
         auto_worktree = settings.get("auto_worktree", "true") == "true"
         repo_is_git = is_git_repo(repo_path)
@@ -1906,7 +1978,9 @@ class Coordinator:
         task_id = int(task["id"])
         self.db.update_task(task_id, stage="test")
         self._broadcast_state()
-        check_res = await run_repo_checks(wt_path)
+        runtime = self.resolve_repo_runtime(repo)
+        self._log_repo_config_warnings(repo, runtime, task_id=task_id)
+        check_res = await self._run_checks_for_repo(wt_path, runtime)
         if check_res is not None and commit_sha:
             self._last_check_results[task_id] = (commit_sha, check_res)
 
@@ -2012,7 +2086,10 @@ class Coordinator:
         self.db.update_task(task_id, status="reviewing", phase="review")
         self._broadcast_state()
 
-        settings = self.db.get_settings()
+        runtime = self.resolve_repo_runtime(repo)
+        self._log_repo_config_warnings(repo, runtime, task_id=task_id)
+        eff_repo = runtime.repo
+        settings = runtime.settings
         review_cmd = settings.get("review_command", "")
         repo_is_git = is_git_repo(repo_path)
         auto_git = settings.get("auto_worktree", "true") == "true" and repo_is_git
@@ -2063,7 +2140,7 @@ class Coordinator:
             else:
                 self.db.update_task(task_id, stage="test")
                 self._broadcast_state()
-                check_res = await run_repo_checks(worktree_path)
+                check_res = await self._run_checks_for_repo(worktree_path, runtime)
                 if check_res is not None and head_sha:
                     self._last_check_results[task_id] = (head_sha, check_res)
         if check_res is not None and not check_res.passed:
@@ -2187,7 +2264,7 @@ class Coordinator:
 
         prompt = build_review_prompt(
             pr_number,
-            repo["queue_label"],
+            eff_repo["queue_label"],
             command=review_cmd,
             pr_context=pr_context,
             check_result=check_res,
@@ -2230,14 +2307,14 @@ class Coordinator:
         create_followup = getattr(provider, "create_followup_item", None)
         if non_blocking and callable(create_followup):
             excluded = {
-                str(repo.get(k) or "").strip()
+                str(eff_repo.get(k) or "").strip()
                 for k in (
                     "queue_label",
                     "in_progress_label",
                     "pr_open_label",
                     "needs_human_label",
                 )
-                if str(repo.get(k) or "").strip()
+                if str(eff_repo.get(k) or "").strip()
             }
             created_urls: list[str] = []
             for item in non_blocking:
@@ -2275,6 +2352,7 @@ class Coordinator:
                 repo_path=repo_path,
                 worktree_path=worktree_path,
                 provider=provider,
+                settings=settings,
             )
             if ci_res is not None:
                 if ci_res.status == "failed":
@@ -2347,7 +2425,10 @@ class Coordinator:
             await provider.mark_review_ready(repo_path, str(pr_number))
             with contextlib.suppress(TaskProviderError):
                 await provider.transition_item(
-                    repo_path, str(issue_num), repo["in_progress_label"], repo["pr_open_label"]
+                    repo_path,
+                    str(issue_num),
+                    eff_repo["in_progress_label"],
+                    eff_repo["pr_open_label"],
                 )
             self.db.update_task(
                 task_id,
@@ -2419,9 +2500,10 @@ class Coordinator:
         repo_path: Path,
         worktree_path: Path,
         provider: TaskProvider,
+        settings: dict[str, str] | None = None,
     ) -> CICheckResult | None:
         """Poll remote CI checks for `pr_number` when CI gating is enabled."""
-        settings = self.db.get_settings()
+        settings = settings if settings is not None else self.db.get_settings()
         if settings.get("ci_checks_enabled", "true") != "true":
             return None
         get_checks = getattr(provider, "get_review_checks", None)
@@ -2591,7 +2673,9 @@ class Coordinator:
         self.db.update_task(task_id, status="fixing", phase="fix", stage="implement")
         self._broadcast_state()
 
-        settings = self.db.get_settings()
+        runtime = self.resolve_repo_runtime(repo)
+        self._log_repo_config_warnings(repo, runtime, task_id=task_id)
+        settings = runtime.settings
         repo_path = Path(repo["path"])
         repo_is_git = is_git_repo(repo_path)
         auto_git = settings.get("auto_worktree", "true") == "true" and repo_is_git
@@ -3017,7 +3101,8 @@ class Coordinator:
         resume_conv_id: str,
         add_dirs: list[Path] | None = None,
     ) -> AgentTurnResult | None:
-        settings = self.db.get_settings()
+        local_settings = self.db.get_settings()
+        settings = self.resolve_repo_runtime(repo, settings=local_settings).settings
         model, effort = self.resolve_turn_model_and_effort(repo, is_review=is_review)
         timeout = (
             settings.get("review_timeout") or "20m"
@@ -3027,7 +3112,7 @@ class Coordinator:
         qgroup = self.resolve_quota_group(repo, is_review=is_review)
 
         mode = self._resolve_turn_mode(kind, settings)
-        skip_perms = settings.get("skip_permissions") == "true"
+        skip_perms = local_settings.get("skip_permissions") == "true"
 
         current_resume = resume_conv_id
         for attempt in range(1, 4):
@@ -3171,10 +3256,14 @@ class Coordinator:
     ) -> None:
         task_id = int(task["id"])
         repo_path = Path(repo["path"])
+        eff_repo = self.resolve_repo_runtime(repo).repo
         provider = self.resolve_task_provider_for_task(task, repo)
         with contextlib.suppress(TaskProviderError):
             await provider.transition_item(
-                repo_path, str(issue_number), repo["in_progress_label"], repo["needs_human_label"]
+                repo_path,
+                str(issue_number),
+                eff_repo["in_progress_label"],
+                eff_repo["needs_human_label"],
             )
         task_snapshot = {
             **task,
