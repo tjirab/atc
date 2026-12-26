@@ -22,6 +22,12 @@ from atc.config import ASSETS_DIR, RUNNER_LABEL_SPECS
 from atc.coordinator import Coordinator, CoordinatorConflictError
 from atc.db import Database
 from atc.providers import TaskProviderError
+from atc.sandbox import (
+    parse_env_allowlist,
+    validate_sandbox_image,
+    validate_sandbox_mode,
+    validate_sandbox_network,
+)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -99,6 +105,9 @@ class AddRepoRequest(BaseModel):
     worker_effort: str = ""
     review_effort: str = ""
     quota_group: str = ""
+    sandbox_mode: str = ""
+    sandbox_network: str = ""
+    sandbox_image: str = ""
     queue_label: str = "auto-ready"
     in_progress_label: str = "auto-in-progress"
     pr_open_label: str = "auto-pr-open"
@@ -119,6 +128,9 @@ class UpdateRepoRequest(BaseModel):
     worker_effort: str | None = None
     review_effort: str | None = None
     quota_group: str | None = None
+    sandbox_mode: str | None = None
+    sandbox_network: str | None = None
+    sandbox_image: str | None = None
     queue_label: str | None = None
     in_progress_label: str | None = None
     pr_open_label: str | None = None
@@ -187,12 +199,24 @@ def create_app(
         )
 
     @app.get("/analytics", response_class=HTMLResponse)
-    async def analytics_page(request: Request) -> HTMLResponse:
+    async def analytics_page(
+        request: Request,
+        repo_id: str | None = None,
+        model: str | None = None,
+        days: str | None = "30",
+    ) -> HTMLResponse:
+        parsed_repo = _opt_int(repo_id)
+        parsed_days = _opt_int(days)
+        if parsed_days == 0:
+            parsed_days = None
+        clean_model = model.strip() if model and model.strip() else None
         return templates.TemplateResponse(
             request,
             "analytics.html",
             {
-                "initial_analytics": db.get_analytics(days=30),
+                "initial_analytics": db.get_analytics(
+                    repo_id=parsed_repo, model=clean_model, days=parsed_days
+                ),
                 "repos": db.list_repos(),
             },
         )
@@ -235,6 +259,35 @@ def create_app(
         return JSONResponse(
             db.get_analytics(repo_id=parsed_repo, model=clean_model, days=parsed_days)
         )
+
+    @app.get("/api/analytics/compare")
+    async def compare_analytics(
+        dimension: str = "window",
+        left: str | None = None,
+        right: str | None = None,
+        repo_id: str | None = None,
+        model: str | None = None,
+        days: str | None = "30",
+    ) -> JSONResponse:
+        parsed_repo = _opt_int(repo_id)
+        parsed_days = _opt_int(days)
+        if parsed_days == 0:
+            parsed_days = None
+        clean_model = model.strip() if model and model.strip() else None
+        try:
+            payload = db.compare_analytics(
+                dimension=dimension,
+                left=left,
+                right=right,
+                repo_id=parsed_repo,
+                model=clean_model,
+                days=parsed_days,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(payload)
 
     @app.get("/api/tasks/{task_id}/audit")
     async def get_task_audit(task_id: int) -> JSONResponse:
@@ -381,6 +434,19 @@ def create_app(
     @app.post("/api/settings")
     async def update_settings(body: dict[str, Any]) -> JSONResponse:
         cleaned = {str(k): str(v) for k, v in body.items()}
+        try:
+            if "sandbox_mode" in cleaned:
+                cleaned["sandbox_mode"] = validate_sandbox_mode(cleaned["sandbox_mode"])
+            if "sandbox_network" in cleaned:
+                cleaned["sandbox_network"] = validate_sandbox_network(cleaned["sandbox_network"])
+            if "sandbox_image" in cleaned:
+                cleaned["sandbox_image"] = validate_sandbox_image(cleaned["sandbox_image"])
+            if "sandbox_env_allowlist" in cleaned:
+                cleaned["sandbox_env_allowlist"] = ",".join(
+                    parse_env_allowlist(cleaned["sandbox_env_allowlist"])
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         settings = db.update_settings(cleaned)
         coord._wake_event.set()
         coord._broadcast_state()
@@ -396,6 +462,9 @@ def create_app(
             coord.agents.get(body.agent_provider)
             if body.review_agent_provider:
                 coord.agents.get(body.review_agent_provider)
+            sandbox_mode = validate_sandbox_mode(body.sandbox_mode, allow_empty=True)
+            sandbox_network = validate_sandbox_network(body.sandbox_network, allow_empty=True)
+            sandbox_image = validate_sandbox_image(body.sandbox_image, allow_empty=True)
             root = await providers[0].validate_workspace(body.path)
         except (KeyError, ValueError, TaskProviderError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -415,6 +484,9 @@ def create_app(
                 worker_effort=body.worker_effort,
                 review_effort=body.review_effort,
                 quota_group=body.quota_group,
+                sandbox_mode=sandbox_mode,
+                sandbox_network=sandbox_network,
+                sandbox_image=sandbox_image,
                 queue_label=body.queue_label,
                 in_progress_label=body.in_progress_label,
                 pr_open_label=body.pr_open_label,
@@ -447,6 +519,21 @@ def create_app(
                 coord.agents.get(body.agent_provider)
             if body.review_agent_provider:
                 coord.agents.get(body.review_agent_provider)
+            sandbox_mode = (
+                validate_sandbox_mode(body.sandbox_mode, allow_empty=True)
+                if body.sandbox_mode is not None
+                else None
+            )
+            sandbox_network = (
+                validate_sandbox_network(body.sandbox_network, allow_empty=True)
+                if body.sandbox_network is not None
+                else None
+            )
+            sandbox_image = (
+                validate_sandbox_image(body.sandbox_image, allow_empty=True)
+                if body.sandbox_image is not None
+                else None
+            )
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -463,6 +550,9 @@ def create_app(
             worker_effort=body.worker_effort,
             review_effort=body.review_effort,
             quota_group=body.quota_group,
+            sandbox_mode=sandbox_mode,
+            sandbox_network=sandbox_network,
+            sandbox_image=sandbox_image,
             queue_label=body.queue_label,
             in_progress_label=body.in_progress_label,
             pr_open_label=body.pr_open_label,

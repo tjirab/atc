@@ -29,11 +29,15 @@ grok = "atc.agents.grok:GrokAgentProvider"
 [project.entry-points."atc.task_providers"]
 github = "atc.providers.github:GitHubTaskProvider"
 local = "atc.providers.local:LocalTaskProvider"
+azdo = "atc.providers.azdo:AzureDevOpsTaskProvider"
 
 [dependency-groups]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
+    "pytest-cov>=6",
+    "pytest-xdist>=3.6",
+    "diff-cover>=9",
     "httpx>=0.27",
     "ruff>=0.7",
 ]
@@ -52,3 +56,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["src/atc"]
+omit = ["tests/*"]

@@ -282,3 +282,25 @@ def test_analyze_escalation_surfaces_distinct_failed_review_session() -> None:
     diag_none = analyze_escalation(task)
     assert diag_none is not None
     assert [a["label"] for a in diag_none["actions"]] == ["Resume agent session interactively"]
+
+
+def test_analyze_escalation_classifies_sandbox_unavailable() -> None:
+    task = {
+        "id": 99,
+        "issue_number": 54,
+        "pr_number": 0,
+        "status": "failed",
+        "phase": "implement",
+        "round": 1,
+        "max_rounds": 3,
+        "error_message": (
+            "Failed to provision worktree: Requested sandbox backend 'docker' is unavailable: "
+            "docker not found on PATH."
+        ),
+    }
+    diag = analyze_escalation(task)
+    assert diag is not None
+    assert diag["code"] == "sandbox_unavailable"
+    assert "Sandbox backend unavailable" in diag["title"]
+    assert "failed closed" in diag["why"]
+

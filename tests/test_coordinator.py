@@ -4661,5 +4661,61 @@ async def test_review_missing_structured_output_and_stale_resumed_fix_diagnostic
     assert fix_turn["steps"][0]["category"] == "error"
 
 
+async def test_coordinator_resolves_and_enforces_sandbox(tmp_path: Path) -> None:
+    repo_path = tmp_path / "repo"
+    repo_path.mkdir()
+    db = Database(tmp_path / "atc.db")
+    db.update_settings({"sandbox_mode": "docker", "sandbox_network": "none"})
+    repo = db.add_repo("alpha", str(repo_path), sandbox_mode="seatbelt")
+
+    provider = FakeTaskProvider()
+    agent = FakeAgentProvider("agy", make_quota(), [])
+    ag_reg, tp_reg = make_registries([agent], provider)
+    coord = Coordinator(db, agents=ag_reg, task_providers=tp_reg)
+
+    cfg = coord.resolve_sandbox(repo)
+    assert cfg.mode == "seatbelt"
+    assert cfg.network == "none"
+    snap = coord.snapshot()
+    assert {b["name"] for b in snap["available_sandboxes"]} == {
+        "seatbelt",
+        "bwrap",
+        "docker",
+        "podman",
+    }
+
+    # Verify _run_turn_with_retries strips add_dirs and forwards sandbox when enabled
+    task = db.create_task(repo["id"], 54, issue_title="Sandbox test", status="implementing")
+    agent.turns.append(
+        AgentTurnResult(
+            status="SUCCESS",
+            conversation_id="c-sb",
+            structured_output={"status": "done", "summary": "ok"},
+            response_text="{}",
+            usage=TokenUsage(1, 1, 0, 0, 2),
+            duration_seconds=0.1,
+            num_turns=1,
+        )
+    )
+    res = await coord._run_turn_with_retries(
+        task_id=task["id"],
+        repo=repo,
+        agent=agent,
+        kind="implement",
+        round_num=1,
+        workdir=repo_path,
+        prompt="test",
+        schema_path=coord.worker_schema_path,
+        is_review=False,
+        resume_conv_id="",
+        add_dirs=[repo_path],
+    )
+    assert res is not None
+    assert agent.requests[-1].add_dirs == []
+    assert agent.requests[-1].sandbox is not None
+    assert agent.requests[-1].sandbox.mode == "seatbelt"
+
+
+
 
 

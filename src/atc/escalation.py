@@ -116,6 +116,16 @@ def extract_error_highlights(text: str, *, max_lines: int = 8) -> list[str]:
 def _classify_escalation(status: str, err_lower: str) -> str:
     if status == "cancelled":
         return "cancelled"
+    if any(
+        sig in err_lower
+        for sig in (
+            "sandbox backend",
+            "sandbox_mode",
+            "sandbox runtime",
+            "refusing to mount sensitive host path",
+        )
+    ):
+        return "sandbox_unavailable"
     first_line = err_lower.splitlines()[0].strip() if err_lower else ""
     if "git push failed" in err_lower:
         if any(sig in err_lower for sig in _PUSH_REMOTE_SIGNALS):
@@ -226,6 +236,12 @@ def _build_title_and_why(
             "Failed to provision isolated git worktree",
             f"ATC could not create or reuse the task worktree for issue #{issue_number}. Check "
             "disk space, git locks, or stale worktrees in the repository.",
+        ),
+        "sandbox_unavailable": (
+            "Sandbox backend unavailable or refused mount",
+            "ATC failed closed because the configured sandbox runtime is unavailable or refused "
+            "an unsafe mount path. Install the required backend (`seatbelt`/`bwrap`/`docker`/"
+            "`podman`), switch backends, or set `sandbox_mode=off` explicitly.",
         ),
         "worker_blocked": (
             "Agent reported it was blocked",

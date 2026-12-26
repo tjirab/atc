@@ -613,3 +613,157 @@ def test_task_progress_bar_and_manual_mark_done_api(tmp_path: Path) -> None:
         assert 'title="Session ID: 2a6c8445-e4d2-4039-bb0e-75371edce019"' in r_session.text
 
 
+def test_dashboard_ergonomics_xss_hardening_and_kpi_efficiency(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("alpha", str(repo_dir))
+    task = db.create_task(repo["id"], 77, issue_title="<img src=x onerror=alert(1)>", status="done")
+    t1 = db.create_turn(task["id"], kind="implement", round_num=1, model="m1")
+    db.finish_turn(t1, status="success", total_tokens=600, duration_seconds=10.0)
+    t2 = db.create_turn(task["id"], kind="fix", round_num=2, model="m1")
+    db.finish_turn(t2, status="success", total_tokens=400, duration_seconds=5.0)
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        r_home = client.get("/")
+        assert r_home.status_code == 200
+        html = r_home.text
+
+        # Ergonomics UI controls
+        for token in (
+            'id="filter-search"',
+            'id="filter-sort"',
+            'id="clear-task-filters-btn"',
+            'id="task-status-pills"',
+            'id="tasks-count-label"',
+            'id="kpi-efficiency-strip"',
+            "/analytics?repo_id=",
+            "function safeHttpUrl(",
+            "rel=\"noopener noreferrer\"",
+        ):
+            assert token in html
+
+        # XSS hardening: dynamic fields escaped and no inline r.name in removeRepo
+        assert "escHtml(t.issue_title" in html
+        assert "escHtml(t.repo_name)" in html
+        assert "escHtml(STATE.quota_error" in html
+        assert "escHtml(r.name)" in html
+        assert "removeRepo(${rid})" in html
+        assert "removeRepo(${r.id}, '${r.name}')" not in html
+        assert "triggerQueueItem(this)" in html
+
+        # KPI efficiency fields exposed via /api/state
+        state = client.get("/api/state").json()
+        kpis = state["kpis"]
+        assert kpis["avg_task_tokens"] == 1000
+        assert kpis["rework_tokens"] == 400
+        assert kpis["rework_pct"] == 40.0
+
+
+def test_web_sandbox_settings_and_repo_validation(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # /api/state exposes available_sandboxes
+        state = client.get("/api/state").json()
+        assert {b["name"] for b in state["available_sandboxes"]} == {
+            "seatbelt",
+            "bwrap",
+            "docker",
+            "podman",
+        }
+
+        # Valid global sandbox settings
+        r_ok = client.post(
+            "/api/settings",
+            json={
+                "sandbox_mode": "docker",
+                "sandbox_network": "none",
+                "sandbox_image": "python:3.12-slim",
+                "sandbox_env_allowlist": "FOO, BAR, FOO",
+            },
+        )
+        assert r_ok.status_code == 200
+        s = r_ok.json()["settings"]
+        assert s["sandbox_mode"] == "docker"
+        assert s["sandbox_network"] == "none"
+        assert s["sandbox_image"] == "python:3.12-slim"
+        assert s["sandbox_env_allowlist"] == "FOO,BAR"
+
+        # Invalid global sandbox settings rejected
+        for bad_payload in (
+            {"sandbox_mode": "invalid"},
+            {"sandbox_network": "bridge"},
+            {"sandbox_image": "--privileged"},
+            {"sandbox_env_allowlist": "1BAD"},
+        ):
+            r_bad = client.post("/api/settings", json=bad_payload)
+            assert r_bad.status_code == 400
+
+        # Valid repo creation with sandbox overrides
+        r_repo = client.post(
+            "/api/repos",
+            json={
+                "path": str(repo_dir),
+                "task_provider": "github",
+                "agent_provider": "agy",
+                "sandbox_mode": "seatbelt",
+                "sandbox_network": "agents-only",
+                "sandbox_image": "alpine:3.20",
+            },
+        )
+        assert r_repo.status_code == 201
+        repo = r_repo.json()["repo"]
+        assert repo["sandbox_mode"] == "seatbelt"
+        assert repo["sandbox_network"] == "agents-only"
+        assert repo["sandbox_image"] == "alpine:3.20"
+
+        # Invalid repo patch rejected
+        r_bad_patch = client.patch(
+            f"/api/repos/{repo['id']}",
+            json={"sandbox_mode": "bogus"},
+        )
+        assert r_bad_patch.status_code == 400
+
+        # Valid repo patch updating sandbox overrides
+        r_patch = client.patch(
+            f"/api/repos/{repo['id']}",
+            json={
+                "sandbox_mode": "off",
+                "sandbox_network": "host",
+                "sandbox_image": "python:3.13-slim",
+            },
+        )
+        assert r_patch.status_code == 200
+        patched = r_patch.json()["repo"]
+        assert patched["sandbox_mode"] == "off"
+        assert patched["sandbox_network"] == "host"
+        assert patched["sandbox_image"] == "python:3.13-slim"
+
+        # Dashboard HTML contains sandbox controls and escaped badge
+        html = client.get("/").text
+        assert 'name="sandbox_mode"' in html
+        assert 'name="sandbox_network"' in html
+        assert 'name="sandbox_image"' in html
+        assert 'name="sandbox_env_allowlist"' in html
+        assert "escHtml(sbTag)" in html
+
+
+

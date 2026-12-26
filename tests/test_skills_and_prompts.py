@@ -88,6 +88,8 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     )
     assert "ALREADY provisioned and synced" in worker_auto
     assert "Do NOT run `gh issue view`" in worker_auto
+    assert "at most once after all edits are complete" in worker_auto
+    assert "do not repeat full-suite runs if no files changed" in worker_auto
     assert "pr_title" in worker_auto
     assert "pr_changes" in worker_auto
     assert "verification_notes" in worker_auto
@@ -131,6 +133,8 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
         8, 1, "Missing test", ["Add test"], worktree_dir=tmp_path, branch="feat/7", auto_git=True
     )
     assert "Do NOT run `git commit` or `git push`" in fix_auto
+    assert "Run targeted tests while iterating" in fix_auto
+    assert "avoid repeating full-suite runs if unchanged" in fix_auto
 
     fix_ci = build_fix_prompt(
         8,

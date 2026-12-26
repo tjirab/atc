@@ -44,7 +44,7 @@ Built-in plugins:
   - `codex` *(experimental)* — OpenAI Codex CLI (`codex exec --json`), best-effort wrapper without live quota APIs.
   - `cursor` *(experimental)* — Cursor CLI (`cursor-agent` / `agent`), headless `stream-json` wrapper with model discovery, timeout/cancel cleanup, and no live quota API.
   - `grok` *(experimental)* — xAI Grok CLI (`grok` / `grok-cli`), headless JSON/NDJSON wrapper with model discovery, timeout/cancel cleanup, and no live quota API.
-- **Task Providers (`atc.task_providers`)**: `github` (GitHub Issues & PRs), `local` (`.atc/tasks.json` file queue).
+- **Task Providers (`atc.task_providers`)**: `github` (GitHub Issues & PRs), `azdo` (Azure DevOps Boards & Repos), `local` (`.atc/tasks.json` file queue).
 
 Every registered repository can also be edited live in the dashboard (**Edit** on any repository card) to enable/disable multiple task providers, switch worker/review agents, or set per-repo model, effort, and quota-group overrides.
 
@@ -116,7 +116,9 @@ Each repository can specify multiple `task_providers`, its worker `agent_provide
 ## Development Checks
 
 ```bash
-make check   # runs uv run ruff check . and uv run pytest -v
+make test      # runs uv run pytest -n auto -v
+make coverage  # runs parallel tests with coverage and enforces 100% diff coverage
+make check     # runs lint, parallel tests, and 100% diff coverage
 ```
 
 ---

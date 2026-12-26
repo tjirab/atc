@@ -50,6 +50,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ci_checks_enabled": "true",
     "ci_timeout_sec": "600",
     "ci_poll_interval_sec": "15",
+    "sandbox_mode": "off",
+    "sandbox_network": "agents-only",
+    "sandbox_image": "python:3.12-slim",
+    "sandbox_env_allowlist": "",
 }
 
 RUNNER_LABEL_SPECS: dict[str, tuple[str, str]] = {

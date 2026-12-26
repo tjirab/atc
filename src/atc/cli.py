@@ -15,6 +15,12 @@ from atc.agents import AgentRegistry
 from atc.config import SKILLS_DIR, resolve_db_path
 from atc.db import Database
 from atc.providers import TaskProviderError, TaskProviderRegistry
+from atc.sandbox import (
+    detect_sandbox_backends,
+    validate_sandbox_image,
+    validate_sandbox_mode,
+    validate_sandbox_network,
+)
 from atc.web import create_app
 
 
@@ -57,6 +63,21 @@ def build_parser() -> argparse.ArgumentParser:
     add_p.add_argument("--review-model", default="", help="Per-repo review model override")
     add_p.add_argument("--quota-group", default="", help="Per-repo quota group override")
     add_p.add_argument(
+        "--sandbox-mode",
+        default="",
+        help="Per-repo sandbox backend override (off, auto, seatbelt, bwrap, docker, podman)",
+    )
+    add_p.add_argument(
+        "--sandbox-network",
+        default="",
+        help="Per-repo sandbox network policy (none, agents-only, host)",
+    )
+    add_p.add_argument(
+        "--sandbox-image",
+        default="",
+        help="Per-repo container image for docker/podman sandboxing",
+    )
+    add_p.add_argument(
         "--queue-label", default="auto-ready", help="Queue label (default: auto-ready)"
     )
     add_p.add_argument(
@@ -82,6 +103,21 @@ def build_parser() -> argparse.ArgumentParser:
     edit_p.add_argument("--worker-model", default=None, help="Per-repo worker model override")
     edit_p.add_argument("--review-model", default=None, help="Per-repo review model override")
     edit_p.add_argument("--quota-group", default=None, help="Per-repo quota group override")
+    edit_p.add_argument(
+        "--sandbox-mode",
+        default=None,
+        help="Per-repo sandbox backend override (off, auto, seatbelt, bwrap, docker, podman)",
+    )
+    edit_p.add_argument(
+        "--sandbox-network",
+        default=None,
+        help="Per-repo sandbox network policy (none, agents-only, host)",
+    )
+    edit_p.add_argument(
+        "--sandbox-image",
+        default=None,
+        help="Per-repo container image for docker/podman sandboxing",
+    )
     edit_p.add_argument("--queue-label", default=None, help="Queue label")
     edit_p.add_argument("--max-rounds", type=int, default=None, help="Max review/fix rounds")
     edit_p.add_argument("--max-open-prs", type=int, default=None, help="Open PR cap")
@@ -138,8 +174,11 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
         agents.get(args.agent)
         if args.review_agent:
             agents.get(args.review_agent)
+        sandbox_mode = validate_sandbox_mode(args.sandbox_mode, allow_empty=True)
+        sandbox_network = validate_sandbox_network(args.sandbox_network, allow_empty=True)
+        sandbox_image = validate_sandbox_image(args.sandbox_image, allow_empty=True)
         root = asyncio.run(resolved_providers[0].validate_workspace(args.path))
-    except (KeyError, TaskProviderError) as exc:
+    except (KeyError, ValueError, TaskProviderError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -156,6 +195,9 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
             worker_model=args.worker_model,
             review_model=args.review_model,
             quota_group=args.quota_group,
+            sandbox_mode=sandbox_mode,
+            sandbox_network=sandbox_network,
+            sandbox_image=sandbox_image,
             queue_label=args.queue_label,
             max_rounds=max(1, args.max_rounds),
             max_open_prs=max(0, args.max_open_prs),
@@ -188,7 +230,22 @@ def _cmd_edit_repo(args: argparse.Namespace) -> int:
             agents.get(args.agent)
         if args.review_agent:
             agents.get(args.review_agent)
-    except KeyError as exc:
+        sandbox_mode = (
+            validate_sandbox_mode(args.sandbox_mode, allow_empty=True)
+            if args.sandbox_mode is not None
+            else None
+        )
+        sandbox_network = (
+            validate_sandbox_network(args.sandbox_network, allow_empty=True)
+            if args.sandbox_network is not None
+            else None
+        )
+        sandbox_image = (
+            validate_sandbox_image(args.sandbox_image, allow_empty=True)
+            if args.sandbox_image is not None
+            else None
+        )
+    except (KeyError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -210,6 +267,9 @@ def _cmd_edit_repo(args: argparse.Namespace) -> int:
         worker_model=args.worker_model,
         review_model=args.review_model,
         quota_group=args.quota_group,
+        sandbox_mode=sandbox_mode,
+        sandbox_network=sandbox_network,
+        sandbox_image=sandbox_image,
         queue_label=args.queue_label,
         max_rounds=max(1, args.max_rounds) if args.max_rounds is not None else None,
         max_open_prs=max(0, args.max_open_prs) if args.max_open_prs is not None else None,
@@ -235,9 +295,10 @@ def _cmd_list_repos(args: argparse.Namespace) -> int:
         agent_str = f"{r['agent_provider']}->{rev}" if rev else r["agent_provider"]
         providers_str = ",".join(r.get("task_providers") or [r["task_provider"]])
         model_str = f"  model={r['worker_model']}" if r.get("worker_model") else ""
+        sandbox_str = f"  sandbox={r['sandbox_mode']}" if r.get("sandbox_mode") else ""
         print(
             f"#{r['id']}  {r['name']:<14}  {state:<8}  "
-            f"providers={providers_str}  agent={agent_str}{model_str}  "
+            f"providers={providers_str}  agent={agent_str}{model_str}{sandbox_str}  "
             f"label={r['queue_label']}  prs={r['open_prs_count']}/{r['max_open_prs']}  {r['path']}"
         )
     return 0
@@ -256,6 +317,10 @@ def _cmd_list_providers() -> int:
     print("Task Providers (entry point group: atc.task_providers):")
     for p in providers.list_providers():
         print(f"  - {p['name']:<12} {p['display_name']}")
+    print("Sandbox Backends:")
+    for sb in detect_sandbox_backends():
+        status = "available" if sb["available"] else f"unavailable: {sb['reason']}"
+        print(f"  - {sb['name']:<12} {sb['display_name']} [{status}]")
     return 0
 
 

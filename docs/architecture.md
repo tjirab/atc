@@ -26,6 +26,7 @@ flowchart TD
     Agents --> Cursor["cursor.py (Experimental)"]
     Agents --> Grok["grok.py (Experimental)"]
     Providers --> GH["github.py (gh CLI + git)"]
+    Providers --> AzDO["azdo.py (az CLI + git)"]
     Providers --> Local["local.py (.atc/tasks.json)"]
 ```
 
@@ -40,12 +41,13 @@ flowchart TD
 | `src/atc/web.py` | FastAPI app, REST endpoints, CSV/JSON/Markdown exports, SSE `/events` stream | ~580 LOC |
 | `src/atc/coordinator.py` | Scheduler loop, quota gating, phase runners (implement/review/fix), CI gating, follow-up chat, `EventBus` | ~3,200 LOC |
 | `src/atc/workflow.py` | Deterministic worktree provisioning, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,090 LOC |
+| `src/atc/sandbox.py` | Optional OS/container sandboxing (`seatbelt`, `bwrap`, `docker`, `podman`), env scrubbing, fail-closed backend resolution | ~500 LOC |
 | `src/atc/db.py` | SQLite WAL schema, idempotent column migrations, CRUD, waterfalls, analytics, optimization reports | ~2,390 LOC |
 | `src/atc/prompts.py` | Prompt builders for worker, review, fix, and follow-up turns; bundled skill loader | ~490 LOC |
 | `src/atc/progress.py` | Canonical 6-stage progress model (`triage → plan → implement → test → review → done`) | ~215 LOC |
 | `src/atc/escalation.py` | Error classification, highlight extraction, dashboard CTAs, bounded GitHub comments | ~465 LOC |
 | `src/atc/agents/` | `AgentProvider` protocol, `entry_points` registry, `agy`, `claude`, `codex`, `cursor`, `grok` wrappers | ~1,600 LOC |
-| `src/atc/providers/` | `TaskProvider` protocol, `entry_points` registry, `github`, `local` implementations | ~950 LOC |
+| `src/atc/providers/` | `TaskProvider` protocol, `entry_points` registry, `github`, `azdo`, `local` implementations | ~1,650 LOC |
 | `src/atc/schemas/` | JSON schemas (`worker.schema.json`, `review.schema.json`) constraining structured agent outputs | ~85 LOC |
 | `src/atc/skills/` | Bundled `process-task` and `review` `SKILL.md` workflows | ~230 LOC |
 | `src/atc/templates/` | Server-rendered Jinja2 + vanilla JS dashboard with theme switcher | 5 templates |
