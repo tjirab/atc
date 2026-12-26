@@ -21,6 +21,7 @@ from atc.agents.base import (
     subprocess_session_kwargs,
     terminate_process_group,
 )
+from atc.sandbox import SandboxError, wrap_command
 
 QUOTA_ERROR_RE = re.compile(
     r"quota|rate.?limit|429|resource_exhausted|exhausted|limit reached",
@@ -226,13 +227,38 @@ class AgyAgentProvider:
         if request.skip_permissions:
             cmd.append("--dangerously-skip-permissions")
 
+        try:
+            wrapped = wrap_command(
+                cmd,
+                workdir=request.workdir,
+                sandbox=request.sandbox,
+                purpose="agent",
+                extra_ro_paths=[request.schema_path] if request.schema_path is not None else None,
+            )
+        except SandboxError as exc:
+            return AgentTurnResult(
+                status="ERROR",
+                conversation_id=request.resume_conv_id,
+                structured_output=None,
+                response_text="",
+                usage=TokenUsage(),
+                duration_seconds=0.0,
+                num_turns=0,
+                error=str(exc),
+                is_quota_error=False,
+                return_code=1,
+                stderr=str(exc),
+            )
+
+        env_kwargs: dict[str, Any] = {"env": wrapped.env} if wrapped.env is not None else {}
         mono_start = asyncio.get_running_loop().time()
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(request.workdir),
+            *wrapped.args,
+            cwd=str(wrapped.cwd),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=10 * 1024 * 1024,
+            **env_kwargs,
             **subprocess_session_kwargs(),
         )
 

@@ -45,6 +45,10 @@ def test_schema_and_settings_roundtrip(tmp_path: Path) -> None:
     assert settings["ci_timeout_sec"] == "600"
     assert settings["ci_poll_interval_sec"] == "15"
     assert settings["fix_resume_max_age_sec"] == "300"
+    assert settings["sandbox_mode"] == "off"
+    assert settings["sandbox_network"] == "agents-only"
+    assert settings["sandbox_image"] == "python:3.12-slim"
+    assert settings["sandbox_env_allowlist"] == ""
 
     db.set_setting("runner_enabled", "true")
     updated = db.update_settings(

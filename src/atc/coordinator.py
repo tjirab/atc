@@ -41,6 +41,11 @@ from atc.providers import (
     TaskProviderRegistry,
     WorkItem,
 )
+from atc.sandbox import (
+    SandboxConfig,
+    detect_sandbox_backends,
+    resolve_sandbox_config,
+)
 from atc.turn_diagnostics import (
     TERMINAL_STEP_STATES,
     TurnStepTracker,
@@ -406,6 +411,10 @@ class Coordinator:
         if lowered.startswith("gemini"):
             return "Gemini Models"
         return settings.get("quota_group") or "Gemini Models"
+
+    def resolve_sandbox(self, repo: dict[str, Any]) -> SandboxConfig:
+        """Resolve effective sandbox settings for `repo` (per-repo overrides global)."""
+        return resolve_sandbox_config(self.db.get_settings(), repo)
 
     # --- Lifecycle ---
 
@@ -800,7 +809,12 @@ class Coordinator:
         )
 
         prompt = build_followup_prompt(task, message, workdir=workdir)
-        add_dirs = [repo_path] if (workdir != repo_path and is_git_repo(repo_path)) else []
+        sandbox = self.resolve_sandbox(repo)
+        add_dirs = (
+            [repo_path]
+            if (workdir != repo_path and is_git_repo(repo_path) and not sandbox.enabled)
+            else []
+        )
         req = AgentTurnRequest(
             workdir=workdir,
             prompt=prompt,
@@ -812,6 +826,7 @@ class Coordinator:
             resume_conv_id=resume_conv_id,
             skip_permissions=skip_perms,
             add_dirs=add_dirs,
+            sandbox=sandbox,
         )
 
         try:
@@ -1309,6 +1324,7 @@ class Coordinator:
             "events": self.bus.history(),
             "available_agents": agents_meta,
             "available_task_providers": self.task_providers.list_providers(),
+            "available_sandboxes": detect_sandbox_backends(),
         }
 
     # --- Background Coordinator Loop ---
@@ -1615,6 +1631,7 @@ class Coordinator:
         worker_cmd = settings.get("worker_command", "")
         auto_worktree = settings.get("auto_worktree", "true") == "true"
         repo_is_git = is_git_repo(repo_path)
+        sandbox = self.resolve_sandbox(repo)
 
         work_item: WorkItem | None = None
         with contextlib.suppress(TaskProviderError):
@@ -1638,7 +1655,8 @@ class Coordinator:
                 issue_num, issue_title, issue_labels
             )
             try:
-                wt_setup = await provision_worktree(repo_path, branch_name)
+                sb_kwargs = {"sandbox": sandbox} if sandbox.enabled else {}
+                wt_setup = await provision_worktree(repo_path, branch_name, **sb_kwargs)
             except (RuntimeError, OSError) as exc:
                 await self._escalate_needs_human(
                     task,
@@ -1659,7 +1677,7 @@ class Coordinator:
                 task_id=task_id,
             )
             turn_workdir = wt_setup.worktree_dir
-            turn_add_dirs = [repo_path]
+            turn_add_dirs = [] if sandbox.enabled else [repo_path]
             default_branch = wt_setup.default_branch
             prompt = build_worker_prompt(
                 issue_num,
@@ -1748,12 +1766,14 @@ class Coordinator:
             )
             self.db.update_task(task_id, stage="test")
             self._broadcast_state()
+            sb_kwargs = {"sandbox": sandbox} if sandbox.enabled else {}
             cp_res = await commit_and_push_worktree(
                 wt_path,
                 branch=branch,
                 default_branch=default_branch,
                 commit_message=commit_msg,
                 push=True,
+                **sb_kwargs,
             )
             if cp_res.error:
                 round_num = int(task.get("round") or 1)
@@ -1908,7 +1928,9 @@ class Coordinator:
         task_id = int(task["id"])
         self.db.update_task(task_id, stage="test")
         self._broadcast_state()
-        check_res = await run_repo_checks(wt_path)
+        sandbox = self.resolve_sandbox(repo)
+        sb_kwargs = {"sandbox": sandbox} if sandbox.enabled else {}
+        check_res = await run_repo_checks(wt_path, **sb_kwargs)
         if check_res is not None and commit_sha:
             self._last_check_results[task_id] = (commit_sha, check_res)
 
@@ -2065,7 +2087,9 @@ class Coordinator:
             else:
                 self.db.update_task(task_id, stage="test")
                 self._broadcast_state()
-                check_res = await run_repo_checks(worktree_path)
+                sandbox = self.resolve_sandbox(repo)
+                sb_kwargs = {"sandbox": sandbox} if sandbox.enabled else {}
+                check_res = await run_repo_checks(worktree_path, **sb_kwargs)
                 if check_res is not None and head_sha:
                     self._last_check_results[task_id] = (head_sha, check_res)
         if check_res is not None and not check_res.passed:
@@ -2207,7 +2231,9 @@ class Coordinator:
             schema_path=self.review_schema_path,
             is_review=True,
             resume_conv_id="",
-            add_dirs=[repo_path] if repo_is_git else [],
+            add_dirs=(
+                [repo_path] if (repo_is_git and not self.resolve_sandbox(repo).enabled) else []
+            ),
         )
         if result is None:
             return True
@@ -2708,7 +2734,9 @@ class Coordinator:
             schema_path=self.worker_schema_path,
             is_review=False,
             resume_conv_id=fix_resume_conv_id,
-            add_dirs=[repo_path] if repo_is_git else [],
+            add_dirs=(
+                [repo_path] if (repo_is_git and not self.resolve_sandbox(repo).enabled) else []
+            ),
         )
         if result is None:
             return False
@@ -2764,12 +2792,15 @@ class Coordinator:
             )
             self.db.update_task(task_id, stage="test")
             self._broadcast_state()
+            sandbox = self.resolve_sandbox(repo)
+            sb_kwargs = {"sandbox": sandbox} if sandbox.enabled else {}
             cp_res = await commit_and_push_worktree(
                 worktree_path,
                 branch=branch,
                 default_branch=default_branch,
                 commit_message=commit_msg,
                 push=True,
+                **sb_kwargs,
             )
             if cp_res.error:
                 if is_recoverable_commit_push_error(cp_res) and (round_num + 1) < max_rounds:
@@ -3064,6 +3095,7 @@ class Coordinator:
             )
 
             turn_resume_id = current_resume
+            sandbox = self.resolve_sandbox(repo)
             req = AgentTurnRequest(
                 workdir=workdir,
                 prompt=prompt,
@@ -3074,7 +3106,8 @@ class Coordinator:
                 effort=effort,
                 resume_conv_id=turn_resume_id,
                 skip_permissions=skip_perms,
-                add_dirs=list(add_dirs or []),
+                add_dirs=[] if sandbox.enabled else list(add_dirs or []),
+                sandbox=sandbox,
             )
 
             try:

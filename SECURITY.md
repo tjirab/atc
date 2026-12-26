@@ -30,11 +30,16 @@
 - Protected-branch guards refuse automated commits, pushes, or base merges onto `main`, `master`, or the repository default branch.
 - Workspace glob scans in `_detect_uv_sync_cmd` reject absolute paths, `..` traversal, and symlink escapes outside the worktree root.
 
+### Optional Per-Worktree Sandboxing (`src/atc/sandbox.py`)
+`atc` supports opt-in OS- and container-level isolation per task worktree (`sandbox_mode`: `off` [default], `auto`, `seatbelt`, `bwrap`, `docker`, `podman`), configurable globally or overridden per repository:
+- **Minimal mounts**: Exposes only the isolated task worktree (read-write), linked git common metadata (`ro` by default; `rw` only during `git commit` hooks), and read-only schema files. Blocks `$HOME`, sibling worktrees under `agent-worktrees`, and sensitive host paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.azure`, `~/.config/gcloud`, `~/.config/gh`, `~/.docker`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`), including symlinks targeting them.
+- **Scrubbed environment**: Builds a strict allowlist environment (`PATH`, locale, git identity, temp dirs redirected to `/tmp`, plus opt-in `sandbox_env_allowlist`), dropping ambient cloud/SSH/token variables and foreign `VIRTUAL_ENV`.
+- **Network policy (`sandbox_network`)**: `agents-only` (default; outbound network allowed for agent turns, disabled for workflow dep/check/commit commands), `none` (offline for both), or `host` (full egress).
+- **Fail-closed semantics**: If the requested sandbox runtime is unavailable (or a mount path is unsafe), `atc` refuses to run unsandboxed and escalates with actionable diagnostics (`sandbox_unavailable`).
+- **Host boundary caveat**: `git push` runs on the host outside the sandbox to retain remote Git authentication; only `bootstrap_worktree_deps`, `run_repo_checks`, `git commit` hooks, and agent turns execute inside the sandbox.
+
 ### Planned Isolation Milestone
-Before enabling **parallel unattended execution** or operating on **untrusted repositories**, introduce optional **container or OS-level sandboxing** (e.g., Docker/Podman or OS sandbox) that:
-- Mounts only the isolated task worktree (and minimal git metadata).
-- Runs with scrubbed environment variables (no ambient cloud/SSH credentials).
-- Applies restricted network egress rules.
+Further hardening for **parallel unattended execution** or **untrusted repositories** (e.g., daemon-side container network proxy policies and automated image pinning/verification).
 
 ---
 
