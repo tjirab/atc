@@ -39,6 +39,7 @@ flowchart TD
 | `src/atc/web.py` | FastAPI app, REST endpoints, CSV/JSON/Markdown exports, SSE `/events` stream | ~580 LOC |
 | `src/atc/coordinator.py` | Scheduler loop, quota gating, phase runners (implement/review/fix), CI gating, follow-up chat, `EventBus` | ~3,200 LOC |
 | `src/atc/workflow.py` | Deterministic worktree provisioning, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,090 LOC |
+| `src/atc/sandbox.py` | Optional OS/container sandboxing (`seatbelt`, `bwrap`, `docker`, `podman`), env scrubbing, fail-closed backend resolution | ~500 LOC |
 | `src/atc/db.py` | SQLite WAL schema, idempotent column migrations, CRUD, waterfalls, analytics, optimization reports | ~2,390 LOC |
 | `src/atc/prompts.py` | Prompt builders for worker, review, fix, and follow-up turns; bundled skill loader | ~490 LOC |
 | `src/atc/progress.py` | Canonical 6-stage progress model (`triage → plan → implement → test → review → done`) | ~215 LOC |

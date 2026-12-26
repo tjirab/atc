@@ -74,4 +74,4 @@
 4. **Agent Provider Expansion** — Bring `claude` and `codex` to full parity (graduating them from experimental), and add **Cursor** and **Grok** agent providers.
 5. **Task Provider Expansion** — Add **Jira** task provider (**Azure DevOps (`azdo`)** shipped).
 6. **GUI & Analytics Evolution** — Deeper task-composition profiling, cross-run trend comparisons, bottleneck insights, and richer dashboard ergonomics.
-7. **Sandboxed Execution & Federated Local Teams** — Optional container/OS-level sandboxing per worktree (a milestone prior to parallel or untrusted unattended runs) and version-controlled per-repository configuration (`.atc.toml`).
+7. **Sandboxed Execution & Federated Local Teams** — Optional container/OS-level sandboxing per worktree (`src/atc/sandbox.py`: `seatbelt`, `bwrap`, `docker`, `podman` shipped as opt-in) and version-controlled per-repository configuration (`.atc.toml`).

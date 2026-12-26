@@ -548,3 +548,94 @@ async def test_agy_preserves_stderr_and_denied_actions(
     assert res_empty.status == "ERROR"
     assert res_empty.stderr == "fatal stderr"
     assert res_empty.error == "fatal stderr"
+
+
+async def test_agents_wrap_and_fail_closed_with_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All agent providers wrap commands when sandboxed and fail closed when unavailable."""
+    import shutil
+
+    from atc.sandbox import SandboxConfig
+
+    workdir = tmp_path / "wt"
+    workdir.mkdir()
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text('{"type":"object"}', encoding="utf-8")
+
+    # 1) Unavailable sandbox fails closed without invoking subprocess
+    orig_exec = asyncio.create_subprocess_exec
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    unavailable_cfg = SandboxConfig(mode="docker")
+    called = False
+
+    async def fail_exec(*args: str, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("should not invoke subprocess when sandbox is unavailable")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_exec)
+    for agent in (AgyAgentProvider(), ClaudeCodeAgentProvider(), CodexAgentProvider()):
+        res = await agent.run_turn(
+            AgentTurnRequest(
+                workdir=workdir,
+                prompt="hi",
+                schema_path=schema_file,
+                timeout="1m",
+                sandbox=unavailable_cfg,
+            )
+        )
+        assert res.status == "ERROR"
+        assert "unavailable" in res.error
+        assert called is False
+
+    # 2) Available docker sandbox wraps command and mounts schema read-only
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None
+    )
+    docker_cfg = SandboxConfig(mode="docker", network="agents-only", image="python:3.12-slim")
+
+    fake_agy = tmp_path / "agy_ok.py"
+    fake_agy.write_text(
+        "import json\n"
+        'print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"{}"}}))\n',
+        encoding="utf-8",
+    )
+    fake_claude = tmp_path / "claude_ok.py"
+    fake_claude.write_text(
+        "import json\n"
+        'print(json.dumps({"session_id":"c1","is_error":False,"result":"ok"}))\n',
+        encoding="utf-8",
+    )
+    fake_codex = tmp_path / "codex_ok.py"
+    fake_codex.write_text(
+        "import json\n"
+        'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))\n',
+        encoding="utf-8",
+    )
+
+    captured: list[tuple[str, ...]] = []
+
+    async def wrapped_exec(*args: str, **kwargs):
+        captured.append(args)
+        assert args[0] == "docker"
+        assert f"{schema_file.resolve()}:{schema_file.resolve()}:ro" in args
+        idx = args.index("python:3.12-slim")
+        inner = args[idx + 1]
+        script = fake_agy if inner == "agy" else fake_claude if inner == "claude" else fake_codex
+        return await orig_exec(sys.executable, str(script), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", wrapped_exec)
+    for agent in (AgyAgentProvider(), ClaudeCodeAgentProvider(), CodexAgentProvider()):
+        res = await agent.run_turn(
+            AgentTurnRequest(
+                workdir=workdir,
+                prompt="hi",
+                schema_path=schema_file,
+                timeout="1m",
+                sandbox=docker_cfg,
+            )
+        )
+        assert res.status == "SUCCESS"
+    assert len(captured) == 3
+

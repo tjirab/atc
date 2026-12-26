@@ -1192,3 +1192,87 @@ async def test_git_diff_between_and_list_changed_files(tmp_path: Path) -> None:
     assert await list_changed_files(local_only, "trunk") == ["added.txt"]
 
 
+async def test_workflow_sandbox_wrapping_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """bootstrap_worktree_deps, run_repo_checks, and commit_and_push_worktree honor sandbox."""
+    from atc.sandbox import SandboxConfig, SandboxUnavailableError
+
+    repo, _remote = _init_repo_with_remote(tmp_path / "sb-repo")
+    (repo / "Makefile").write_text("check:\n\t@echo ok\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "chore: add makefile and pyproject")
+    _git(repo, "checkout", "-b", "feat/54-sb")
+    (repo / "new.txt").write_text("hello\n", encoding="utf-8")
+
+    # 1) Unavailable sandbox fails closed everywhere
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None)
+    unavail = SandboxConfig(mode="docker")
+
+    with pytest.raises(SandboxUnavailableError):
+        await bootstrap_worktree_deps(repo, sandbox=unavail)
+
+    check_res = await run_repo_checks(repo, sandbox=unavail)
+    assert check_res is not None
+    assert check_res.passed is False
+    assert "unavailable" in check_res.output
+
+    cp_res = await commit_and_push_worktree(
+        repo,
+        branch="feat/54-sb",
+        default_branch="main",
+        commit_message="feat: test",
+        push=False,
+        sandbox=unavail,
+    )
+    assert cp_res.committed is False
+    assert cp_res.error_stage == "sandbox"
+    assert "unavailable" in cp_res.error
+    assert is_recoverable_commit_push_error(cp_res) is False
+
+    # 2) Available sandbox wraps _run_cmd calls (with git_dir_writable=True on git commit)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: f"/usr/bin/{name}" if name in {"docker", "uv"} else None
+    )
+    docker_cfg = SandboxConfig(mode="docker", network="agents-only", image="python:3.12-slim")
+    seen_calls: list[tuple[tuple[str, ...], str | None]] = []
+    orig_exec = asyncio.create_subprocess_exec
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"ok\n", b""
+
+    async def fake_exec(*args: str, **kwargs):
+        if args[0] == "docker":
+            seen_calls.append((args, kwargs.get("env")))
+            return _FakeProc()
+        return await orig_exec(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    ok_dep, cmd_dep, _ = await bootstrap_worktree_deps(repo, sandbox=docker_cfg)
+    assert ok_dep is True and cmd_dep == "uv sync"
+    assert seen_calls[-1][0][0] == "docker"
+    assert "--network" in seen_calls[-1][0]
+
+    ok_chk = await run_repo_checks(repo, sandbox=docker_cfg)
+    assert ok_chk is not None and ok_chk.passed is True
+    assert seen_calls[-1][0][0] == "docker"
+
+    cp_ok = await commit_and_push_worktree(
+        repo,
+        branch="feat/54-sb",
+        default_branch="main",
+        commit_message="feat: wrapped commit",
+        push=False,
+        sandbox=docker_cfg,
+    )
+    assert cp_ok.committed is True
+    assert seen_calls[-1][0][0] == "docker"
+    assert "commit" in seen_calls[-1][0]
+
+
+

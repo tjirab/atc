@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from atc.agents.base import subprocess_session_kwargs, terminate_process_group
+from atc.sandbox import SandboxConfig, SandboxError, wrap_command
 
 _FIX_LABELS = frozenset({"bug", "fix", "bugfix", "defect"})
 _CHORE_LABELS = frozenset({"chore", "docs", "documentation", "maintenance", "ci", "dependencies"})
@@ -141,12 +142,31 @@ async def _run_cmd(
     *,
     cwd: Path,
     timeout_seconds: float = 120.0,
+    sandbox: SandboxConfig | None = None,
+    git_dir_writable: bool = False,
 ) -> tuple[int, str]:
     """Execute a subprocess without a shell, returning `(returncode, combined_output)`."""
+    base_env = _build_subprocess_env(cwd)
+    if sandbox is not None and sandbox.enabled:
+        wrapped = wrap_command(
+            args,
+            workdir=cwd,
+            sandbox=sandbox,
+            purpose="workflow",
+            git_dir_writable=git_dir_writable,
+            base_env=base_env,
+        )
+        exec_args = wrapped.args
+        exec_cwd = wrapped.cwd
+        exec_env = wrapped.env
+    else:
+        exec_args = args
+        exec_cwd = cwd
+        exec_env = base_env
     proc = await asyncio.create_subprocess_exec(
-        *args,
-        cwd=str(cwd),
-        env=_build_subprocess_env(cwd),
+        *exec_args,
+        cwd=str(exec_cwd),
+        env=exec_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         **subprocess_session_kwargs(),
@@ -618,6 +638,7 @@ async def bootstrap_worktree_deps(
     worktree_path: Path,
     *,
     timeout_seconds: float = 180.0,
+    sandbox: SandboxConfig | None = None,
 ) -> tuple[bool, str, str]:
     """Install/sync project dependencies inside `worktree_path` for detected toolchains."""
     cmd: list[str] | None = None
@@ -637,7 +658,13 @@ async def bootstrap_worktree_deps(
     if not cmd:
         return True, "", ""
 
-    rc, out = await _run_cmd(cmd, cwd=worktree_path, timeout_seconds=timeout_seconds)
+    run_kwargs = {"sandbox": sandbox} if (sandbox is not None and sandbox.enabled) else {}
+    rc, out = await _run_cmd(
+        cmd,
+        cwd=worktree_path,
+        timeout_seconds=timeout_seconds,
+        **run_kwargs,
+    )
     return rc == 0, " ".join(cmd), _tail(out)
 
 
@@ -647,6 +674,7 @@ async def provision_worktree(
     *,
     base_dir: Path | None = None,
     sync_deps: bool = True,
+    sandbox: SandboxConfig | None = None,
 ) -> WorktreeSetup:
     """Provision (or reuse) an isolated git worktree off `origin/<default_branch>`."""
     default_branch = await detect_default_branch(repo_path)
@@ -690,7 +718,7 @@ async def provision_worktree(
     sync_cmd = ""
     sync_out = ""
     if sync_deps:
-        synced, sync_cmd, sync_out = await bootstrap_worktree_deps(wt_dir)
+        synced, sync_cmd, sync_out = await bootstrap_worktree_deps(wt_dir, sandbox=sandbox)
 
     return WorktreeSetup(
         worktree_dir=wt_dir,
@@ -756,6 +784,7 @@ async def run_repo_checks(
     worktree_path: Path,
     *,
     timeout_seconds: float = 300.0,
+    sandbox: SandboxConfig | None = None,
 ) -> CheckResult | None:
     """Run detected repository checks sequentially and return bounded results."""
     commands = detect_check_commands(worktree_path)
@@ -765,10 +794,26 @@ async def run_repo_checks(
     t0 = asyncio.get_running_loop().time()
     rendered_cmds: list[str] = []
     outputs: list[str] = []
+    run_kwargs = {"sandbox": sandbox} if (sandbox is not None and sandbox.enabled) else {}
     for cmd in commands:
         cmd_str = " ".join(cmd)
         rendered_cmds.append(cmd_str)
-        rc, out = await _run_cmd(cmd, cwd=worktree_path, timeout_seconds=timeout_seconds)
+        try:
+            rc, out = await _run_cmd(
+                cmd,
+                cwd=worktree_path,
+                timeout_seconds=timeout_seconds,
+                **run_kwargs,
+            )
+        except SandboxError as exc:
+            elapsed = round(max(0.0, asyncio.get_running_loop().time() - t0), 2)
+            return CheckResult(
+                passed=False,
+                commands=rendered_cmds,
+                output=f"$ {cmd_str}\n{exc}",
+                duration_seconds=elapsed,
+                failed_command=cmd_str,
+            )
         outputs.append(f"$ {cmd_str}\n{_tail(out)}")
         if rc != 0:
             elapsed = round(max(0.0, asyncio.get_running_loop().time() - t0), 2)
@@ -796,6 +841,7 @@ async def commit_and_push_worktree(
     default_branch: str,
     commit_message: str,
     push: bool = True,
+    sandbox: SandboxConfig | None = None,
 ) -> CommitPushResult:
     """Stage/commit dirty worktree changes and push the feature branch to `origin`."""
     protected = {default_branch, "main", "master"}
@@ -855,11 +901,27 @@ async def commit_and_push_worktree(
                     error=f"git add failed: {_tail(add_out)}",
                     error_stage="git_add",
                 )
-        rc_ci, ci_out = await _run_cmd(
-            ["git", "-C", str(worktree_path), "commit", "-m", commit_message],
-            cwd=worktree_path,
-            timeout_seconds=30.0,
+        commit_kwargs = (
+            {"sandbox": sandbox, "git_dir_writable": True}
+            if (sandbox is not None and sandbox.enabled)
+            else {}
         )
+        try:
+            rc_ci, ci_out = await _run_cmd(
+                ["git", "-C", str(worktree_path), "commit", "-m", commit_message],
+                cwd=worktree_path,
+                timeout_seconds=30.0,
+                **commit_kwargs,
+            )
+        except SandboxError as exc:
+            return CommitPushResult(
+                committed=False,
+                commit_sha="",
+                pushed=False,
+                has_changes_ahead=False,
+                error=f"git commit failed: {exc}",
+                error_stage="sandbox",
+            )
         if rc_ci != 0:
             return CommitPushResult(
                 committed=False,

@@ -162,6 +162,33 @@
         <div class="muted" style="font-size:12px;">CI Poll Interval (sec)</div>
         <input name="ci_poll_interval_sec" type="number" min="1" style="width:100%" />
       </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Sandbox Mode</div>
+        <select name="sandbox_mode" style="width:100%">
+          <option value="off">off</option>
+          <option value="auto">auto</option>
+          <option value="seatbelt">seatbelt</option>
+          <option value="bwrap">bwrap</option>
+          <option value="docker">docker</option>
+          <option value="podman">podman</option>
+        </select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Sandbox Network</div>
+        <select name="sandbox_network" style="width:100%">
+          <option value="agents-only">agents-only</option>
+          <option value="none">none</option>
+          <option value="host">host</option>
+        </select>
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Sandbox Image</div>
+        <input name="sandbox_image" placeholder="python:3.12-slim" style="width:100%" />
+      </label>
+      <label>
+        <div class="muted" style="font-size:12px;">Sandbox Env Allowlist</div>
+        <input name="sandbox_env_allowlist" placeholder="COMMA_SEPARATED_VARS" style="width:100%" />
+      </label>
     </div>
     <div style="margin-top:12px; display:flex; justify-content:flex-end; gap:8px;">
       <button type="button" onclick="toggleSettings()">Close</button>
@@ -523,6 +550,9 @@
       worker_effort: form.elements.namedItem('worker_effort').value.trim(),
       review_effort: form.elements.namedItem('review_effort').value.trim(),
       quota_group: form.elements.namedItem('quota_group').value,
+      sandbox_mode: form.elements.namedItem('sandbox_mode').value,
+      sandbox_network: form.elements.namedItem('sandbox_network').value,
+      sandbox_image: form.elements.namedItem('sandbox_image').value.trim(),
       queue_label: form.elements.namedItem('queue_label').value.trim() || 'auto-ready',
       max_rounds: Number(form.elements.namedItem('max_rounds').value || 3),
       max_open_prs: Number(form.elements.namedItem('max_open_prs').value || 5),
@@ -813,6 +843,7 @@
       const agentTag = rp && rp !== ap ? `${ap} / rev:${rp}` : ap;
       const modelTag = r.worker_model ? `model:${r.worker_model}` : '';
       const qgTag = r.quota_group ? `quota:${r.quota_group}` : '';
+      const sbTag = r.sandbox_mode ? `sandbox:${r.sandbox_mode}` : '';
       const isEditing = EDITING_REPOS.has(rid);
 
       const tpBadges = tps.map(p => `<span class="badge badge-provider">${escHtml(p)}</span>`).join(' ');
@@ -879,6 +910,31 @@
               <div class="muted" style="font-size:11px;">Max Open PRs</div>
               <input name="max_open_prs" type="number" min="0" value="${Number(r.max_open_prs ?? 5)}" style="width:100%" />
             </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Sandbox Mode (override)</div>
+              <select name="sandbox_mode" style="width:100%">
+                <option value="" ${!r.sandbox_mode ? 'selected' : ''}>global default</option>
+                <option value="off" ${r.sandbox_mode === 'off' ? 'selected' : ''}>off</option>
+                <option value="auto" ${r.sandbox_mode === 'auto' ? 'selected' : ''}>auto</option>
+                <option value="seatbelt" ${r.sandbox_mode === 'seatbelt' ? 'selected' : ''}>seatbelt</option>
+                <option value="bwrap" ${r.sandbox_mode === 'bwrap' ? 'selected' : ''}>bwrap</option>
+                <option value="docker" ${r.sandbox_mode === 'docker' ? 'selected' : ''}>docker</option>
+                <option value="podman" ${r.sandbox_mode === 'podman' ? 'selected' : ''}>podman</option>
+              </select>
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Sandbox Network (override)</div>
+              <select name="sandbox_network" style="width:100%">
+                <option value="" ${!r.sandbox_network ? 'selected' : ''}>global default</option>
+                <option value="agents-only" ${r.sandbox_network === 'agents-only' ? 'selected' : ''}>agents-only</option>
+                <option value="none" ${r.sandbox_network === 'none' ? 'selected' : ''}>none</option>
+                <option value="host" ${r.sandbox_network === 'host' ? 'selected' : ''}>host</option>
+              </select>
+            </label>
+            <label>
+              <div class="muted" style="font-size:11px;">Sandbox Image (override)</div>
+              <input name="sandbox_image" value="${escHtml(r.sandbox_image || '')}" placeholder="global default" style="width:100%" />
+            </label>
           </div>
           <div class="row-flex" style="justify-content:flex-end; margin-top:10px;">
             <button type="button" class="btn-sm" onclick="toggleEditRepo(${rid})">Cancel</button>
@@ -895,6 +951,7 @@
             <span class="badge badge-provider">${escHtml(agentTag)}</span>
             ${modelTag ? `<span class="badge badge-provider">${escHtml(modelTag)}</span>` : ''}
             ${qgTag ? `<span class="badge badge-provider">${escHtml(qgTag)}</span>` : ''}
+            ${sbTag ? `<span class="badge badge-provider">${escHtml(sbTag)}</span>` : ''}
             <span class="spacer"></span>
             <a class="btn btn-sm" href="/analytics?repo_id=${rid}">Analytics</a>
             <button class="btn-sm" onclick="toggleEditRepo(${rid})">${isEditing ? 'Close' : 'Edit'}</button>

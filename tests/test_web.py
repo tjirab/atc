@@ -668,3 +668,102 @@ def test_dashboard_ergonomics_xss_hardening_and_kpi_efficiency(tmp_path: Path) -
         assert kpis["rework_pct"] == 40.0
 
 
+def test_web_sandbox_settings_and_repo_validation(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # /api/state exposes available_sandboxes
+        state = client.get("/api/state").json()
+        assert {b["name"] for b in state["available_sandboxes"]} == {
+            "seatbelt",
+            "bwrap",
+            "docker",
+            "podman",
+        }
+
+        # Valid global sandbox settings
+        r_ok = client.post(
+            "/api/settings",
+            json={
+                "sandbox_mode": "docker",
+                "sandbox_network": "none",
+                "sandbox_image": "python:3.12-slim",
+                "sandbox_env_allowlist": "FOO, BAR, FOO",
+            },
+        )
+        assert r_ok.status_code == 200
+        s = r_ok.json()["settings"]
+        assert s["sandbox_mode"] == "docker"
+        assert s["sandbox_network"] == "none"
+        assert s["sandbox_image"] == "python:3.12-slim"
+        assert s["sandbox_env_allowlist"] == "FOO,BAR"
+
+        # Invalid global sandbox settings rejected
+        for bad_payload in (
+            {"sandbox_mode": "invalid"},
+            {"sandbox_network": "bridge"},
+            {"sandbox_image": "--privileged"},
+            {"sandbox_env_allowlist": "1BAD"},
+        ):
+            r_bad = client.post("/api/settings", json=bad_payload)
+            assert r_bad.status_code == 400
+
+        # Valid repo creation with sandbox overrides
+        r_repo = client.post(
+            "/api/repos",
+            json={
+                "path": str(repo_dir),
+                "task_provider": "github",
+                "agent_provider": "agy",
+                "sandbox_mode": "seatbelt",
+                "sandbox_network": "agents-only",
+                "sandbox_image": "alpine:3.20",
+            },
+        )
+        assert r_repo.status_code == 201
+        repo = r_repo.json()["repo"]
+        assert repo["sandbox_mode"] == "seatbelt"
+        assert repo["sandbox_network"] == "agents-only"
+        assert repo["sandbox_image"] == "alpine:3.20"
+
+        # Invalid repo patch rejected
+        r_bad_patch = client.patch(
+            f"/api/repos/{repo['id']}",
+            json={"sandbox_mode": "bogus"},
+        )
+        assert r_bad_patch.status_code == 400
+
+        # Valid repo patch updating sandbox overrides
+        r_patch = client.patch(
+            f"/api/repos/{repo['id']}",
+            json={
+                "sandbox_mode": "off",
+                "sandbox_network": "host",
+                "sandbox_image": "python:3.13-slim",
+            },
+        )
+        assert r_patch.status_code == 200
+        patched = r_patch.json()["repo"]
+        assert patched["sandbox_mode"] == "off"
+        assert patched["sandbox_network"] == "host"
+        assert patched["sandbox_image"] == "python:3.13-slim"
+
+        # Dashboard HTML contains sandbox controls and escaped badge
+        html = client.get("/").text
+        assert 'name="sandbox_mode"' in html
+        assert 'name="sandbox_network"' in html
+        assert 'name="sandbox_image"' in html
+        assert 'name="sandbox_env_allowlist"' in html
+        assert "escHtml(sbTag)" in html
+
+
+

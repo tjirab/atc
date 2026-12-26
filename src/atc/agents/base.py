@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from atc.sandbox import SandboxConfig
+
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -163,6 +165,7 @@ class AgentTurnRequest:
     resume_conv_id: str = ""
     skip_permissions: bool = False
     add_dirs: list[Path] = field(default_factory=list)
+    sandbox: SandboxConfig | None = None
 
 
 @dataclass(slots=True)
