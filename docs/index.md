@@ -6,8 +6,8 @@
 
 - **Agent Providers (`atc.agents`)**: Pluggable execution backends implementing `AgentProvider`:
   - `agy` (primary / battle-tested, with live model discovery & quota gating)
-  - `claude` *(experimental)* (best-effort CLI wrapper, no live quota API)
-  - `codex` *(experimental)* (best-effort CLI wrapper, no live quota API)
+  - `claude` (Claude Code CLI with NDJSON streaming, resume, `effort`, `add_dirs`, timeouts; no live quota API)
+  - `codex` (OpenAI Codex CLI with NDJSON streaming, resume, `effort`, `add_dirs`, timeouts; no live quota API)
 - **Task Providers (`atc.providers`)**: Pluggable issue/PR backends implementing `TaskProvider`:
   - `github` (GitHub Issues & PRs)
   - `local` (`.atc/tasks.json` local file queue)

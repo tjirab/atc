@@ -16,6 +16,7 @@ from atc.agents import (
     AgyAgentProvider,
     ClaudeCodeAgentProvider,
     CodexAgentProvider,
+    parse_timeout_seconds,
     seconds_until_reset,
 )
 from atc.agents.agy import (
@@ -110,13 +111,46 @@ def test_seconds_until_reset_and_helpers() -> None:
     assert is_quota_error_text("syntax error") is False
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("30m", 1800.0),
+        ("20m", 1200.0),
+        ("1h30m", 5400.0),
+        ("2m 30s", 150.0),
+        ("90s", 90.0),
+        ("0.5s", 0.5),
+        ("50ms", 0.05),
+        ("45", 45.0),
+        (30, 30.0),
+        (0.25, 0.25),
+        ("", None),
+        ("0s", None),
+        ("-5s", None),
+        ("bogus", None),
+        ("10x", None),
+        ("1m bogus", None),
+        ("bogus 1m", None),
+        (None, None),
+        (True, None),
+        (False, None),
+    ],
+)
+def test_parse_timeout_seconds(raw: str | float | int | None, expected: float | None) -> None:
+    actual = parse_timeout_seconds(raw)
+    if expected is None:
+        assert actual is None
+    else:
+        assert actual == pytest.approx(expected)
+
+
 def test_registries_builtin_and_custom() -> None:
     agents = AgentRegistry(load_entry_points=False)
     assert agents.get("agy").name == "agy"
     listed = agents.list_providers()
     assert [p["name"] for p in listed] == ["agy", "claude", "codex"]
     exp_map = {p["name"]: p["experimental"] for p in listed}
-    assert exp_map == {"agy": False, "claude": True, "codex": True}
+    assert exp_map == {"agy": False, "claude": False, "codex": False}
 
     providers = TaskProviderRegistry(load_entry_points=False)
     assert providers.get("github").name == "github"

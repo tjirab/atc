@@ -21,7 +21,7 @@ src/atc/
   progress.py      # 6-stage canonical progress tracker
   escalation.py    # Escalation classifier, CTAs, bounded GitHub comments
   prompts.py       # Worker/review/fix/followup prompt builders
-  agents/          # AgentProvider protocol, registry, agy (primary), claude/codex (experimental)
+  agents/          # AgentProvider protocol, registry, agy (primary), claude, codex
   providers/       # TaskProvider protocol, registry, github, local
   schemas/         # worker.schema.json, review.schema.json
   skills/          # Bundled process-task and review SKILL.md files

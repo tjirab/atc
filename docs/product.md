@@ -46,8 +46,8 @@
 | Provider | Status | Highlights |
 | :--- | :--- | :--- |
 | `agy` (Antigravity CLI) | **Primary** | Live `agy models` discovery, 5h/weekly quota gating, NDJSON step streaming, session resume, effort & mode controls |
-| `claude` (Claude Code CLI) | Experimental | Best-effort `claude -p` wrapper; no live quota API, step streaming, `effort`, `add_dirs`, or per-turn timeout enforcement |
-| `codex` (OpenAI Codex CLI) | Experimental | Best-effort `codex exec --json` wrapper; no live quota API, step streaming, `effort`, `add_dirs`, or per-turn timeout enforcement |
+| `claude` (Claude Code CLI) | Supported | `claude -p stream-json` NDJSON step streaming, session resume, `effort`, `add_dirs`, per-turn timeout enforcement, structured output (no live quota API) |
+| `codex` (OpenAI Codex CLI) | Supported | `codex exec --json` NDJSON step streaming, session resume, `effort`, `add_dirs`, per-turn timeout enforcement, structured output (no live quota API) |
 
 ### Task Providers (`atc.task_providers`)
 
@@ -70,7 +70,7 @@
 1. **Security Hardening** — Fix stored XSS in `src/atc/templates/index.html`, add localhost `Host`/`Origin` validation against DNS rebinding and cross-tab CSRF, gate non-loopback `--host` binding behind explicit auth, redact secrets from outbound escalation comments, enforce `0600` DB file permissions, and scrub sensitive ambient cloud env vars in child processes (see [SECURITY.md](../SECURITY.md)).
 2. **Core Modular Refactoring** — Decompose `src/atc/coordinator.py` (~3.2k LOC) and `src/atc/db.py` (~2.4k LOC) into cohesive submodules, and formalize duck-typed `TaskProvider` methods onto the base protocol (see [architecture.md](architecture.md)).
 3. **Parallel Multi-Repo / Multi-Task Execution & Worktree Lifecycle** — Move beyond a single active task to concurrent isolated workers across repositories, paired with automated post-merge and stale worktree cleanup.
-4. **Agent Provider Expansion** — Bring `claude` and `codex` to full parity (graduating them from experimental), and add **Cursor** and **Grok** agent providers.
+4. **Agent Provider Expansion** — Add **Cursor** and **Grok** agent providers (with `claude` and `codex` graduated to parity).
 5. **Task Provider Expansion** — Add **Azure DevOps (`azdo`)** and **Jira** task providers.
 6. **GUI & Analytics Evolution** — Deeper task-composition profiling, cross-run trend comparisons, bottleneck insights, and richer dashboard ergonomics.
 7. **Sandboxed Execution & Federated Local Teams** — Optional container/OS-level sandboxing per worktree (a milestone prior to parallel or untrusted unattended runs) and version-controlled per-repository configuration (`.atc.toml`).

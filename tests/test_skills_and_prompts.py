@@ -355,7 +355,7 @@ def test_auto_git_and_prefetched_prompts(tmp_path: Path) -> None:
     assert "Explain why test (3.13) failed in CI." in followup_prompt
 
 
-def test_cli_list_providers_marks_claude_and_codex_experimental(
+def test_cli_list_providers_lists_graduated_builtin_agents(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     rc = main(["list-providers"])
@@ -367,8 +367,8 @@ def test_cli_list_providers_marks_claude_and_codex_experimental(
         if line.strip().startswith("-")
     }
     assert "agy" in lines and "experimental" not in lines["agy"]
-    assert "claude" in lines and "experimental" in lines["claude"]
-    assert "codex" in lines and "experimental" in lines["codex"]
+    assert "claude" in lines and "experimental" not in lines["claude"]
+    assert "codex" in lines and "experimental" not in lines["codex"]
 
 
 def test_cli_install_skills_respects_existing_and_force(

@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from atc.agents.base import (
+    QUOTA_ERROR_RE,
     AgentTurnRequest,
     AgentTurnResult,
     EventCallback,
@@ -18,14 +19,13 @@ from atc.agents.base import (
     QuotaGroup,
     QuotaReport,
     TokenUsage,
+    extract_structured_output,
+    is_quota_error_text,
+    parse_stream_event,
     subprocess_session_kwargs,
     terminate_process_group,
 )
 
-QUOTA_ERROR_RE = re.compile(
-    r"quota|rate.?limit|429|resource_exhausted|exhausted|limit reached",
-    re.IGNORECASE,
-)
 MODEL_LINE_RE = re.compile(r"^([a-z0-9][a-z0-9._-]+)(?:\t|\s{2,})(.+)$")
 
 
@@ -84,37 +84,16 @@ def parse_usage_json(raw: str, selected_group: str) -> QuotaReport:
     return report
 
 
-def parse_stream_event(line: str) -> dict[str, Any] | None:
-    """Parse a single NDJSON line from `agy --output-format stream-json`."""
-    stripped = line.strip()
-    if not stripped or not stripped.startswith("{"):
-        return None
-    try:
-        parsed = json.loads(stripped)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def extract_structured_output(result_obj: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract structured JSON from `structured_output` or fallback `response` string."""
-    so = result_obj.get("structured_output")
-    if isinstance(so, dict):
-        return so
-    resp = result_obj.get("response")
-    if isinstance(resp, str) and resp.strip():
-        try:
-            parsed = json.loads(resp)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            return None
-    return None
-
-
-def is_quota_error_text(text: str) -> bool:
-    """Return True if an error message or stderr indicates rate/quota exhaustion."""
-    return bool(text and QUOTA_ERROR_RE.search(text))
+__all__ = [
+    "AgyAgentProvider",
+    "MODEL_LINE_RE",
+    "QUOTA_ERROR_RE",
+    "extract_structured_output",
+    "is_quota_error_text",
+    "parse_models_output",
+    "parse_stream_event",
+    "parse_usage_json",
+]
 
 
 def _format_denied_actions(denied: Any) -> str:

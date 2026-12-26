@@ -21,8 +21,8 @@ flowchart TD
     Coord --> Agents["agents/ (AgentRegistry)"]
     Coord --> Providers["providers/ (TaskProviderRegistry)"]
     Agents --> Agy["agy.py (Primary)"]
-    Agents --> Claude["claude.py (Experimental)"]
-    Agents --> Codex["codex.py (Experimental)"]
+    Agents --> Claude["claude.py"]
+    Agents --> Codex["codex.py"]
     Providers --> GH["github.py (gh CLI + git)"]
     Providers --> Local["local.py (.atc/tasks.json)"]
 ```
@@ -142,7 +142,7 @@ Defined by `AgentProvider` in `src/atc/agents/base.py`:
 - `async fetch_quota(quota_group: str) -> QuotaReport | None`
 - `async run_turn(request: AgentTurnRequest, on_event: EventCallback | None = None) -> AgentTurnResult`
 
-*Current parity gap*: `claude` and `codex` wrappers are marked `experimental = True` and do not yet implement `add_dirs`, `effort`, per-turn timeout enforcement, live quota APIs, or granular `step_update` streaming.
+*Provider capabilities*: All three built-in providers (`agy`, `claude`, `codex`) support `add_dirs`, `effort`, session resume, per-turn timeout enforcement, wall-clock duration fallback, structured output, token usage, and `step_update` event streaming; live quota APIs remain `agy`-specific.
 
 ### Task Providers (`atc.task_providers`)
 Defined by `TaskProvider` in `src/atc/providers/base.py`:
