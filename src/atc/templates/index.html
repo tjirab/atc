@@ -607,8 +607,8 @@
       const activeTag = grp.name === q.selected_group ? ' <span class="badge badge-idle">active</span>' : '';
       const f = grp.five_h || {};
       const w = grp.weekly || {};
-      const fp = Number(f.remaining_pct ?? 0);
-      const wp = Number(w.remaining_pct ?? 0);
+      const fp = Math.max(0, Math.min(100, Number(f.remaining_pct ?? 0) || 0));
+      const wp = Math.max(0, Math.min(100, Number(w.remaining_pct ?? 0) || 0));
       html += `
         <div style="margin-bottom:12px;">
           <div class="row-flex" style="font-size:13px; font-weight:600; margin-bottom:4px;">
@@ -784,7 +784,7 @@
         <span class="spacer"></span>
         <span class="mono">${escHtml(t.progress?.detail || `phase=${t.phase} round=${t.round}/${t.max_rounds}`)}</span>
         <span class="mono">live turn: ${fmtNum(live.total_tokens)} tok</span>
-        <a class="btn btn-sm" href="/tasks/${t.id}">Inspect</a>
+        <a class="btn btn-sm" href="/tasks/${Number(t.id)}">Inspect</a>
       </div>
       ${renderPhaseStepperHtml(t.progress)}
       <div class="activity-now">
@@ -1145,7 +1145,8 @@
     STATE = snap;
     const badge = document.getElementById('engine-badge');
     badge.textContent = snap.engine_state;
-    badge.className = `badge badge-${snap.engine_state}`;
+    const safeEngineState = String(snap.engine_state || 'paused').replace(/[^a-z0-9_-]/gi, '');
+    badge.className = `badge badge-${safeEngineState}`;
 
     const btn = document.getElementById('toggle-runner-btn');
     btn.textContent = snap.runner_enabled ? 'Pause Coordinator' : 'Enable Coordinator';

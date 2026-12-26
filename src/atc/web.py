@@ -7,7 +7,7 @@ import csv
 import io
 import json
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ from atc.sandbox import (
     validate_sandbox_mode,
     validate_sandbox_network,
 )
+from atc.web_security import WebSecurityMiddleware, safe_http_url
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -166,10 +167,13 @@ def create_app(
     coordinator: Coordinator | None = None,
     *,
     start_coordinator: bool = True,
+    allowed_hosts: Sequence[str] | None = None,
+    auth_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI application wired to a Database and Coordinator."""
     coord = coordinator or Coordinator(db)
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    templates.env.filters["safe_http_url"] = safe_http_url
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -182,6 +186,11 @@ def create_app(
                 await coord.stop()
 
     app = FastAPI(title="atc — Agent Task Coordinator", lifespan=lifespan)
+    app.add_middleware(
+        WebSecurityMiddleware,
+        allowed_hosts=allowed_hosts,
+        auth_token=auth_token,
+    )
     app.state.db = db
     app.state.coordinator = coord
 
