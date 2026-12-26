@@ -42,6 +42,8 @@ Built-in plugins:
   - `agy` — Antigravity CLI with live `agy models` discovery & 5h/weekly quota gating (**primary / battle-tested**).
   - `claude` *(experimental)* — Claude Code CLI (`claude -p`), best-effort wrapper without live quota APIs.
   - `codex` *(experimental)* — OpenAI Codex CLI (`codex exec --json`), best-effort wrapper without live quota APIs.
+  - `cursor` *(experimental)* — Cursor CLI (`cursor-agent` / `agent`), headless `stream-json` wrapper with model discovery, timeout/cancel cleanup, and no live quota API.
+  - `grok` *(experimental)* — xAI Grok CLI (`grok` / `grok-cli`), headless JSON/NDJSON wrapper with model discovery, timeout/cancel cleanup, and no live quota API.
 - **Task Providers (`atc.task_providers`)**: `github` (GitHub Issues & PRs), `local` (`.atc/tasks.json` file queue).
 
 Every registered repository can also be edited live in the dashboard (**Edit** on any repository card) to enable/disable multiple task providers, switch worker/review agents, or set per-repo model, effort, and quota-group overrides.

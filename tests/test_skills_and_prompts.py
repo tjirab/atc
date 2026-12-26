@@ -365,6 +365,8 @@ def test_cli_list_providers_marks_claude_and_codex_experimental(
     assert "agy" in lines and "experimental" not in lines["agy"]
     assert "claude" in lines and "experimental" in lines["claude"]
     assert "codex" in lines and "experimental" in lines["codex"]
+    assert "cursor" in lines and "experimental" in lines["cursor"]
+    assert "grok" in lines and "experimental" in lines["grok"]
 
 
 def test_cli_install_skills_respects_existing_and_force(

@@ -8,6 +8,8 @@
   - `agy` (primary / battle-tested, with live model discovery & quota gating)
   - `claude` *(experimental)* (best-effort CLI wrapper, no live quota API)
   - `codex` *(experimental)* (best-effort CLI wrapper, no live quota API)
+  - `cursor` *(experimental)* (headless CLI wrapper with model discovery, no live quota API)
+  - `grok` *(experimental)* (headless CLI wrapper with model discovery, no live quota API)
 - **Task Providers (`atc.providers`)**: Pluggable issue/PR backends implementing `TaskProvider`:
   - `github` (GitHub Issues & PRs)
   - `local` (`.atc/tasks.json` local file queue)
