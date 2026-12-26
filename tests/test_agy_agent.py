@@ -114,9 +114,15 @@ def test_registries_builtin_and_custom() -> None:
     agents = AgentRegistry(load_entry_points=False)
     assert agents.get("agy").name == "agy"
     listed = agents.list_providers()
-    assert [p["name"] for p in listed] == ["agy", "claude", "codex"]
+    assert [p["name"] for p in listed] == ["agy", "claude", "codex", "cursor", "grok"]
     exp_map = {p["name"]: p["experimental"] for p in listed}
-    assert exp_map == {"agy": False, "claude": True, "codex": True}
+    assert exp_map == {
+        "agy": False,
+        "claude": True,
+        "codex": True,
+        "cursor": True,
+        "grok": True,
+    }
 
     providers = TaskProviderRegistry(load_entry_points=False)
     assert providers.get("github").name == "github"

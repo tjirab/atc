@@ -23,6 +23,8 @@ flowchart TD
     Agents --> Agy["agy.py (Primary)"]
     Agents --> Claude["claude.py (Experimental)"]
     Agents --> Codex["codex.py (Experimental)"]
+    Agents --> Cursor["cursor.py (Experimental)"]
+    Agents --> Grok["grok.py (Experimental)"]
     Providers --> GH["github.py (gh CLI + git)"]
     Providers --> Local["local.py (.atc/tasks.json)"]
 ```
@@ -42,7 +44,7 @@ flowchart TD
 | `src/atc/prompts.py` | Prompt builders for worker, review, fix, and follow-up turns; bundled skill loader | ~490 LOC |
 | `src/atc/progress.py` | Canonical 6-stage progress model (`triage → plan → implement → test → review → done`) | ~215 LOC |
 | `src/atc/escalation.py` | Error classification, highlight extraction, dashboard CTAs, bounded GitHub comments | ~465 LOC |
-| `src/atc/agents/` | `AgentProvider` protocol, `entry_points` registry, `agy`, `claude`, `codex` wrappers | ~900 LOC |
+| `src/atc/agents/` | `AgentProvider` protocol, `entry_points` registry, `agy`, `claude`, `codex`, `cursor`, `grok` wrappers | ~1,600 LOC |
 | `src/atc/providers/` | `TaskProvider` protocol, `entry_points` registry, `github`, `local` implementations | ~950 LOC |
 | `src/atc/schemas/` | JSON schemas (`worker.schema.json`, `review.schema.json`) constraining structured agent outputs | ~85 LOC |
 | `src/atc/skills/` | Bundled `process-task` and `review` `SKILL.md` workflows | ~230 LOC |
@@ -54,7 +56,7 @@ flowchart TD
 
 When `auto_worktree` is enabled (the default), `atc` moves all mechanical git and tracker work out of LLM turns into `src/atc/workflow.py`:
 
-| Owned by Python (`workflow.py` + `coordinator.py`) | Owned by Agent (`agy` / `claude` / `codex`) |
+| Owned by Python (`workflow.py` + `coordinator.py`) | Owned by Agent (`agy` / `claude` / `codex` / `cursor` / `grok`) |
 | :--- | :--- |
 | Issue fetching (`get_item`) & branch slug derivation | Reading relevant code and planning the change |
 | Worktree provisioning (`provision_worktree`) & dep sync (`bootstrap_worktree_deps`) | Implementing minimal edits & tests inside the worktree |
@@ -142,7 +144,7 @@ Defined by `AgentProvider` in `src/atc/agents/base.py`:
 - `async fetch_quota(quota_group: str) -> QuotaReport | None`
 - `async run_turn(request: AgentTurnRequest, on_event: EventCallback | None = None) -> AgentTurnResult`
 
-*Current parity gap*: `claude` and `codex` wrappers are marked `experimental = True` and do not yet implement `add_dirs`, `effort`, per-turn timeout enforcement, live quota APIs, or granular `step_update` streaming.
+*Current parity gap*: `claude`, `codex`, `cursor`, and `grok` wrappers are marked `experimental = True` and do not yet implement `add_dirs`, live quota APIs, or granular `step_update` streaming (`claude`/`codex` also lack per-turn timeout enforcement and `effort`, while `cursor` does not forward `effort`).
 
 ### Task Providers (`atc.task_providers`)
 Defined by `TaskProvider` in `src/atc/providers/base.py`:

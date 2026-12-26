@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import math
 import os
+import re
 import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -14,6 +16,10 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)", re.IGNORECASE)
+_DURATION_MULTIPLIERS: dict[str, float] = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -190,6 +196,91 @@ def seconds_until_reset(reset_time: str | None, *, now: datetime | None = None) 
     target = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
     delta = int((target - current).total_seconds())
     return max(0, delta)
+
+
+def parse_timeout_seconds(timeout: str) -> float | None:
+    """Parse a duration string (e.g. '30m', '1h30m', '90') into positive seconds."""
+    raw = (timeout or "").strip()
+    if not raw:
+        return None
+    try:
+        numeric = float(raw)
+    except ValueError:
+        numeric = -1.0
+    else:
+        return numeric if numeric > 0 else None
+
+    total = 0.0
+    pos = 0
+    for match in _DURATION_TOKEN_RE.finditer(raw):
+        if match.start() != pos:
+            return None
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        total += amount * _DURATION_MULTIPLIERS[unit]
+        pos = match.end()
+    if pos != len(raw) or total <= 0:
+        return None
+    return total
+
+
+def _first_int(data: dict[str, Any], keys: tuple[str, ...]) -> int:
+    for key in keys:
+        if key in data and data[key] is not None:
+            return int(data[key] or 0)
+    return 0
+
+
+def parse_token_usage(raw: dict[str, Any] | None) -> TokenUsage:
+    """Normalize snake_case and camelCase token usage dicts into TokenUsage."""
+    if not isinstance(raw, dict):
+        return TokenUsage()
+    input_tokens = _first_int(
+        raw, ("input_tokens", "inputTokens", "prompt_tokens", "promptTokens")
+    )
+    output_tokens = _first_int(
+        raw, ("output_tokens", "outputTokens", "completion_tokens", "completionTokens")
+    )
+    thinking_tokens = _first_int(
+        raw, ("thinking_tokens", "thinkingTokens", "reasoning_tokens", "reasoningTokens")
+    )
+    cache_read_tokens = _first_int(
+        raw,
+        (
+            "cache_read_tokens",
+            "cache_read_input_tokens",
+            "cached_input_tokens",
+            "cacheReadTokens",
+            "cachedInputTokens",
+        ),
+    )
+    total_tokens = _first_int(raw, ("total_tokens", "totalTokens"))
+    if total_tokens == 0:
+        total_tokens = input_tokens + output_tokens
+    return TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking_tokens,
+        cache_read_tokens=cache_read_tokens,
+        total_tokens=total_tokens,
+    )
+
+
+def extract_json_from_text(text: str) -> dict[str, Any] | None:
+    """Extract a JSON object from raw text or the last fenced JSON markdown block."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    with contextlib.suppress(json.JSONDecodeError):
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    for block in reversed(_FENCED_JSON_RE.findall(stripped)):
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed = json.loads(block.strip())
+            if isinstance(parsed, dict):
+                return parsed
+    return None
 
 
 def subprocess_session_kwargs() -> dict[str, Any]:

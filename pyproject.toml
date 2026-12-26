@@ -23,6 +23,8 @@ atc = "atc.cli:main"
 agy = "atc.agents.agy:AgyAgentProvider"
 claude = "atc.agents.claude:ClaudeCodeAgentProvider"
 codex = "atc.agents.codex:CodexAgentProvider"
+cursor = "atc.agents.cursor:CursorAgentProvider"
+grok = "atc.agents.grok:GrokAgentProvider"
 
 [project.entry-points."atc.task_providers"]
 github = "atc.providers.github:GitHubTaskProvider"
