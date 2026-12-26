@@ -107,7 +107,10 @@
           <button type="button" class="btn-sm" data-copy="{{ act.command }}" onclick="copyCommand(this)">Copy</button>
         </div>
         {% elif act.kind == 'link' %}
-        <a class="btn btn-sm" href="{{ act.url }}" target="_blank">{{ act.label }} &rarr;</a>
+        {% set safe_act_url = act.url | safe_http_url %}
+        {% if safe_act_url %}
+        <a class="btn btn-sm" href="{{ safe_act_url }}" target="_blank" rel="noopener noreferrer">{{ act.label }} &rarr;</a>
+        {% endif %}
         {% endif %}
       </div>
       {% endfor %}
@@ -130,9 +133,11 @@
   <div class="card">
     <h2 class="card-title">Task Metadata</h2>
     <table>
-      <tr><th>Issue</th><td>{% if task.issue_url %}<a href="{{ task.issue_url }}" target="_blank">#{{ task.issue_number }} — {{ task.issue_title }}</a>{% else %}#{{ task.issue_number }} — {{ task.issue_title }}{% endif %}</td></tr>
+      {% set safe_issue_url = task.issue_url | safe_http_url %}
+      <tr><th>Issue</th><td>{% if safe_issue_url %}<a href="{{ safe_issue_url }}" target="_blank" rel="noopener noreferrer">#{{ task.issue_number }} — {{ task.issue_title }}</a>{% else %}#{{ task.issue_number }} — {{ task.issue_title }}{% endif %}</td></tr>
       <tr><th>Providers</th><td class="mono">{{ task.source_provider or task.task_provider or 'github' }} · worker={{ task.agent_provider or 'agy' }}{% if task.review_agent_provider %} · review={{ task.review_agent_provider }}{% endif %}</td></tr>
-      <tr><th>Pull Request</th><td>{% if task.pr_number %}{% if task.pr_url %}<a href="{{ task.pr_url }}" target="_blank">#{{ task.pr_number }}</a>{% else %}#{{ task.pr_number }}{% endif %}{% else %}-{% endif %}</td></tr>
+      {% set safe_pr_url = task.pr_url | safe_http_url %}
+      <tr><th>Pull Request</th><td>{% if task.pr_number %}{% if safe_pr_url %}<a href="{{ safe_pr_url }}" target="_blank" rel="noopener noreferrer">#{{ task.pr_number }}</a>{% else %}#{{ task.pr_number }}{% endif %}{% else %}-{% endif %}</td></tr>
       <tr><th>Branch</th><td class="mono">{{ task.branch or '-' }}</td></tr>
       <tr><th>Worktree</th><td class="mono">{{ task.worktree_dir or '-' }}</td></tr>
       <tr><th>Phase / Round</th><td class="mono">{{ task.phase }} ({{ task.round }}/{{ task.max_rounds }})</td></tr>

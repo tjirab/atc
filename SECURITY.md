@@ -29,6 +29,9 @@
 - Subprocesses use argument arrays (`asyncio.create_subprocess_exec`) without `shell=True`, and agent subprocesses are isolated in POSIX process groups for clean termination.
 - Protected-branch guards refuse automated commits, pushes, or base merges onto `main`, `master`, or the repository default branch.
 - Workspace glob scans in `_detect_uv_sync_cmd` reject absolute paths, `..` traversal, and symlink escapes outside the worktree root.
+- Dashboard templates escape dynamic fields with `escHtml(...)` and validate external link schemes (`http://`/`https://`) via `safeHttpUrl(...)` in JS and the `safe_http_url` Jinja2 filter (`src/atc/web_security.py`).
+- `WebSecurityMiddleware` (`src/atc/web_security.py`, registered in `src/atc/web.py`) validates HTTP `Host` headers against loopback (or explicit `--allowed-host`) allowlists and rejects cross-site `Origin`, `Referer`, and `Sec-Fetch-Site` requests (`403`) to block DNS rebinding and CSRF without buffering SSE streams.
+- `atc serve` (`src/atc/cli.py`) refuses binding `--host` to non-loopback addresses unless `--allow-remote` is passed together with a strong auth token (`ATC_AUTH_TOKEN` / `--auth-token`, >=16 chars) enforced via constant-time Bearer/Basic verification (`401` on failure).
 
 ### Optional Per-Worktree Sandboxing (`src/atc/sandbox.py`)
 `atc` supports opt-in OS- and container-level isolation per task worktree (`sandbox_mode`: `off` [default], `auto`, `seatbelt`, `bwrap`, `docker`, `podman`), configurable globally or overridden per repository:
@@ -60,12 +63,9 @@ All changes to `atc` (by humans or AI agents) must preserve these invariants:
 
 The following gaps exist today and are tracked as high-priority hardening items:
 
-1. **Stored XSS in `src/atc/templates/index.html`**: Escape dynamic fields (`t.issue_title`, `t.repo_name`, `t.pr_url`, `STATE.quota_error`, provider/model labels) with `escHtml(...)` and validate `pr_url` scheme (`http://`/`https://`) before rendering into `innerHTML`.
-2. **Localhost CSRF & DNS rebinding protection (`src/atc/web.py`)**: Add `Host` and `Origin` header validation middleware rejecting unexpected origins/hosts on state-changing routes.
-3. **Non-loopback bind guard (`src/atc/cli.py`)**: Refuse binding `--host` to non-loopback addresses (e.g., `0.0.0.0`) unless explicitly opted in with authentication enabled.
-4. **Outbound secret redaction (`src/atc/escalation.py`)**: Redact common token/credential patterns before `format_escalation_comment` posts up to 4,000 characters of raw error output to external trackers.
-5. **Restrictive local DB permissions (`src/atc/db.py`)**: Set mode `0600` on `atc.db` (and WAL/SHM companions where applicable) and `0700` on the parent state directory.
-6. **Child-process env scrubbing (`src/atc/workflow.py`, `src/atc/agents/*.py`)**: Strip sensitive ambient cloud/infrastructure variables (e.g., `AWS_*`, `AZURE_*`, `KUBECONFIG`, unrelated API tokens) from unattended check and agent subprocesses unless explicitly allowlisted.
+1. **Outbound secret redaction (`src/atc/escalation.py`)**: Redact common token/credential patterns before `format_escalation_comment` posts up to 4,000 characters of raw error output to external trackers.
+2. **Restrictive local DB permissions (`src/atc/db.py`)**: Set mode `0600` on `atc.db` (and WAL/SHM companions where applicable) and `0700` on the parent state directory.
+3. **Child-process env scrubbing (`src/atc/workflow.py`, `src/atc/agents/*.py`)**: Strip sensitive ambient cloud/infrastructure variables (e.g., `AWS_*`, `AZURE_*`, `KUBECONFIG`, unrelated API tokens) from unattended check and agent subprocesses unless explicitly allowlisted.
 
 ---
 

@@ -766,4 +766,80 @@ def test_web_sandbox_settings_and_repo_validation(tmp_path: Path) -> None:
         assert "escHtml(sbTag)" in html
 
 
+def test_xss_payloads_escaped_and_unsafe_urls_blocked(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+
+    db = Database(tmp_path / "atc.db")
+    repo = db.add_repo("<svg onload=alert(1)>", str(repo_dir))
+    task = db.create_task(
+        repo["id"],
+        99,
+        issue_title="</script><img src=x onerror=alert(1)>",
+        issue_url="javascript:alert(2)",
+        status="needs_human",
+    )
+    db.update_task(
+        task["id"],
+        pr_number=12,
+        pr_url="javascript:alert(1)",
+        error_message="something failed",
+    )
+    valid_task = db.create_task(
+        repo["id"],
+        100,
+        issue_title="Safe task",
+        issue_url="https://github.com/org/repo/issues/100",
+        status="done",
+    )
+    db.update_task(
+        valid_task["id"],
+        pr_number=13,
+        pr_url="https://github.com/org/repo/pull/13",
+    )
+
+    class XssStubAgent(StubAgent):
+        display_name = "<img src=x onerror=alert(4)>"
+
+        async def list_models(self) -> list[dict[str, str]]:
+            return [{"id": "m1", "label": "<script>alert(5)</script>"}]
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(XssStubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    coord.quota_error = "<script>alert(3)</script>"
+    coord.agent_models["agy"] = [{"id": "m1", "label": "<script>alert(5)</script>"}]
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        html = client.get("/").text
+        # Raw HTML/script injection payloads must never appear unescaped in SSR JSON or markup
+        assert "</script><img src=x onerror=alert(1)>" not in html
+        assert "<svg onload=alert(1)>" not in html
+        assert "<script>alert(3)</script>" not in html
+        assert "<img src=x onerror=alert(4)>" not in html
+        assert "<script>alert(5)</script>" not in html
+        # Dynamic index.html helpers harden links, percentages, and badge classes
+        assert 'href="/tasks/${Number(t.id)}"' in html
+        assert "Math.max(0, Math.min(100, Number(f.remaining_pct" in html
+        assert "safeEngineState" in html
+
+        # task_detail.html blocks javascript: URLs and adds rel="noopener noreferrer" on safe links
+        detail_bad = client.get(f"/tasks/{task['id']}").text
+        assert 'href="javascript:' not in detail_bad
+        assert "&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;" in detail_bad
+
+        detail_ok = client.get(f"/tasks/{valid_task['id']}").text
+        assert (
+            'href="https://github.com/org/repo/issues/100" '
+            'target="_blank" rel="noopener noreferrer"' in detail_ok
+        )
+        assert (
+            'href="https://github.com/org/repo/pull/13" target="_blank" rel="noopener noreferrer"'
+            in detail_ok
+        )
+
+
 

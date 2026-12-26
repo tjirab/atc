@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import shutil
 import sqlite3
 import sys
@@ -22,6 +23,7 @@ from atc.sandbox import (
     validate_sandbox_network,
 )
 from atc.web import create_app
+from atc.web_security import MIN_AUTH_TOKEN_LENGTH, is_loopback_host, normalize_host
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,6 +41,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--autostart",
         action="store_true",
         help="Enable the coordinator loop immediately on startup",
+    )
+    serve_p.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding --host to a non-loopback address (requires auth token)",
+    )
+    serve_p.add_argument(
+        "--auth-token",
+        default=None,
+        help="Require Bearer/Basic auth token (defaults to ATC_AUTH_TOKEN env var)",
+    )
+    serve_p.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        default=None,
+        help="Additional allowed HTTP Host header value (repeatable)",
     )
 
     add_p = sub.add_parser("add-repo", help="Register a repository with atc")
@@ -155,11 +174,63 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    norm_bind = normalize_host(args.host)
+    if norm_bind is None:
+        print(f"Security error: invalid --host value: {args.host!r}", file=sys.stderr)
+        return 1
+
+    raw_token = args.auth_token if args.auth_token is not None else os.environ.get("ATC_AUTH_TOKEN")
+    auth_token = raw_token.strip() if raw_token is not None else ""
+    if auth_token and len(auth_token) < MIN_AUTH_TOKEN_LENGTH:
+        print(
+            f"Security error: auth token must be at least {MIN_AUTH_TOKEN_LENGTH} characters.",
+            file=sys.stderr,
+        )
+        return 1
+
+    loopback = is_loopback_host(norm_bind)
+    if not loopback and not args.allow_remote:
+        print(
+            f"Security error: refusing to bind to non-loopback host {norm_bind!r} by default. "
+            "Pass --allow-remote together with ATC_AUTH_TOKEN (or --auth-token) to expose it.",
+            file=sys.stderr,
+        )
+        return 1
+    if not loopback and not auth_token:
+        print(
+            f"Security error: binding to non-loopback host {norm_bind!r} with --allow-remote "
+            f"requires authentication via ATC_AUTH_TOKEN or --auth-token "
+            f"(>= {MIN_AUTH_TOKEN_LENGTH} characters).",
+            file=sys.stderr,
+        )
+        return 1
+
+    allowed_hosts: list[str] | None = None
+    if not loopback or args.allowed_hosts:
+        allowed_hosts = ["127.0.0.1", "localhost", "::1"]
+        if not loopback and norm_bind not in ("0.0.0.0", "::"):
+            allowed_hosts.append(norm_bind)
+        for entry in args.allowed_hosts or []:
+            norm_entry = normalize_host(entry)
+            if norm_entry is None:
+                print(
+                    f"Security error: invalid --allowed-host value: {entry!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            if norm_entry not in allowed_hosts:
+                allowed_hosts.append(norm_entry)
+
     db = Database(resolve_db_path(args.db))
     if args.autostart:
         db.set_setting("runner_enabled", "true")
-    app = create_app(db, start_coordinator=True)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    app = create_app(
+        db,
+        start_coordinator=True,
+        allowed_hosts=allowed_hosts,
+        auth_token=auth_token or None,
+    )
+    uvicorn.run(app, host=norm_bind, port=args.port, log_level="info")
     return 0
 
 
