@@ -890,3 +890,518 @@ def test_step_labels_non_duplicate_tools_overlap_and_resume_waterfall_clamp(
     analytics = db.get_analytics(days=None)
     assert analytics["token_io"]["duplicate_tool_call_count"] == 1
     assert analytics["token_io"]["top_repeated_tools"][0]["tool_name"] == "run_command"
+
+
+def test_composition_profiling_and_empty_state(tmp_path: Path) -> None:
+    from atc.analytics import (
+        _parse_json_list,
+        analytics_where,
+        classify_step_category,
+        compute_delta,
+        format_analytics_sections,
+    )
+
+    w_sql, w_params = analytics_where(task_id=42)
+    assert w_sql == "WHERE t.id = ?"
+    assert w_params == [42]
+
+    assert _parse_json_list(None) == []
+    assert _parse_json_list("{bad") == []
+    assert _parse_json_list('{"a": 1}') == []
+    assert _parse_json_list('["fix bug", "", "  "]') == ["fix bug"]
+
+    assert classify_step_category("tool", "run_command", "ERROR") == "error"
+    assert classify_step_category("agent_response", "", "DONE") == "llm"
+    assert classify_step_category("tool", "run_command", "DONE") == "command"
+    assert classify_step_category("tool", "read_file", "DONE") == "read"
+    assert classify_step_category("tool", "edit_file", "DONE") == "edit"
+    assert classify_step_category("tool", "manage_task", "DONE") == "other"
+
+    assert compute_delta(0, 0) == {"abs": 0, "pct": 0.0, "direction": "flat"}
+    assert compute_delta(10, 0) == {"abs": 10, "pct": None, "direction": "up"}
+    assert compute_delta(5, 10) == {"abs": -5, "pct": -50.0, "direction": "down"}
+
+    db = Database(tmp_path / "empty.db")
+    empty = db.get_analytics(days=None)
+    assert empty["composition"]["by_step_category"] == []
+    assert empty["composition"]["phase_tool_matrix"] == []
+    assert empty["composition"]["by_round"] == []
+    assert empty["composition"]["turn_composition"]["avg_turns_per_task"] == 0.0
+    assert empty["rework_attribution"]["total_rework_turns"] == 0
+    assert empty["rework_attribution"]["causes"] == []
+    assert empty["period_comparison"]["available"] is False
+    assert format_analytics_sections(empty) == []
+
+    # Populate multi-phase, multi-round, multi-category telemetry
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    task = db.create_task(repo["id"], 101, issue_title="Composition", status="approved")
+    db.update_task(task["id"], round=2)
+
+    t1 = db.create_turn(task["id"], kind="implement", round_num=1, model="m-a")
+    db.record_turn_step(
+        t1, task["id"], step_index=1, step_type="agent_response", label="resp",
+        duration_seconds=4.0, total_tokens=1000,
+    )
+    db.record_turn_step(
+        t1, task["id"], step_index=2, step_type="tool", tool_name="read_file", label="a.py",
+        duration_seconds=1.0,
+    )
+    db.record_turn_step(
+        t1, task["id"], step_index=3, step_type="tool", tool_name="edit_file", label="a.py",
+        duration_seconds=2.0,
+    )
+    db.record_turn_step(
+        t1, task["id"], step_index=4, step_type="tool", tool_name="run_command", label="pytest",
+        duration_seconds=6.0,
+    )
+    db.record_turn_step(
+        t1, task["id"], step_index=5, step_type="tool", tool_name="manage_task", label="list",
+        duration_seconds=0.5,
+    )
+    db.record_turn_step(
+        t1, task["id"], step_index=6, step_type="tool", tool_name="run_command", label="bad",
+        state="ERROR", duration_seconds=0.5,
+    )
+    db.finish_turn(t1, status="success", total_tokens=1000, duration_seconds=14.0)
+
+    t2 = db.create_turn(task["id"], kind="fix", round_num=2, model="m-a")
+    db.finish_turn(t2, status="success", total_tokens=500, duration_seconds=6.0)
+
+    data = db.get_analytics(days=None)
+    comp = data["composition"]
+    cats = {c["category"] for c in comp["by_step_category"]}
+    assert cats == {"llm", "read", "edit", "command", "other", "error"}
+    assert len(comp["phase_tool_matrix"]) == 2
+    assert len(comp["by_round"]) == 2
+    assert comp["turn_composition"]["avg_turns_per_task"] == 2.0
+    assert comp["turn_composition"]["rework_duration_pct"] == 30.0
+    assert comp["turn_composition"]["llm_duration_seconds"] == 4.0
+    assert comp["turn_composition"]["tool_duration_seconds"] == 10.0
+
+    # Optimization report includes new sections
+    report = db.build_optimization_report(days=None)
+    assert report is not None
+    assert "## Task Composition" in report
+    assert "## Rework-Cause Attribution" in report
+
+
+def test_rework_cause_attribution_all_causes_and_cross_model_prev_turn(tmp_path: Path) -> None:
+    from atc.analytics import classify_rework_cause
+
+    # Unit matrix for all 7 causes & branches
+    t = {"kind": "fix", "round": 2}
+    assert (
+        classify_rework_cause(
+            t, {"status": "error", "error_message": "merge conflict in a.py"}, {}
+        )
+        == "merge_conflict"
+    )
+    assert (
+        classify_rework_cause(
+            t, {"status": "error", "error_message": "CI checks failed on main"}, {}
+        )
+        == "ci_failure"
+    )
+    assert (
+        classify_rework_cause(
+            t, {"status": "error", "error_message": "pytest failed"}, {}
+        )
+        == "checks_and_tests"
+    )
+    assert (
+        classify_rework_cause(
+            t, {"status": "error", "error_message": "agent crashed"}, {}
+        )
+        == "turn_error"
+    )
+    assert (
+        classify_rework_cause(
+            t,
+            {"kind": "review", "verdict": "REQUEST_CHANGES", "summary": "Resolve conflicts"},
+            {},
+        )
+        == "merge_conflict"
+    )
+    assert (
+        classify_rework_cause(
+            t,
+            {"kind": "review", "verdict": "REQUEST_CHANGES", "summary": "Remote CI failure"},
+            {},
+        )
+        == "ci_failure"
+    )
+    assert (
+        classify_rework_cause(
+            t,
+            {"kind": "review", "verdict": "REQUEST_CHANGES", "summary": "Add unit test"},
+            {},
+        )
+        == "review_changes"
+    )
+    assert classify_rework_cause(t, None, {"error_message": "merge_head exists"}) == (
+        "merge_conflict"
+    )
+    assert classify_rework_cause(t, None, {"error_message": "github actions red"}) == "ci_failure"
+    assert classify_rework_cause(t, None, {"error_message": "ruff lint error"}) == (
+        "checks_and_tests"
+    )
+    assert classify_rework_cause(t, None, {"human_guidance": "Please use helper"}) == (
+        "human_guidance"
+    )
+    assert classify_rework_cause(t, None, {"last_verdict": "REQUEST_CHANGES"}) == "review_changes"
+    assert classify_rework_cause(t, None, {}) == "other"
+
+    # Integration: prev_turn lives on a different model, verify filtering preserves attribution
+    db = Database(tmp_path / "rw.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    for idx in range(1, 5):
+        task = db.create_task(repo["id"], idx, issue_title=f"Issue {idx}", status="approved")
+        rev = db.create_turn(task["id"], kind="review", round_num=1, model="reviewer-model")
+        db.finish_turn(
+            rev,
+            status="success",
+            verdict="REQUEST_CHANGES",
+            summary="Missing edge-case test",
+            total_tokens=200,
+            duration_seconds=5.0,
+        )
+        fix = db.create_turn(task["id"], kind="fix", round_num=2, model="worker-model")
+        db.finish_turn(fix, status="success", total_tokens=400, duration_seconds=10.0)
+
+    filtered = db.get_analytics(model="worker-model", days=None)
+    rw = filtered["rework_attribution"]
+    assert rw["total_rework_turns"] == 4
+    assert rw["total_rework_tasks"] == 4
+    assert rw["causes"][0]["cause"] == "review_changes"
+    assert rw["causes"][0]["total_tokens"] == 1600
+    assert len(rw["causes"][0]["sample_tasks"]) == 3
+    assert len(rw["recent_rework_tasks"]) == 4
+
+
+def test_period_comparison_and_compare_api_endpoints(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    repo_a_dir = tmp_path / "alpha"
+    repo_b_dir = tmp_path / "beta"
+    repo_a_dir.mkdir()
+    repo_b_dir.mkdir()
+    db = Database(tmp_path / "cmp.db")
+    ra = db.add_repo("alpha", str(repo_a_dir))
+    rb = db.add_repo("beta", str(repo_b_dir))
+
+    now = datetime.now(UTC)
+    recent_ts = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    prior_ts = (now - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    older_ts = (now - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _seed_turn(
+        repo_id: int,
+        issue_num: int,
+        model: str,
+        started_at: str,
+        tokens: int,
+        dur: float,
+        kind: str = "implement",
+    ) -> None:
+        task = db.create_task(repo_id, issue_num, issue_title=f"T{issue_num}", status="approved")
+        tid = db.create_turn(task["id"], kind=kind, round_num=1, model=model)
+        db.finish_turn(
+            tid,
+            status="success",
+            input_tokens=tokens // 2,
+            output_tokens=tokens // 4,
+            cache_read_tokens=tokens // 4,
+            total_tokens=tokens,
+            duration_seconds=dur,
+        )
+        with db.connect() as conn:
+            conn.execute("UPDATE turns SET started_at = ? WHERE id = ?", (started_at, tid))
+
+    _seed_turn(ra["id"], 1, "model-a", recent_ts, 1000, 10.0)
+    _seed_turn(ra["id"], 2, "model-a", prior_ts, 2000, 20.0)
+    _seed_turn(rb["id"], 3, "model-b", recent_ts, 1500, 15.0)
+    _seed_turn(rb["id"], 4, "model-b", older_ts, 3000, 30.0)
+
+    # 7d period comparison sees both current (2d ago) and prior (10d ago)
+    a7 = db.get_analytics(days=7)
+    pc = a7["period_comparison"]
+    assert pc["available"] is True
+    assert pc["has_previous_data"] is True
+    assert pc["current"]["total_tokens"] == 2500
+    assert pc["previous"]["total_tokens"] == 2000
+    assert pc["deltas"]["total_tokens"]["direction"] == "up"
+    report = db.build_optimization_report(days=7)
+    assert report is not None
+    assert "## Period-over-Period Trend (7d vs prior)" in report
+
+    # Filtered repo with no prior data in 7d window -> has_previous_data is False
+    a7_b = db.get_analytics(repo_id=rb["id"], days=7)
+    assert a7_b["period_comparison"]["has_previous_data"] is False
+
+    # Repo and model efficiency fields are populated
+    assert a7["by_repo"][0]["cache_hit_pct"] > 0
+    assert a7["by_model"][0]["first_pass_approval_rate_pct"] == 100.0
+
+    # Test web routes including /analytics deep-link and /api/analytics/compare
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StepEmittingAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        r_page = client.get(f"/analytics?repo_id={ra['id']}&model=model-a&days=0")
+        assert r_page.status_code == 200
+        for marker in (
+            'id="composition-card"',
+            'id="comparison-card"',
+            'id="rework-causes-card"',
+            'id="metric-tasks-btn"',
+            "escHtml(",
+        ):
+            assert marker in r_page.text
+
+        # Compare windows (default & explicit & errors)
+        r_win = client.get("/api/analytics/compare?dimension=window")
+        assert r_win.status_code == 200
+        assert r_win.json()["left"]["label"] == "Last 7d"
+        assert r_win.json()["right"]["label"] == "Last 30d"
+
+        r_win_exp = client.get("/api/analytics/compare?dimension=window&left=14&right=60&days=0")
+        assert r_win_exp.status_code == 200
+        assert r_win_exp.json()["left"]["label"] == "Last 14d"
+
+        assert client.get("/api/analytics/compare?dimension=window&left=abc").status_code == 400
+        assert client.get("/api/analytics/compare?dimension=window&left=0").status_code == 400
+        assert client.get("/api/analytics/compare?dimension=bogus").status_code == 400
+
+        # Compare models (default & explicit)
+        r_mod = client.get("/api/analytics/compare?dimension=model&days=0")
+        assert r_mod.status_code == 200
+        assert r_mod.json()["left"]["id"] == "model-a"
+        assert r_mod.json()["right"]["id"] == "model-b"
+
+        # Compare repos (default & explicit & error paths)
+        r_rep = client.get("/api/analytics/compare?dimension=repo&days=0")
+        assert r_rep.status_code == 200
+        assert r_rep.json()["left"]["label"] == "alpha"
+        assert r_rep.json()["right"]["label"] == "beta"
+
+        r_rep_exp = client.get(
+            f"/api/analytics/compare?dimension=repo&left={rb['id']}&right={ra['id']}&days=0"
+        )
+        assert r_rep_exp.status_code == 200
+        assert r_rep_exp.json()["left"]["label"] == "beta"
+        assert r_rep_exp.json()["right"]["label"] == "alpha"
+
+        assert client.get("/api/analytics/compare?dimension=repo&left=xyz").status_code == 400
+        assert client.get("/api/analytics/compare?dimension=repo&right=xyz").status_code == 400
+        assert client.get("/api/analytics/compare?dimension=repo&left=99999").status_code == 404
+        assert client.get("/api/analytics/compare?dimension=repo&right=99999").status_code == 404
+
+
+def test_rework_attribution_approved_lifecycle_and_propagation(tmp_path: Path) -> None:
+    from atc.analytics import classify_rework_cause
+
+    assert (
+        classify_rework_cause(
+            {"kind": "review", "round": 2},
+            {"kind": "fix", "status": "success", "summary": "Ran pytest and fixed bug"},
+            {
+                "last_verdict": "APPROVE",
+                "blocking_issues_json": "[]",
+                "last_review_blocking_json": "[]",
+            },
+            prev_cause="review_changes",
+        )
+        == "review_changes"
+    )
+
+    db = Database(tmp_path / "rw_lifecycle.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+
+    # Approved task: implement -> review(REQUEST_CHANGES) -> fix -> review(APPROVE)
+    t1 = db.create_task(repo["id"], 1, issue_title="Approved rework", status="approved")
+    impl1 = db.create_turn(t1["id"], kind="implement", round_num=1, model="worker-model")
+    db.finish_turn(impl1, status="success", total_tokens=1000, duration_seconds=20.0)
+    rev1 = db.create_turn(t1["id"], kind="review", round_num=1, model="reviewer-model")
+    db.finish_turn(
+        rev1,
+        status="success",
+        verdict="REQUEST_CHANGES",
+        summary="Missing validation",
+        total_tokens=200,
+        duration_seconds=5.0,
+    )
+    fix1 = db.create_turn(t1["id"], kind="fix", round_num=1, model="worker-model")
+    db.finish_turn(
+        fix1,
+        status="success",
+        summary="Added validation and ran pytest",
+        total_tokens=400,
+        duration_seconds=10.0,
+    )
+    rev2 = db.create_turn(t1["id"], kind="review", round_num=2, model="reviewer-model")
+    db.finish_turn(
+        rev2,
+        status="success",
+        verdict="APPROVE",
+        summary="LGTM",
+        total_tokens=150,
+        duration_seconds=4.0,
+    )
+    db.update_task(
+        t1["id"],
+        status="approved",
+        round=2,
+        last_verdict="APPROVE",
+        blocking_issues=[],
+        last_review_blocking=[],
+    )
+
+    rw = db.get_analytics(days=None)["rework_attribution"]
+    assert rw["total_rework_turns"] == 2
+    assert rw["total_rework_tasks"] == 1
+    assert len(rw["causes"]) == 1
+    assert rw["causes"][0]["cause"] == "review_changes"
+    assert rw["causes"][0]["turn_count"] == 2
+    assert rw["recent_rework_tasks"][0]["cause"] == "review_changes"
+    assert rw["recent_rework_tasks"][0]["cause_label"] == "Code Review Findings"
+
+    rw_rev = db.get_analytics(model="reviewer-model", days=None)["rework_attribution"]
+    assert rw_rev["total_rework_turns"] == 1
+    assert rw_rev["causes"][0]["cause"] == "review_changes"
+    assert rw_rev["recent_rework_tasks"][0]["cause"] == "review_changes"
+
+    # Multi-round task: r1 review_changes -> r2 ci_failure -> r3 APPROVE
+    t2 = db.create_task(repo["id"], 2, issue_title="Multi-round rework", status="approved")
+    impl2 = db.create_turn(t2["id"], kind="implement", round_num=1, model="worker-model")
+    db.finish_turn(impl2, status="success", total_tokens=1000, duration_seconds=20.0)
+    r2_1 = db.create_turn(t2["id"], kind="review", round_num=1, model="reviewer-model")
+    db.finish_turn(
+        r2_1,
+        status="success",
+        verdict="REQUEST_CHANGES",
+        summary="Fix edge case",
+        total_tokens=200,
+        duration_seconds=5.0,
+    )
+    f2_1 = db.create_turn(t2["id"], kind="fix", round_num=1, model="worker-model")
+    db.finish_turn(f2_1, status="success", total_tokens=300, duration_seconds=8.0)
+    r2_2 = db.create_turn(t2["id"], kind="review", round_num=2, model="reviewer-model")
+    db.finish_turn(
+        r2_2,
+        status="success",
+        verdict="REQUEST_CHANGES",
+        summary="Remote CI failure in workflow",
+        total_tokens=200,
+        duration_seconds=5.0,
+    )
+    f2_2 = db.create_turn(t2["id"], kind="fix", round_num=2, model="worker-model")
+    db.finish_turn(f2_2, status="success", total_tokens=350, duration_seconds=9.0)
+    r2_3 = db.create_turn(t2["id"], kind="review", round_num=3, model="reviewer-model")
+    db.finish_turn(
+        r2_3,
+        status="success",
+        verdict="APPROVE",
+        summary="LGTM",
+        total_tokens=150,
+        duration_seconds=4.0,
+    )
+    db.update_task(
+        t2["id"],
+        status="approved",
+        round=3,
+        last_verdict="APPROVE",
+        blocking_issues=[],
+        last_review_blocking=[],
+    )
+
+    rw_all = db.get_analytics(days=None)["rework_attribution"]
+    causes_by_key = {c["cause"]: c for c in rw_all["causes"]}
+    assert "other" not in causes_by_key
+    assert causes_by_key["review_changes"]["turn_count"] == 4
+    assert causes_by_key["ci_failure"]["turn_count"] == 2
+    recent_by_task = {item["task_id"]: item for item in rw_all["recent_rework_tasks"]}
+    assert recent_by_task[t2["id"]]["cause"] == "ci_failure"
+
+
+def test_get_analytics_single_connection_shared_timestamp_and_safe_defaults(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import contextmanager
+    from datetime import UTC, datetime, timedelta
+
+    import atc.analytics as analytics_mod
+    import atc.db as db_mod
+    from atc.analytics import enrich_analytics
+
+    fixed_now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    boundary_ts = (fixed_now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    db = Database(tmp_path / "single_conn.db")
+    repo = db.add_repo("alpha", str(tmp_path / "alpha"))
+    task = db.create_task(repo["id"], 1, issue_title="Boundary task", status="approved")
+    tid = db.create_turn(task["id"], kind="implement", round_num=1, model="model-a")
+    db.finish_turn(
+        tid,
+        status="success",
+        input_tokens=600,
+        output_tokens=200,
+        cache_read_tokens=400,
+        total_tokens=800,
+        duration_seconds=10.0,
+    )
+    with db.connect() as conn:
+        conn.execute("UPDATE turns SET started_at = ? WHERE id = ?", (boundary_ts, tid))
+
+    class _DbClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+
+    class _DriftedAnalyticsClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now + timedelta(seconds=10)
+
+    connect_calls = 0
+    real_connect = db.connect
+
+    @contextmanager
+    def _counting_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        with real_connect() as conn:
+            yield conn
+
+    monkeypatch.setattr(db_mod, "datetime", _DbClock)
+    monkeypatch.setattr(analytics_mod, "datetime", _DriftedAnalyticsClock)
+    monkeypatch.setattr(db, "connect", _counting_connect)
+
+    data = db.get_analytics(days=7)
+    assert connect_calls == 1
+    assert data["summary"]["total_turns"] == 1
+    assert data["by_repo"][0]["cache_hit_pct"] == 40.0
+    assert data["by_model"][0]["first_pass_approval_rate_pct"] == 100.0
+    assert data["period_comparison"]["current"]["total_turns"] == 1
+
+    # Direct enrich_analytics fallback path (where_sql/params omitted) and stale entries
+    stale_base = {
+        "summary": {
+            "total_tasks": 1,
+            "total_turns": 1,
+            "total_tokens": 800,
+            "total_duration_seconds": 10.0,
+        },
+        "by_repo": [{"repo_id": 99999, "repo_name": "deleted"}],
+        "by_model": [{"model": "deleted-model", "agent_provider": "agy"}],
+    }
+    with real_connect() as conn:
+        enriched = enrich_analytics(conn, stale_base, days=30)
+    assert enriched["by_repo"][0]["cache_hit_pct"] == 0.0
+    assert enriched["by_repo"][0]["rework_pct"] == 0.0
+    assert enriched["by_repo"][0]["first_pass_approval_rate_pct"] == 0.0
+    assert enriched["by_model"][0]["rework_pct"] == 0.0
+    assert enriched["by_model"][0]["first_pass_approval_rate_pct"] == 0.0

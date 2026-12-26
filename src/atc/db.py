@@ -6,10 +6,22 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from atc.analytics import (
+    analytics_where as _analytics_where,
+)
+from atc.analytics import (
+    compare_analytics as _compare_analytics,
+)
+from atc.analytics import (
+    enrich_analytics as _enrich_analytics,
+)
+from atc.analytics import (
+    format_analytics_sections as _format_analytics_sections,
+)
 from atc.config import DEFAULT_SETTINGS
 from atc.escalation import analyze_escalation
 from atc.progress import build_task_progress
@@ -1440,24 +1452,15 @@ class Database:
         model: str | None = None,
         days: int | None = None,
         task_id: int | None = None,
+        now: datetime | None = None,
     ) -> tuple[str, list[Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if repo_id is not None:
-            clauses.append("t.repo_id = ?")
-            params.append(repo_id)
-        if task_id is not None:
-            clauses.append("t.id = ?")
-            params.append(task_id)
-        if model:
-            clauses.append(f"{self._model_sql_expr('tu')} = ?")
-            params.append(model)
-        if days is not None and days > 0:
-            cutoff = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            clauses.append("tu.started_at >= ?")
-            params.append(cutoff)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        return where_sql, params
+        return _analytics_where(
+            repo_id=repo_id,
+            model=model,
+            days=days,
+            task_id=task_id,
+            now=now,
+        )
 
     def get_task_audit(self, task_id: int) -> dict[str, Any] | None:
         """Return complete spend & duration audit breakdown for a single task."""
@@ -1600,10 +1603,14 @@ class Database:
         days: int | None = 30,
     ) -> dict[str, Any]:
         """Return multi-dimensional spend & duration analytics."""
-        where_sql, params = self._analytics_where(repo_id=repo_id, model=model, days=days)
+        now = datetime.now(UTC)
+        where_sql, params = self._analytics_where(
+            repo_id=repo_id, model=model, days=days, now=now
+        )
         model_expr = self._model_sql_expr("tu")
 
         with self.connect() as conn:
+            conn.execute("BEGIN")
             model_rows = conn.execute(
                 f"""
                 SELECT DISTINCT {model_expr} AS model_label
@@ -1865,198 +1872,233 @@ class Database:
                 params,
             ).fetchall()
 
-        total_tasks = int(summary_row["total_tasks"] or 0)
-        approved_count = int(summary_row["approved_count"] or 0)
-        first_pass_approved = int(summary_row["first_pass_approved_count"] or 0)
-        total_tokens = int(summary_row["total_tokens"] or 0)
-        total_duration = float(summary_row["total_duration_seconds"] or 0.0)
-        inp = int(summary_row["input_tokens"] or 0)
-        out = int(summary_row["output_tokens"] or 0)
-        thinking = int(summary_row["thinking_tokens"] or 0)
-        cache_read = int(summary_row["cache_read_tokens"] or 0)
-        first_pass_tokens = int(summary_row["first_pass_tokens"] or 0)
-        rework_tokens = int(summary_row["rework_tokens"] or 0)
+            total_tasks = int(summary_row["total_tasks"] or 0)
+            approved_count = int(summary_row["approved_count"] or 0)
+            first_pass_approved = int(summary_row["first_pass_approved_count"] or 0)
+            total_tokens = int(summary_row["total_tokens"] or 0)
+            total_duration = float(summary_row["total_duration_seconds"] or 0.0)
+            inp = int(summary_row["input_tokens"] or 0)
+            out = int(summary_row["output_tokens"] or 0)
+            thinking = int(summary_row["thinking_tokens"] or 0)
+            cache_read = int(summary_row["cache_read_tokens"] or 0)
+            first_pass_tokens = int(summary_row["first_pass_tokens"] or 0)
+            rework_tokens = int(summary_row["rework_tokens"] or 0)
 
-        io_breakdown = self._build_io_breakdown(inp, cache_read, out, thinking, total_tokens)
-        dup_count, dup_wasted, top_repeated_tools = self._aggregate_duplicate_tool_rows(
-            tool_step_rows
-        )
+            io_breakdown = self._build_io_breakdown(inp, cache_read, out, thinking, total_tokens)
+            dup_count, dup_wasted, top_repeated_tools = self._aggregate_duplicate_tool_rows(
+                tool_step_rows
+            )
 
-        step_sum_tok = sum(int(r["total_tokens"] or 0) for r in step_type_rows)
-        step_sum_dur = sum(float(r["total_duration_seconds"] or 0.0) for r in step_type_rows)
+            step_sum_tok = sum(int(r["total_tokens"] or 0) for r in step_type_rows)
+            step_sum_dur = sum(float(r["total_duration_seconds"] or 0.0) for r in step_type_rows)
 
-        return {
-            "filters": {"repo_id": repo_id, "model": model or "", "days": days or 0},
-            "available_models": [str(r["model_label"]) for r in model_rows],
-            "summary": {
-                "total_tasks": total_tasks,
-                "approved_count": approved_count,
-                "total_turns": int(summary_row["total_turns"] or 0),
-                "total_steps": int(step_count_row["total_steps"] or 0),
-                "input_tokens": inp,
-                "output_tokens": out,
-                "thinking_tokens": thinking,
-                "cache_read_tokens": cache_read,
-                "total_tokens": total_tokens,
-                "cache_hit_pct": io_breakdown["cache_hit_pct"],
-                "total_duration_seconds": round(total_duration, 1),
-                "avg_task_tokens": round(total_tokens / total_tasks) if total_tasks > 0 else 0,
-                "avg_task_duration_seconds": round(total_duration / total_tasks, 1)
-                if total_tasks > 0
-                else 0.0,
-            },
-            "token_io": {
-                "pct_input": io_breakdown["pct_input"],
-                "pct_cache_read": io_breakdown["pct_cache_read"],
-                "pct_output": io_breakdown["pct_output"],
-                "pct_thinking": io_breakdown["pct_thinking"],
-                "thinking_share_of_output_pct": io_breakdown["thinking_share_of_output_pct"],
-                "first_pass_tokens": first_pass_tokens,
-                "rework_tokens": rework_tokens,
-                "rework_pct": self._pct(
-                    float(rework_tokens), float(first_pass_tokens + rework_tokens)
-                ),
-                "first_pass_approval_rate_pct": self._pct(
-                    float(first_pass_approved), float(approved_count)
-                ),
-                "duplicate_tool_call_count": dup_count,
-                "duplicate_tool_wasted_seconds": dup_wasted,
-                "top_repeated_tools": top_repeated_tools,
-            },
-            "by_phase": [
-                {
-                    "kind": r["kind"],
-                    "turn_count": int(r["turn_count"]),
-                    "input_tokens": int(r["input_tokens"]),
-                    "output_tokens": int(r["output_tokens"]),
-                    "thinking_tokens": int(r["thinking_tokens"]),
-                    "cache_read_tokens": int(r["cache_read_tokens"]),
-                    "total_tokens": int(r["total_tokens"]),
-                    "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
-                    "avg_tokens": round(int(r["total_tokens"]) / int(r["turn_count"]))
-                    if int(r["turn_count"]) > 0
-                    else 0,
-                    "avg_duration_seconds": round(
-                        float(r["total_duration_seconds"]) / int(r["turn_count"]), 1
-                    )
-                    if int(r["turn_count"]) > 0
+            result = {
+                "filters": {"repo_id": repo_id, "model": model or "", "days": days or 0},
+                "available_models": [str(r["model_label"]) for r in model_rows],
+                "summary": {
+                    "total_tasks": total_tasks,
+                    "approved_count": approved_count,
+                    "total_turns": int(summary_row["total_turns"] or 0),
+                    "total_steps": int(step_count_row["total_steps"] or 0),
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "thinking_tokens": thinking,
+                    "cache_read_tokens": cache_read,
+                    "total_tokens": total_tokens,
+                    "cache_hit_pct": io_breakdown["cache_hit_pct"],
+                    "total_duration_seconds": round(total_duration, 1),
+                    "avg_task_tokens": round(total_tokens / total_tasks) if total_tasks > 0 else 0,
+                    "avg_task_duration_seconds": round(total_duration / total_tasks, 1)
+                    if total_tasks > 0
                     else 0.0,
-                    "pct_tokens": self._pct(float(r["total_tokens"]), float(total_tokens)),
-                    "pct_duration": self._pct(float(r["total_duration_seconds"]), total_duration),
-                }
-                for r in phase_rows
-            ],
-            "by_step_type": [
-                {
-                    "step_key": f"tool:{r['tool_name']}" if r["tool_name"] else str(r["step_type"]),
-                    "step_type": str(r["step_type"]),
-                    "tool_name": str(r["tool_name"]),
-                    "step_count": int(r["step_count"]),
-                    "total_tokens": int(r["total_tokens"]),
-                    "thinking_tokens": int(r["thinking_tokens"]),
-                    "total_duration_seconds": round(float(r["total_duration_seconds"]), 2),
-                    "avg_duration_seconds": round(float(r["avg_duration_seconds"]), 2),
-                    "max_duration_seconds": round(float(r["max_duration_seconds"]), 2),
-                    "pct_tokens": self._pct(float(r["total_tokens"]), float(step_sum_tok)),
-                    "pct_duration": self._pct(float(r["total_duration_seconds"]), step_sum_dur),
-                }
-                for r in step_type_rows
-            ],
-            "by_repo": [
-                {
-                    "repo_id": int(r["repo_id"]),
-                    "repo_name": str(r["repo_name"]),
-                    "task_count": int(r["task_count"]),
-                    "approved_count": int(r["approved_count"]),
-                    "turn_count": int(r["turn_count"]),
-                    "total_tokens": int(r["total_tokens"]),
-                    "thinking_tokens": int(r["thinking_tokens"]),
-                    "cache_read_tokens": int(r["cache_read_tokens"]),
-                    "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
-                    "avg_task_tokens": round(int(r["total_tokens"]) / int(r["task_count"]))
-                    if int(r["task_count"]) > 0
-                    else 0,
-                    "avg_task_duration_seconds": round(
-                        float(r["total_duration_seconds"]) / int(r["task_count"]), 1
-                    )
-                    if int(r["task_count"]) > 0
-                    else 0.0,
-                }
-                for r in repo_rows
-            ],
-            "by_model": [
-                {
-                    "model": str(r["model_label"]),
-                    "agent_provider": str(r["agent_provider"]),
-                    "turn_count": int(r["turn_count"]),
-                    "task_count": int(r["task_count"]),
-                    "input_tokens": int(r["input_tokens"]),
-                    "output_tokens": int(r["output_tokens"]),
-                    "thinking_tokens": int(r["thinking_tokens"]),
-                    "cache_read_tokens": int(r["cache_read_tokens"]),
-                    "total_tokens": int(r["total_tokens"]),
-                    "cache_hit_pct": self._pct(
-                        float(r["cache_read_tokens"]),
-                        float(int(r["input_tokens"]) + int(r["cache_read_tokens"])),
+                },
+                "token_io": {
+                    "pct_input": io_breakdown["pct_input"],
+                    "pct_cache_read": io_breakdown["pct_cache_read"],
+                    "pct_output": io_breakdown["pct_output"],
+                    "pct_thinking": io_breakdown["pct_thinking"],
+                    "thinking_share_of_output_pct": io_breakdown["thinking_share_of_output_pct"],
+                    "first_pass_tokens": first_pass_tokens,
+                    "rework_tokens": rework_tokens,
+                    "rework_pct": self._pct(
+                        float(rework_tokens), float(first_pass_tokens + rework_tokens)
                     ),
-                    "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
-                    "avg_turn_tokens": round(int(r["total_tokens"]) / int(r["turn_count"]))
-                    if int(r["turn_count"]) > 0
-                    else 0,
-                    "avg_turn_duration_seconds": round(
-                        float(r["total_duration_seconds"]) / int(r["turn_count"]), 1
-                    )
-                    if int(r["turn_count"]) > 0
-                    else 0.0,
-                    "tokens_per_second": round(
-                        int(r["total_tokens"]) / float(r["total_duration_seconds"]), 1
-                    )
-                    if float(r["total_duration_seconds"]) > 0
-                    else 0.0,
-                }
-                for r in by_model_rows
-            ],
-            "over_time": [
-                {
-                    "date": str(r["date"]),
-                    "turn_count": int(r["turn_count"]),
-                    "task_count": int(r["task_count"]),
-                    "input_tokens": int(r["input_tokens"]),
-                    "output_tokens": int(r["output_tokens"]),
-                    "thinking_tokens": int(r["thinking_tokens"]),
-                    "cache_read_tokens": int(r["cache_read_tokens"]),
-                    "total_tokens": int(r["total_tokens"]),
-                    "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
-                }
-                for r in over_time_rows
-            ],
-            "heaviest_tasks": [
-                self._serialize_task_summary_row(r) for r in heaviest_task_rows
-            ],
-            "slowest_tasks": [
-                self._serialize_task_summary_row(r) for r in slowest_task_rows
-            ],
-            "slowest_steps": [
-                {
-                    "step_id": int(r["step_id"]),
-                    "task_id": int(r["task_id"]),
-                    "repo_name": str(r["repo_name"]),
-                    "issue_number": int(r["issue_number"]),
-                    "turn_kind": str(r["turn_kind"]),
-                    "round": int(r["round"]),
-                    "model": str(r["model_label"]),
-                    "step_index": int(r["step_index"]),
-                    "step_type": str(r["step_type"]),
-                    "tool_name": str(r["tool_name"]),
-                    "label": str(r["label"]),
-                    "duration_seconds": round(float(r["duration_seconds"]), 2),
-                    "total_tokens": int(r["total_tokens"]),
-                    "thinking_tokens": int(r["thinking_tokens"]),
-                    "recorded_at": str(r["recorded_at"]),
-                }
-                for r in slowest_step_rows
-            ],
-        }
+                    "first_pass_approval_rate_pct": self._pct(
+                        float(first_pass_approved), float(approved_count)
+                    ),
+                    "duplicate_tool_call_count": dup_count,
+                    "duplicate_tool_wasted_seconds": dup_wasted,
+                    "top_repeated_tools": top_repeated_tools,
+                },
+                "by_phase": [
+                    {
+                        "kind": r["kind"],
+                        "turn_count": int(r["turn_count"]),
+                        "input_tokens": int(r["input_tokens"]),
+                        "output_tokens": int(r["output_tokens"]),
+                        "thinking_tokens": int(r["thinking_tokens"]),
+                        "cache_read_tokens": int(r["cache_read_tokens"]),
+                        "total_tokens": int(r["total_tokens"]),
+                        "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
+                        "avg_tokens": round(int(r["total_tokens"]) / int(r["turn_count"]))
+                        if int(r["turn_count"]) > 0
+                        else 0,
+                        "avg_duration_seconds": round(
+                            float(r["total_duration_seconds"]) / int(r["turn_count"]), 1
+                        )
+                        if int(r["turn_count"]) > 0
+                        else 0.0,
+                        "pct_tokens": self._pct(float(r["total_tokens"]), float(total_tokens)),
+                        "pct_duration": self._pct(
+                            float(r["total_duration_seconds"]), total_duration
+                        ),
+                    }
+                    for r in phase_rows
+                ],
+                "by_step_type": [
+                    {
+                        "step_key": f"tool:{r['tool_name']}"
+                        if r["tool_name"]
+                        else str(r["step_type"]),
+                        "step_type": str(r["step_type"]),
+                        "tool_name": str(r["tool_name"]),
+                        "step_count": int(r["step_count"]),
+                        "total_tokens": int(r["total_tokens"]),
+                        "thinking_tokens": int(r["thinking_tokens"]),
+                        "total_duration_seconds": round(float(r["total_duration_seconds"]), 2),
+                        "avg_duration_seconds": round(float(r["avg_duration_seconds"]), 2),
+                        "max_duration_seconds": round(float(r["max_duration_seconds"]), 2),
+                        "pct_tokens": self._pct(float(r["total_tokens"]), float(step_sum_tok)),
+                        "pct_duration": self._pct(float(r["total_duration_seconds"]), step_sum_dur),
+                    }
+                    for r in step_type_rows
+                ],
+                "by_repo": [
+                    {
+                        "repo_id": int(r["repo_id"]),
+                        "repo_name": str(r["repo_name"]),
+                        "task_count": int(r["task_count"]),
+                        "approved_count": int(r["approved_count"]),
+                        "turn_count": int(r["turn_count"]),
+                        "total_tokens": int(r["total_tokens"]),
+                        "thinking_tokens": int(r["thinking_tokens"]),
+                        "cache_read_tokens": int(r["cache_read_tokens"]),
+                        "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
+                        "avg_task_tokens": round(int(r["total_tokens"]) / int(r["task_count"]))
+                        if int(r["task_count"]) > 0
+                        else 0,
+                        "avg_task_duration_seconds": round(
+                            float(r["total_duration_seconds"]) / int(r["task_count"]), 1
+                        )
+                        if int(r["task_count"]) > 0
+                        else 0.0,
+                    }
+                    for r in repo_rows
+                ],
+                "by_model": [
+                    {
+                        "model": str(r["model_label"]),
+                        "agent_provider": str(r["agent_provider"]),
+                        "turn_count": int(r["turn_count"]),
+                        "task_count": int(r["task_count"]),
+                        "input_tokens": int(r["input_tokens"]),
+                        "output_tokens": int(r["output_tokens"]),
+                        "thinking_tokens": int(r["thinking_tokens"]),
+                        "cache_read_tokens": int(r["cache_read_tokens"]),
+                        "total_tokens": int(r["total_tokens"]),
+                        "cache_hit_pct": self._pct(
+                            float(r["cache_read_tokens"]),
+                            float(int(r["input_tokens"]) + int(r["cache_read_tokens"])),
+                        ),
+                        "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
+                        "avg_turn_tokens": round(int(r["total_tokens"]) / int(r["turn_count"]))
+                        if int(r["turn_count"]) > 0
+                        else 0,
+                        "avg_turn_duration_seconds": round(
+                            float(r["total_duration_seconds"]) / int(r["turn_count"]), 1
+                        )
+                        if int(r["turn_count"]) > 0
+                        else 0.0,
+                        "tokens_per_second": round(
+                            int(r["total_tokens"]) / float(r["total_duration_seconds"]), 1
+                        )
+                        if float(r["total_duration_seconds"]) > 0
+                        else 0.0,
+                    }
+                    for r in by_model_rows
+                ],
+                "over_time": [
+                    {
+                        "date": str(r["date"]),
+                        "turn_count": int(r["turn_count"]),
+                        "task_count": int(r["task_count"]),
+                        "input_tokens": int(r["input_tokens"]),
+                        "output_tokens": int(r["output_tokens"]),
+                        "thinking_tokens": int(r["thinking_tokens"]),
+                        "cache_read_tokens": int(r["cache_read_tokens"]),
+                        "total_tokens": int(r["total_tokens"]),
+                        "total_duration_seconds": round(float(r["total_duration_seconds"]), 1),
+                    }
+                    for r in over_time_rows
+                ],
+                "heaviest_tasks": [
+                    self._serialize_task_summary_row(r) for r in heaviest_task_rows
+                ],
+                "slowest_tasks": [
+                    self._serialize_task_summary_row(r) for r in slowest_task_rows
+                ],
+                "slowest_steps": [
+                    {
+                        "step_id": int(r["step_id"]),
+                        "task_id": int(r["task_id"]),
+                        "repo_name": str(r["repo_name"]),
+                        "issue_number": int(r["issue_number"]),
+                        "turn_kind": str(r["turn_kind"]),
+                        "round": int(r["round"]),
+                        "model": str(r["model_label"]),
+                        "step_index": int(r["step_index"]),
+                        "step_type": str(r["step_type"]),
+                        "tool_name": str(r["tool_name"]),
+                        "label": str(r["label"]),
+                        "duration_seconds": round(float(r["duration_seconds"]), 2),
+                        "total_tokens": int(r["total_tokens"]),
+                        "thinking_tokens": int(r["thinking_tokens"]),
+                        "recorded_at": str(r["recorded_at"]),
+                    }
+                    for r in slowest_step_rows
+                ],
+            }
+            return _enrich_analytics(
+                conn,
+                result,
+                repo_id=repo_id,
+                model=model,
+                days=days,
+                now=now,
+                where_sql=where_sql,
+                params=params,
+            )
+
+    def compare_analytics(
+        self,
+        *,
+        dimension: str = "window",
+        left: str | None = None,
+        right: str | None = None,
+        repo_id: int | None = None,
+        model: str | None = None,
+        days: int | None = 30,
+    ) -> dict[str, Any]:
+        """Compare two analytics slices across time windows, models, or repositories."""
+        return _compare_analytics(
+            self,
+            dimension=dimension,
+            left=left,
+            right=right,
+            repo_id=repo_id,
+            model=model,
+            days=days,
+        )
 
     def export_audit_rows(
         self,
@@ -2293,6 +2335,7 @@ class Database:
                     f"{rt['affected_turns']} turn(s) (~{rt['wasted_duration_seconds']:.1f}s) — "
                     f"`{rt['label'][:80]}`"
                 )
+        lines.extend(_format_analytics_sections(analytics))
         return "\n".join(lines) + "\n"
 
     # --- KPI & Aggregates ---
@@ -2328,6 +2371,20 @@ class Database:
                     COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
                     COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                     COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN kind = 'implement' OR (kind = 'review' AND round = 1)
+                            THEN total_tokens ELSE 0 END
+                        ),
+                        0
+                    ) AS first_pass_tokens,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN kind = 'fix' OR (kind = 'review' AND round > 1)
+                            THEN total_tokens ELSE 0 END
+                        ),
+                        0
+                    ) AS rework_tokens,
                     COALESCE(SUM(duration_seconds), 0.0) AS duration_seconds
                 FROM turns
                 """
@@ -2353,9 +2410,15 @@ class Database:
         cache_read = int(token_totals["cache_read_tokens"] or 0)
         cache_denom = inp + cache_read
         cache_hit_pct = round((cache_read / cache_denom) * 100.0, 1) if cache_denom > 0 else 0.0
+        total_tasks = int(task_counts["total_tasks"] or 0)
+        total_tokens = int(token_totals["total_tokens"] or 0)
+        first_pass_tokens = int(token_totals["first_pass_tokens"] or 0)
+        rework_tokens = int(token_totals["rework_tokens"] or 0)
+        rework_denom = first_pass_tokens + rework_tokens
+        rework_pct = round((rework_tokens / rework_denom) * 100.0, 1) if rework_denom > 0 else 0.0
 
         return {
-            "total_tasks": int(task_counts["total_tasks"] or 0),
+            "total_tasks": total_tasks,
             "approved_count": int(task_counts["approved_count"] or 0),
             "done_count": int(task_counts["done_count"] or 0),
             "needs_human_count": int(task_counts["needs_human_count"] or 0),
@@ -2372,7 +2435,10 @@ class Database:
             "output_tokens": int(token_totals["output_tokens"] or 0),
             "thinking_tokens": int(token_totals["thinking_tokens"] or 0),
             "cache_read_tokens": cache_read,
-            "total_tokens": int(token_totals["total_tokens"] or 0),
+            "total_tokens": total_tokens,
+            "avg_task_tokens": round(total_tokens / total_tasks) if total_tasks > 0 else 0,
+            "rework_tokens": rework_tokens,
+            "rework_pct": rework_pct,
             "cache_hit_pct": cache_hit_pct,
             "duration_seconds": round(float(token_totals["duration_seconds"] or 0.0), 1),
             "per_repo": [
