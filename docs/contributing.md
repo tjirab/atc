@@ -18,7 +18,7 @@ git clone https://github.com/tjirab/atc.git
 cd atc
 uv sync --group dev
 
-# Run lint + tests
+# Run lint, parallel tests, and 100% diff coverage
 make check
 
 # Start the localhost dashboard and coordinator daemon
@@ -39,7 +39,9 @@ uv run atc serve
 4. **Run security self-checks**: Follow the mandatory invariants in [../SECURITY.md](../SECURITY.md) (no `shell=True`, parameterized SQL, `escHtml()` + `http(s)://` URL checks, bounded paths/symlinks, zero leaked secrets).
 5. **Run verification**:
    ```bash
-   make check   # uv run ruff check . && uv run pytest -v
+   make test      # uv run pytest -n auto -v
+   make coverage  # parallel tests + coverage + 100% diff coverage
+   make check     # uv run ruff check . && make coverage
    ```
 6. **Commit & open a PR**: Use conventional commits (`<type>(<scope>): <summary>`), fill out `.github/pull_request_template.md`, and leave the PR open for human review (never merge directly to `main`).
 

@@ -217,7 +217,9 @@ def _extract_step_label(step: dict[str, Any]) -> str:
             "AbsolutePath",
             "DirectoryPath",
             "Query",
+            "query",
             "Pattern",
+            "pattern",
         ):
             val = params.get(key)
             if isinstance(val, str) and val.strip():

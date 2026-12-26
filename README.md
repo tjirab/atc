@@ -114,7 +114,9 @@ Each repository can specify multiple `task_providers`, its worker `agent_provide
 ## Development Checks
 
 ```bash
-make check   # runs uv run ruff check . and uv run pytest -v
+make test      # runs uv run pytest -n auto -v
+make coverage  # runs parallel tests with coverage and enforces 100% diff coverage
+make check     # runs lint, parallel tests, and 100% diff coverage
 ```
 
 ---

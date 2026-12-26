@@ -738,6 +738,24 @@ def test_step_labels_non_duplicate_tools_overlap_and_resume_waterfall_clamp(
         )
         == "/repo/app.py#L1-20"
     )
+    assert (
+        _extract_step_label(
+            {
+                "tool_name": "search_web",
+                "tool_info": {"parameters": {"query": "pytest-xdist coverage"}},
+            }
+        )
+        == "pytest-xdist coverage"
+    )
+    assert (
+        _extract_step_label(
+            {
+                "tool_name": "grep",
+                "tool_info": {"parameters": {"pattern": "TODO|FIXME"}},
+            }
+        )
+        == "TODO|FIXME"
+    )
 
     repo_dir = tmp_path / "alpha"
     repo_dir.mkdir()
