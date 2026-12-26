@@ -50,8 +50,14 @@ Iterate with targeted tests while editing, then run the full suite once before f
 # Targeted test run while iterating
 uv run pytest tests/test_<module>.py -v
 
+# Quick full parallel test run (without diff-cover)
+make test    # runs: uv run pytest -n auto -v
+
+# Parallel tests with coverage + 100% diff coverage check
+make coverage
+
 # Full required check before committing / opening a PR
-make check   # runs: uv run ruff check . && uv run pytest -v
+make check   # runs: uv run ruff check . && make coverage
 ```
 
 ---
