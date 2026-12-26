@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import stat
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from atc.db import ACTIVE_TASK_STATUSES, Database
 from atc.providers import TaskProviderError, TaskProviderRegistry
 from atc.workflow import (
     WorktreeCleanupResult,
+    _run_cmd,
     compute_worktree_base_dir,
     is_git_repo,
     list_git_worktrees,
@@ -94,20 +96,61 @@ def _is_older_than_days(
     return (ref - parsed) >= timedelta(days=days)
 
 
-def _is_path_older_than_days(
-    path: Path,
+async def _get_worktree_last_activity_ts(worktree_path: Path) -> float | None:
+    """Return the latest activity timestamp for a git worktree, failing closed on error."""
+    try:
+        st = worktree_path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+
+    rc_gd, gd_out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "rev-parse", "--git-dir"],
+        cwd=worktree_path,
+        timeout_seconds=10.0,
+    )
+    if rc_gd != 0 or not gd_out:
+        return None
+    git_dir_raw = Path(gd_out.splitlines()[0].strip())
+    git_dir = git_dir_raw if git_dir_raw.is_absolute() else (worktree_path / git_dir_raw)
+    if not git_dir.is_dir():
+        return None
+
+    rc_log, log_out = await _run_cmd(
+        ["git", "-C", str(worktree_path), "log", "-1", "--format=%ct"],
+        cwd=worktree_path,
+        timeout_seconds=10.0,
+    )
+    if rc_log != 0 or not log_out:
+        return None
+    try:
+        commit_ts = float(log_out.splitlines()[0].strip())
+    except ValueError:
+        return None
+
+    timestamps: list[float] = [st.st_mtime, commit_ts]
+    for rel in ("HEAD", "index", "logs/HEAD"):
+        try:
+            timestamps.append((git_dir / rel).stat().st_mtime)
+        except OSError:
+            continue
+    return max(timestamps)
+
+
+async def _is_worktree_older_than_days(
+    worktree_path: Path,
     days: int,
     *,
     now_ts: float | None = None,
 ) -> bool:
     if days <= 0:
         return False
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
+    last_activity = await _get_worktree_last_activity_ts(worktree_path)
+    if last_activity is None:
         return False
     ref_ts = now_ts if now_ts is not None else datetime.now(UTC).timestamp()
-    return (ref_ts - mtime) >= (days * 86400)
+    return (ref_ts - last_activity) >= (days * 86400)
 
 
 class WorktreeCleaner:
@@ -410,7 +453,7 @@ class WorktreeCleaner:
                         )
                         self._log_result(res, prefix="(auto)" if auto else "")
                         summary.results.append(res)
-                    elif _is_path_older_than_days(entry.path, effective_stale_days):
+                    elif await _is_worktree_older_than_days(entry.path, effective_stale_days):
                         res = await remove_worktree(
                             repo_path,
                             entry.path,

@@ -19,8 +19,9 @@ from atc.workflow import provision_worktree
 from atc.worktree_cleanup import (
     CleanupSummary,
     WorktreeCleaner,
+    _get_worktree_last_activity_ts,
     _is_older_than_days,
-    _is_path_older_than_days,
+    _is_worktree_older_than_days,
     _parse_stale_days,
 )
 
@@ -129,7 +130,34 @@ def _set_task_updated_at(db: Database, task_id: int, iso_ts: str) -> None:
         conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (iso_ts, task_id))
 
 
-def test_helper_parsers_and_age_checks(tmp_path: Path) -> None:
+def _resolve_git_dir(wt_path: Path) -> Path:
+    raw = Path(_git(wt_path, "rev-parse", "--git-dir"))
+    return raw if raw.is_absolute() else (wt_path / raw)
+
+
+def _age_worktree(wt_path: Path, old_dt: datetime) -> None:
+    iso = old_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    env = dict(os.environ)
+    env["GIT_AUTHOR_DATE"] = iso
+    env["GIT_COMMITTER_DATE"] = iso
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "--amend", "--no-edit"],
+        cwd=str(wt_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    old_epoch = old_dt.timestamp()
+    git_dir = _resolve_git_dir(wt_path)
+    os.utime(wt_path, (old_epoch, old_epoch))
+    for rel in ("HEAD", "index", "logs/HEAD"):
+        meta = git_dir / rel
+        if meta.exists():
+            os.utime(meta, (old_epoch, old_epoch))
+
+
+def test_helper_parsers_and_age_checks() -> None:
     assert _parse_stale_days(None, 14) == 14
     assert _parse_stale_days("", 14) == 14
     assert _parse_stale_days("abc", 14) == 14
@@ -145,15 +173,72 @@ def test_helper_parsers_and_age_checks(tmp_path: Path) -> None:
     assert _is_older_than_days(old_ts, 14, now=now) is True
     assert _is_older_than_days(fresh_ts, 14, now=now) is False
 
+
+async def test_worktree_activity_and_staleness_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import atc.worktree_cleanup as wc_mod
+
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    old_dt = now - timedelta(days=20)
     missing = tmp_path / "missing"
-    assert _is_path_older_than_days(missing, 0) is False
-    assert _is_path_older_than_days(missing, 14) is False
-    existing = tmp_path / "file.txt"
-    existing.write_text("hi", encoding="utf-8")
-    old_epoch = (now - timedelta(days=20)).timestamp()
-    os.utime(existing, (old_epoch, old_epoch))
-    assert _is_path_older_than_days(existing, 14, now_ts=now.timestamp()) is True
-    assert _is_path_older_than_days(existing, 30, now_ts=now.timestamp()) is False
+    assert await _is_worktree_older_than_days(missing, 0) is False
+    assert await _is_worktree_older_than_days(missing, 14) is False
+
+    regular_file = tmp_path / "file.txt"
+    regular_file.write_text("hi", encoding="utf-8")
+    assert await _is_worktree_older_than_days(regular_file, 14) is False
+
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    assert await _is_worktree_older_than_days(plain_dir, 14) is False
+
+    empty_repo = tmp_path / "empty-repo"
+    empty_repo.mkdir()
+    _git(empty_repo, "init", "-b", "main")
+    assert await _is_worktree_older_than_days(empty_repo, 14) is False
+
+    # Relative git-dir (main repo) with missing logs/HEAD hits `except OSError: continue`
+    repo_path, wt_root = _init_repo(tmp_path)
+    _age_worktree(repo_path, old_dt)
+    logs_head = repo_path / ".git" / "logs" / "HEAD"
+    if logs_head.exists():
+        logs_head.unlink()
+    assert await _get_worktree_last_activity_ts(repo_path) is not None
+    assert await _is_worktree_older_than_days(repo_path, 14, now_ts=now.timestamp()) is True
+    assert await _is_worktree_older_than_days(repo_path, 30, now_ts=now.timestamp()) is False
+
+    # Linked worktree (absolute git-dir): aging marks stale, fresh index mtime keeps fresh
+    setup = await provision_worktree(repo_path, "feat/act-check", base_dir=wt_root, sync_deps=False)
+    _age_worktree(setup.worktree_dir, old_dt)
+    assert (
+        await _is_worktree_older_than_days(setup.worktree_dir, 14, now_ts=now.timestamp()) is True
+    )
+    git_dir = _resolve_git_dir(setup.worktree_dir)
+    os.utime(git_dir / "index", (now.timestamp(), now.timestamp()))
+    assert (
+        await _is_worktree_older_than_days(setup.worktree_dir, 14, now_ts=now.timestamp()) is False
+    )
+
+    # Non-existent git-dir reported by git rev-parse fails closed
+    async def fake_missing_gitdir(args, **kwargs):
+        return 0, str(tmp_path / "no-such-gitdir")
+
+    monkeypatch.setattr(wc_mod, "_run_cmd", fake_missing_gitdir)
+    assert (
+        await _is_worktree_older_than_days(setup.worktree_dir, 14, now_ts=now.timestamp()) is False
+    )
+
+    # Non-numeric commit timestamp from git log fails closed
+    async def fake_bad_log_ts(args, **kwargs):
+        if "rev-parse" in args:
+            return 0, str(git_dir)
+        return 0, "not-a-timestamp"
+
+    monkeypatch.setattr(wc_mod, "_run_cmd", fake_bad_log_ts)
+    assert (
+        await _is_worktree_older_than_days(setup.worktree_dir, 14, now_ts=now.timestamp()) is False
+    )
 
 
 def test_list_tasks_with_worktrees_repo_filter_and_empty_active_path(tmp_path: Path) -> None:
@@ -341,8 +426,7 @@ async def test_cleanup_worktrees_done_merged_closed_stale_and_orphans(tmp_path: 
 
     # 10) Untracked stale worktree + outside-root worktree
     s_orphan = await provision_worktree(repo_path, "feat/19-o", base_dir=wt_root, sync_deps=False)
-    old_epoch = (datetime.now(UTC) - timedelta(days=30)).timestamp()
-    os.utime(s_orphan.worktree_dir, (old_epoch, old_epoch))
+    _age_worktree(s_orphan.worktree_dir, datetime.now(UTC) - timedelta(days=30))
 
     outside_wt = tmp_path / "external-wt"
     _git(repo_path, "worktree", "add", "-b", "feat/21-ext", str(outside_wt), "main")
@@ -403,6 +487,44 @@ async def test_cleanup_worktrees_done_merged_closed_stale_and_orphans(tmp_path: 
 
     # Cleanup external worktree manually
     _git(repo_path, "worktree", "remove", "--force", str(outside_wt))
+
+
+async def test_untracked_worktree_old_dir_mtime_recent_commit_not_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_path, wt_root = _init_repo(tmp_path)
+    monkeypatch.setenv("AGENT_WORKTREES_DIR", str(wt_root))
+    db, coord, _ = _make_setup(tmp_path)
+    repo = db.add_repo("alpha", str(repo_path))
+
+    s_active = await provision_worktree(
+        repo_path, "feat/40-active", base_dir=wt_root, sync_deps=False
+    )
+    sub = s_active.worktree_dir / "sub"
+    sub.mkdir()
+    (sub / "work.txt").write_text("recent work\n", encoding="utf-8")
+    _git(s_active.worktree_dir, "add", "sub/work.txt")
+    _git(s_active.worktree_dir, "commit", "-m", "feat: recent commit in subdir")
+
+    # Backdate top-level directory and git metadata files so only the commit timestamp is fresh
+    old_epoch = (datetime.now(UTC) - timedelta(days=30)).timestamp()
+    os.utime(s_active.worktree_dir, (old_epoch, old_epoch))
+    git_dir = _resolve_git_dir(s_active.worktree_dir)
+    for rel in ("HEAD", "index", "logs/HEAD"):
+        meta = git_dir / rel
+        if meta.exists():
+            os.utime(meta, (old_epoch, old_epoch))
+
+    summary = await coord.cleanup_worktrees(
+        repo_id=repo["id"], base_dir=wt_root, stale_days=14
+    )
+    assert summary.removed_count == 0
+    assert s_active.worktree_dir.exists()
+
+    auto_summary = await coord._worktree_cleaner.cleanup_repo_if_enabled(repo)
+    assert auto_summary is not None
+    assert auto_summary.removed_count == 0
+    assert s_active.worktree_dir.exists()
 
 
 async def test_mark_done_and_poll_repo_auto_cleanup_and_disabled(
