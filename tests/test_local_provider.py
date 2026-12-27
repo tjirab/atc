@@ -82,6 +82,8 @@ async def test_local_task_provider_lifecycle(tmp_path: Path) -> None:
     ctx = await provider.get_review_context(ws, "1")
     assert ctx["number"] == 1
     assert ctx["head_branch"] == "feat/101-widget"
+    assert ctx["mergeable"] == ""
+    assert ctx["merge_state_status"] == ""
     assert await provider.get_review_context(ws, "999") == {}
 
     await provider.update_review(ws, "1")  # no-op when both title and body are None
@@ -89,6 +91,17 @@ async def test_local_task_provider_lifecycle(tmp_path: Path) -> None:
     ctx_updated = await provider.get_review_context(ws, "1")
     assert ctx_updated["title"] == "feat: updated widget"
     assert ctx_updated["body"] == "## Summary\n\n- Ok"
+
+    # Merge state fields are normalized to uppercase
+    saved_with_merge = json.loads(qfile.read_text(encoding="utf-8"))
+    for entry in saved_with_merge["tasks"]:
+        if entry.get("pr_number") == 1:
+            entry["mergeable"] = " conflicting "
+            entry["merge_state_status"] = " dirty "
+    qfile.write_text(json.dumps(saved_with_merge), encoding="utf-8")
+    ctx_merge = await provider.get_review_context(ws, "1")
+    assert ctx_merge["mergeable"] == "CONFLICTING"
+    assert ctx_merge["merge_state_status"] == "DIRTY"
 
     fu_url = await provider.create_followup_item(
         ws,

@@ -13,7 +13,14 @@ from atc.ci_gate import (
 )
 from atc.events import send_desktop_notification, utc_iso
 from atc.prompts import build_review_prompt
-from atc.providers import TaskProviderError, WorkItem
+from atc.providers import (
+    FollowupItemProvider,
+    ReviewContext,
+    ReviewContextProvider,
+    ReviewUpdateProvider,
+    TaskProviderError,
+    WorkItem,
+)
 from atc.workflow import (
     CheckResult,
     detect_default_branch,
@@ -145,11 +152,10 @@ async def run_review_phase(
     coord.db.update_task(task_id, stage="review")
     coord._broadcast_state()
 
-    pr_context: dict[str, Any] | None = None
-    get_ctx = getattr(provider, "get_review_context", None)
-    if callable(get_ctx):
+    pr_context: ReviewContext | None = None
+    if isinstance(provider, ReviewContextProvider):
         with contextlib.suppress(TaskProviderError):
-            pr_context = await get_ctx(repo_path, str(pr_number))
+            pr_context = await provider.get_review_context(repo_path, str(pr_number))
 
     if pr_context and (
         pr_context.get("mergeable") == "CONFLICTING"
@@ -190,13 +196,12 @@ async def run_review_phase(
         )
         return False
 
-    update_review = getattr(provider, "update_review", None)
-    if check_res is not None and pr_context and callable(update_review):
+    if check_res is not None and pr_context and isinstance(provider, ReviewUpdateProvider):
         existing_body = str(pr_context.get("body") or "")
         updated_body = update_pr_body_verification(existing_body, check_res)
         if updated_body != existing_body:
             with contextlib.suppress(TaskProviderError):
-                await update_review(repo_path, str(pr_number), body=updated_body)
+                await provider.update_review(repo_path, str(pr_number), body=updated_body)
                 pr_context["body"] = updated_body
 
     issue_context: WorkItem | None = None
@@ -265,8 +270,7 @@ async def run_review_phase(
     summary = str(out.get("summary") or "")
 
     non_blocking = out.get("non_blocking_issues") or []
-    create_followup = getattr(provider, "create_followup_item", None)
-    if non_blocking and callable(create_followup):
+    if non_blocking and isinstance(provider, FollowupItemProvider):
         excluded = {
             str(repo.get(k) or "").strip()
             for k in (
@@ -286,7 +290,7 @@ async def run_review_phase(
             if not nb_title:
                 continue
             with contextlib.suppress(TaskProviderError):
-                url = await create_followup(
+                url = await provider.create_followup_item(
                     repo_path,
                     title=nb_title,
                     body=nb_body or nb_title,

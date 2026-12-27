@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypedDict, runtime_checkable
 
 
 class TaskProviderError(RuntimeError):
@@ -47,9 +47,30 @@ class CICheckResult:
     base_branch: str = ""
 
 
+class ReviewContext(TypedDict, total=False):
+    """Normalized pull/merge request metadata and diff passed to automated review turns."""
+
+    number: int
+    title: str
+    body: str
+    head_branch: str
+    base_branch: str
+    url: str
+    files: list[str]
+    diff: str
+    mergeable: str
+    merge_state_status: str
+
+
 @runtime_checkable
 class TaskProvider(Protocol):
-    """Plugin interface for issue/PR/task backends (GitHub, Linear, Jira, local, etc.)."""
+    """Plugin interface for issue/PR/task backends (GitHub, Linear, Jira, local, etc.).
+
+    Providers may additionally implement any of the optional ``@runtime_checkable``
+    capability protocols defined below: :class:`DraftReviewProvider`,
+    :class:`ReviewContextProvider`, :class:`ReviewUpdateProvider`,
+    :class:`FollowupItemProvider`, and :class:`CICheckProvider`.
+    """
 
     name: str
     display_name: str
@@ -96,4 +117,85 @@ class TaskProvider(Protocol):
         self, workspace: Path, tags: dict[str, tuple[str, str]]
     ) -> None:
         """Ensure runner tags/labels exist on the provider."""
+        ...
+
+
+@runtime_checkable
+class DraftReviewProvider(Protocol):
+    """Optional capability for providers that can open draft pull/merge requests."""
+
+    async def create_draft_review(
+        self,
+        workspace: Path,
+        *,
+        branch: str,
+        base_branch: str,
+        title: str,
+        body: str,
+    ) -> tuple[int, str]:
+        """Create a draft review request for `branch` (or reuse an existing open one)."""
+        ...
+
+
+@runtime_checkable
+class ReviewContextProvider(Protocol):
+    """Optional capability for providers that can pre-fetch review metadata and diffs."""
+
+    async def get_review_context(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        max_diff_chars: int = 50_000,
+    ) -> ReviewContext:
+        """Pre-fetch pull/merge request metadata and bounded diff for automated review."""
+        ...
+
+
+@runtime_checkable
+class ReviewUpdateProvider(Protocol):
+    """Optional capability for providers that can edit an existing review title/body."""
+
+    async def update_review(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+    ) -> None:
+        """Update the title and/or body of an existing pull/merge request."""
+        ...
+
+
+@runtime_checkable
+class FollowupItemProvider(Protocol):
+    """Optional capability for providers that can file non-blocking follow-up items."""
+
+    async def create_followup_item(
+        self,
+        workspace: Path,
+        *,
+        title: str,
+        body: str,
+        labels: list[str] | None = None,
+        excluded_labels: set[str] | None = None,
+    ) -> str:
+        """Create a non-blocking follow-up item, stripping any `excluded_labels`."""
+        ...
+
+
+@runtime_checkable
+class CICheckProvider(Protocol):
+    """Optional capability for providers that expose remote CI check/status rollups."""
+
+    async def get_review_checks(
+        self,
+        workspace: Path,
+        review_id: str,
+        *,
+        expected_sha: str = "",
+        include_failure_logs: bool = False,
+    ) -> CICheckResult:
+        """Inspect remote CI checks/statuses for a review request."""
         ...
