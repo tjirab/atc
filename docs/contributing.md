@@ -10,7 +10,7 @@ Thank you for contributing to `atc`. This guide covers local development, qualit
 - Python `>=3.11`
 - [`uv`](https://docs.astral.sh/uv/)
 - `git`
-- Optional for live integration: `gh` (GitHub CLI), `agy` (Antigravity CLI), `claude`, or `codex`
+- Optional for live integration: `gh` (GitHub CLI), `agy` (Antigravity CLI), `claude`, `codex`, `cursor-agent`, or `grok`
 
 ### Install & Run
 ```bash

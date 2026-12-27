@@ -9,6 +9,8 @@ from atc.agents.agy import AgyAgentProvider
 from atc.agents.base import AgentProvider
 from atc.agents.claude import ClaudeCodeAgentProvider
 from atc.agents.codex import CodexAgentProvider
+from atc.agents.cursor import CursorAgentProvider
+from atc.agents.grok import GrokAgentProvider
 
 
 class AgentRegistry:
@@ -20,6 +22,8 @@ class AgentRegistry:
             self.register(AgyAgentProvider())
             self.register(ClaudeCodeAgentProvider())
             self.register(CodexAgentProvider())
+            self.register(CursorAgentProvider())
+            self.register(GrokAgentProvider())
         if load_entry_points:
             self._discover_entry_points()
 
