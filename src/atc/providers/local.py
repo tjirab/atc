@@ -6,11 +6,16 @@ import json
 from pathlib import Path
 from typing import Any
 
-from atc.providers.base import TaskProviderError, WorkItem
+from atc.providers.base import ReviewContext, TaskProviderError, WorkItem
 
 
 class LocalTaskProvider:
-    """TaskProvider backed by `<workspace>/.atc/tasks.json`."""
+    """TaskProvider backed by `<workspace>/.atc/tasks.json`.
+
+    Implements :class:`TaskProvider`, :class:`DraftReviewProvider`,
+    :class:`ReviewContextProvider`, :class:`ReviewUpdateProvider`, and
+    :class:`FollowupItemProvider`. Intentionally omits :class:`CICheckProvider`.
+    """
 
     name = "local"
     display_name = "Local File Queue (.atc/tasks.json)"
@@ -129,7 +134,7 @@ class LocalTaskProvider:
         review_id: str,
         *,
         max_diff_chars: int = 50_000,
-    ) -> dict[str, Any]:
+    ) -> ReviewContext:
         """Return stored local PR metadata for review turns."""
         data = self._load(workspace)
         for entry in data["tasks"]:
@@ -145,6 +150,10 @@ class LocalTaskProvider:
                     "url": str(entry.get("pr_url") or ""),
                     "files": [],
                     "diff": str(entry.get("diff") or "")[:max_diff_chars],
+                    "mergeable": str(entry.get("mergeable") or "").strip().upper(),
+                    "merge_state_status": str(
+                        entry.get("merge_state_status") or ""
+                    ).strip().upper(),
                 }
         return {}
 

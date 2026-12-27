@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from atc.config import SKILLS_DIR
 
 if TYPE_CHECKING:
-    from atc.providers.base import WorkItem
+    from atc.providers.base import ReviewContext, WorkItem
     from atc.workflow import CheckResult, MergePrepResult
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
@@ -137,7 +137,7 @@ def build_review_prompt(
     queue_label: str,
     *,
     command: str = "",
-    pr_context: dict[str, Any] | None = None,
+    pr_context: ReviewContext | None = None,
     check_result: CheckResult | None = None,
     issue_context: WorkItem | None = None,
     previous_review: dict[str, Any] | None = None,

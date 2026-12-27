@@ -93,12 +93,12 @@ Task providers connect `atc` to issue trackers and pull/merge request systems be
    - `async def post_comment(self, workspace: Path, target_kind: str, target_id: str, body: str) -> None`
    - `async def init_tags(self, workspace: Path, tags: dict[str, tuple[str, str]]) -> None`
 
-2. **Optional extended hooks** (currently used by `Coordinator` on `GitHubTaskProvider` and `LocalTaskProvider`):
-   - `create_draft_review(workspace, *, branch, base_branch, title, body) -> tuple[int, str]`
-   - `get_review_context(workspace, review_id, *, max_diff_chars=50_000) -> dict[str, Any]`
-   - `create_followup_item(workspace, *, title, body, labels=None, excluded_labels=None) -> str`
-   - `update_review(workspace, review_id, *, title=None, body=None) -> None`
-   - `get_review_checks(workspace, review_id, *, expected_sha="", include_failure_logs=False) -> CICheckResult`
+2. **Implement optional capability protocols** defined in `src/atc/providers/base.py` as supported by your backend (`phases/` and `ci_gate.py` check them via `isinstance(...)`, so partial providers only implement what they support):
+   - `DraftReviewProvider`: `async def create_draft_review(self, workspace: Path, *, branch: str, base_branch: str, title: str, body: str) -> tuple[int, str]`
+   - `ReviewContextProvider`: `async def get_review_context(self, workspace: Path, review_id: str, *, max_diff_chars: int = 50_000) -> ReviewContext`
+   - `ReviewUpdateProvider`: `async def update_review(self, workspace: Path, review_id: str, *, title: str | None = None, body: str | None = None) -> None`
+   - `FollowupItemProvider`: `async def create_followup_item(self, workspace: Path, *, title: str, body: str, labels: list[str] | None = None, excluded_labels: set[str] | None = None) -> str`
+   - `CICheckProvider`: `async def get_review_checks(self, workspace: Path, review_id: str, *, expected_sha: str = "", include_failure_logs: bool = False) -> CICheckResult`
 
    Ensure `create_followup_item` always strips `excluded_labels` so automated queues never self-feed.
 

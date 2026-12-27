@@ -69,7 +69,7 @@
 ## Prioritized Roadmap
 
 1. **Security Hardening** — Fix stored XSS in `src/atc/templates/index.html`, add localhost `Host`/`Origin` validation against DNS rebinding and cross-tab CSRF, gate non-loopback `--host` binding behind explicit auth, redact secrets from outbound escalation comments, enforce `0600` DB file permissions, and scrub sensitive ambient cloud env vars in child processes (see [SECURITY.md](../SECURITY.md)).
-2. **Core Modular Refactoring** — Decompose `src/atc/coordinator.py` (~3.2k LOC) and `src/atc/db.py` (~2.4k LOC) into cohesive submodules, and formalize duck-typed `TaskProvider` methods onto the base protocol (see [architecture.md](architecture.md)).
+2. **Core Modular Refactoring** *(completed)* — Decomposed `coordinator.py` and `db.py` into cohesive submodules, and formalized extended `TaskProvider` capabilities as `@runtime_checkable` protocols in `src/atc/providers/base.py` (see [architecture.md](architecture.md)).
 3. **Parallel Multi-Repo / Multi-Task Execution & Worktree Lifecycle** — Move beyond a single active task to concurrent isolated workers across repositories, paired with automated post-merge and stale worktree cleanup.
 4. **Agent Provider Expansion** — Bring `claude` and `codex` to full parity (graduating them from experimental), and add **Cursor** and **Grok** agent providers.
 5. **Task Provider Expansion** — Add **Jira** task provider (**Azure DevOps (`azdo`)** shipped).

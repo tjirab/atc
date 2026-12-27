@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from atc.db import ACTIVE_TASK_STATUSES
 from atc.events import CoordinatorConflictError
-from atc.providers import CICheckResult, TaskProvider, TaskProviderError
+from atc.providers import CICheckProvider, CICheckResult, TaskProvider, TaskProviderError
 from atc.workflow import get_head_sha, is_git_repo
 
 if TYPE_CHECKING:
@@ -103,8 +103,7 @@ class CIGate:
         settings = self._coord.db.get_settings()
         if settings.get("ci_checks_enabled", "true") != "true":
             return None
-        get_checks = getattr(provider, "get_review_checks", None)
-        if not callable(get_checks):
+        if not isinstance(provider, CICheckProvider):
             return None
 
         try:
@@ -124,7 +123,7 @@ class CIGate:
             none_polls = 0
             while True:
                 try:
-                    res = await get_checks(
+                    res = await provider.get_review_checks(
                         repo_path,
                         str(pr_number),
                         expected_sha=expected_sha,
@@ -153,7 +152,7 @@ class CIGate:
 
                 if res.status == "failed":
                     with contextlib.suppress(TaskProviderError):
-                        return await get_checks(
+                        return await provider.get_review_checks(
                             repo_path,
                             str(pr_number),
                             expected_sha=expected_sha,
@@ -167,7 +166,7 @@ class CIGate:
                         if any(c.status == "fail" for c in res.checks):
                             detailed = res
                             with contextlib.suppress(TaskProviderError):
-                                detailed = await get_checks(
+                                detailed = await provider.get_review_checks(
                                     repo_path,
                                     str(pr_number),
                                     expected_sha=expected_sha,
@@ -211,12 +210,11 @@ class CIGate:
             raise ValueError(f"Task #{task_id} has no pull request")
 
         provider = self._coord.resolve_task_provider_for_task(task, repo)
-        get_checks = getattr(provider, "get_review_checks", None)
-        if not callable(get_checks):
+        if not isinstance(provider, CICheckProvider):
             raise ValueError(f"Task provider '{provider.name}' does not support CI checks")
 
         repo_path = Path(str(repo["path"]))
-        ci_res = await get_checks(
+        ci_res = await provider.get_review_checks(
             repo_path,
             str(pr_number),
             expected_sha="",
