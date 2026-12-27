@@ -25,6 +25,7 @@ src/atc/
   worktree_cleanup.py # Automated/manual cleanup for done, merged, closed, and stale task worktrees
   db.py            # SQLite WAL persistence, migrations, CRUD, thin analytics delegators
   analytics.py     # Waterfalls, token I/O diagnostics, analytics rollups, exports, reports
+  analytics_insights.py # Deterministic autonomy metrics, orthogonal step types, pairings, bottleneck rules
   progress.py      # 6-stage canonical progress tracker
   escalation.py    # Escalation classifier, CTAs, bounded GitHub comments
   prompts.py       # Worker/review/fix/followup prompt builders

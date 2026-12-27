@@ -680,11 +680,12 @@ def test_analytics_token_io_slowest_tasks_and_optimization_report(tmp_path: Path
 
         r_analytics = client.get("/analytics")
         assert r_analytics.status_code == 200
-        assert "Token I/O Health &amp; Optimization Opportunities" in r_analytics.text
-        assert "Heaviest &amp; Slowest Tasks" in r_analytics.text
+        assert "Autonomy &amp; Efficiency Pulse" in r_analytics.text
+        assert "Top Bottlenecks" in r_analytics.text
+        assert "Worker &rarr; Reviewer Pairing Matrix" in r_analytics.text
+        assert "Outlier Tasks" in r_analytics.text
         assert "Copy Optimization Brief" in r_analytics.text
-        assert "Tokens (% share)" in r_analytics.text
-        assert "Duration (% share)" in r_analytics.text
+        assert "Token I/O Health" in r_analytics.text
 
 
 def test_step_labels_non_duplicate_tools_overlap_and_resume_waterfall_clamp(

@@ -7,6 +7,19 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from atc.analytics_insights import (
+    STEP_TYPE_LABELS,
+    STEP_TYPE_ORDER,
+    build_bottleneck_insights,
+    classify_step_type,
+    compute_audit_outliers,
+    compute_autonomy_summary,
+    compute_failed_step_summary,
+    compute_over_time_outcomes,
+    compute_repo_and_model_autonomy,
+    compute_worker_reviewer_pairings,
+    is_failed_step_state,
+)
 from atc.escalation import analyze_escalation
 from atc.progress import build_task_progress
 from atc.turn_diagnostics import FAILED_STEP_STATES
@@ -259,7 +272,9 @@ def compute_composition_breakdown(
     ).fetchone()
 
     cat_acc: dict[str, dict[str, Any]] = {}
+    type_acc: dict[str, dict[str, Any]] = {}
     phase_cats: dict[str, dict[str, dict[str, Any]]] = {}
+    phase_failed: dict[str, dict[str, Any]] = {}
     phase_tools: dict[str, dict[str, dict[str, Any]]] = {}
     phase_step_counts: dict[str, int] = {}
     phase_step_durs: dict[str, float] = {}
@@ -276,6 +291,8 @@ def compute_composition_breakdown(
         tok = int(r["total_tokens"] or 0)
         dur = float(r["total_duration_seconds"] or 0.0)
         cat = classify_step_category(step_type, tool_name, state)
+        stype = classify_step_type(step_type, tool_name)
+        is_failed = is_failed_step_state(state)
 
         total_steps += count
         step_tok_sum += tok
@@ -291,8 +308,30 @@ def compute_composition_breakdown(
         cb["total_tokens"] += tok
         cb["total_duration_seconds"] += dur
 
+        tb = type_acc.setdefault(
+            stype,
+            {
+                "step_count": 0,
+                "failed_count": 0,
+                "total_tokens": 0,
+                "total_duration_seconds": 0.0,
+                "failed_duration_seconds": 0.0,
+            },
+        )
+        tb["step_count"] += count
+        tb["total_tokens"] += tok
+        tb["total_duration_seconds"] += dur
+        if is_failed:
+            tb["failed_count"] += count
+            tb["failed_duration_seconds"] += dur
+            pf = phase_failed.setdefault(
+                kind, {"failed_step_count": 0, "failed_duration_seconds": 0.0}
+            )
+            pf["failed_step_count"] += count
+            pf["failed_duration_seconds"] += dur
+
         pc = phase_cats.setdefault(kind, {}).setdefault(
-            cat, {"step_count": 0, "duration_seconds": 0.0}
+            stype, {"step_count": 0, "duration_seconds": 0.0}
         )
         pc["step_count"] += count
         pc["duration_seconds"] += dur
@@ -328,6 +367,40 @@ def compute_composition_breakdown(
         )
     ]
 
+    by_step_type = [
+        {
+            "category": stype,
+            "label": STEP_TYPE_LABELS[stype],
+            "step_count": type_acc[stype]["step_count"],
+            "failed_count": type_acc[stype]["failed_count"],
+            "total_tokens": type_acc[stype]["total_tokens"],
+            "total_duration_seconds": round(type_acc[stype]["total_duration_seconds"], 2),
+            "failed_duration_seconds": round(type_acc[stype]["failed_duration_seconds"], 2),
+            "avg_duration_seconds": round(
+                type_acc[stype]["total_duration_seconds"] / type_acc[stype]["step_count"], 2
+            ),
+            "pct_tokens": pct(float(type_acc[stype]["total_tokens"]), float(step_tok_sum)),
+            "pct_duration": pct(type_acc[stype]["total_duration_seconds"], step_dur_sum),
+            "pct_steps": pct(float(type_acc[stype]["step_count"]), float(total_steps)),
+        }
+        for stype in sorted(
+            type_acc.keys(),
+            key=lambda c: (
+                -type_acc[c]["total_duration_seconds"],
+                -type_acc[c]["total_tokens"],
+                STEP_TYPE_ORDER.index(c),
+            ),
+        )
+    ]
+
+    failed_summary = compute_failed_step_summary(
+        conn,
+        where_sql,
+        params,
+        total_steps=total_steps,
+        total_step_duration=step_dur_sum,
+    )
+
     phase_tool_matrix: list[dict[str, Any]] = []
     for r in phase_rows:
         kind = str(r["kind"])
@@ -337,17 +410,18 @@ def compute_composition_breakdown(
         p_dur = float(r["total_duration_seconds"] or 0.0)
         p_steps = phase_step_counts.get(kind, 0)
         p_step_dur = phase_step_durs.get(kind, 0.0)
+        pf = phase_failed.get(kind, {"failed_step_count": 0, "failed_duration_seconds": 0.0})
 
         categories = sorted(
             [
                 {
-                    "category": cat,
-                    "label": STEP_CATEGORY_LABELS[cat],
+                    "category": stype,
+                    "label": STEP_TYPE_LABELS[stype],
                     "step_count": vals["step_count"],
                     "duration_seconds": round(vals["duration_seconds"], 2),
                     "pct_phase_duration": pct(vals["duration_seconds"], p_step_dur),
                 }
-                for cat, vals in phase_cats.get(kind, {}).items()
+                for stype, vals in phase_cats.get(kind, {}).items()
             ],
             key=lambda x: (-x["duration_seconds"], -x["step_count"]),
         )
@@ -370,6 +444,8 @@ def compute_composition_breakdown(
                 "turn_count": p_turns,
                 "task_count": p_tasks,
                 "step_count": p_steps,
+                "failed_step_count": int(pf["failed_step_count"]),
+                "failed_duration_seconds": round(float(pf["failed_duration_seconds"]), 2),
                 "total_tokens": p_tok,
                 "total_duration_seconds": round(p_dur, 1),
                 "pct_tokens": pct(float(p_tok), float(total_tokens)),
@@ -396,11 +472,13 @@ def compute_composition_breakdown(
 
     first_pass_dur = float(split_row["first_pass_duration_seconds"] or 0.0)
     rework_dur = float(split_row["rework_duration_seconds"] or 0.0)
-    llm_dur = cat_acc.get("llm", {}).get("total_duration_seconds", 0.0)
+    llm_dur = type_acc.get("llm", {}).get("total_duration_seconds", 0.0)
     tool_dur = max(0.0, step_dur_sum - llm_dur)
 
     return {
         "by_step_category": by_step_category,
+        "by_step_type": by_step_type,
+        "failed_summary": failed_summary,
         "phase_tool_matrix": phase_tool_matrix,
         "by_round": by_round,
         "turn_composition": {
@@ -414,6 +492,9 @@ def compute_composition_breakdown(
             "tool_duration_seconds": round(tool_dur, 2),
             "llm_duration_pct": pct(llm_dur, step_dur_sum),
             "tool_duration_pct": pct(tool_dur, step_dur_sum),
+            "failed_step_count": failed_summary["failed_step_count"],
+            "failed_duration_seconds": failed_summary["failed_duration_seconds"],
+            "failed_duration_pct": failed_summary["failed_duration_pct"],
         },
     }
 
@@ -511,6 +592,7 @@ def compute_rework_attribution(
             "total_rework_duration_seconds": 0.0,
             "causes": [],
             "recent_rework_tasks": [],
+            "repo_primary_causes": {},
         }
 
     task_ids = sorted({int(r["task_id"]) for r in rework_rows})
@@ -583,6 +665,7 @@ def compute_rework_attribution(
     total_rework_tokens = 0
     total_rework_duration = 0.0
     cause_acc: dict[str, dict[str, Any]] = {}
+    repo_cause_acc: dict[int, dict[str, list[float]]] = {}
     task_rework: dict[int, dict[str, Any]] = {}
 
     for rw in rework_rows:
@@ -595,6 +678,9 @@ def compute_rework_attribution(
         dur = float(rd["duration_seconds"] or 0.0)
         total_rework_tokens += tok
         total_rework_duration += dur
+        rc = repo_cause_acc.setdefault(int(task["repo_id"]), {}).setdefault(cause, [0.0, 0.0])
+        rc[0] += float(tok)
+        rc[1] += dur
 
         entry = cause_acc.setdefault(
             cause,
@@ -686,6 +772,11 @@ def compute_rework_attribution(
         reverse=True,
     )[:8]
 
+    repo_primary_causes: dict[int, dict[str, str]] = {}
+    for rid, cmap in repo_cause_acc.items():
+        top_cause = max(cmap, key=lambda c: (cmap[c][0], cmap[c][1], c))
+        repo_primary_causes[rid] = {"cause": top_cause, "label": REWORK_CAUSE_LABELS[top_cause]}
+
     return {
         "total_rework_turns": len(rework_rows),
         "total_rework_tasks": len(task_ids),
@@ -693,6 +784,7 @@ def compute_rework_attribution(
         "total_rework_duration_seconds": round(total_rework_duration, 1),
         "causes": causes,
         "recent_rework_tasks": recent_rework_tasks,
+        "repo_primary_causes": repo_primary_causes,
     }
 
 
@@ -952,8 +1044,33 @@ def enrich_analytics(
     base["period_comparison"] = compute_period_comparison(
         conn, repo_id=repo_id, model=model, days=days, now=ref
     )
+    base["autonomy"] = compute_autonomy_summary(
+        conn,
+        where_sql,
+        params,
+        total_duration_seconds=float(summary["total_duration_seconds"]),
+        rework_duration_seconds=float(
+            base["composition"]["turn_composition"]["rework_duration_seconds"]
+        ),
+    )
+
+    outcomes_by_date = compute_over_time_outcomes(conn, where_sql, params)
+    empty_outcomes = {
+        "first_pass_tasks": 0,
+        "reworked_tasks": 0,
+        "escalated_tasks": 0,
+        "other_tasks": 0,
+    }
+    for point in base.get("over_time", []):
+        point.update(outcomes_by_date.get(str(point["date"]), empty_outcomes))
 
     repo_eff, model_eff = compute_repo_and_model_efficiency(conn, where_sql, params)
+    repo_auto, model_auto = compute_repo_and_model_autonomy(
+        conn,
+        where_sql,
+        params,
+        repo_primary_causes=base["rework_attribution"].get("repo_primary_causes", {}),
+    )
     default_repo_eff = {
         "cache_hit_pct": 0.0,
         "rework_pct": 0.0,
@@ -964,9 +1081,21 @@ def enrich_analytics(
         "first_pass_approval_rate_pct": 0.0,
     }
     for r in base.get("by_repo", []):
-        r.update(repo_eff.get(int(r["repo_id"]), default_repo_eff))
+        rid = int(r["repo_id"])
+        r.update(repo_eff.get(rid, default_repo_eff))
+        if rid in repo_auto:
+            r.update(repo_auto[rid])
     for m in base.get("by_model", []):
-        m.update(model_eff.get((str(m["model"]), str(m["agent_provider"])), default_model_eff))
+        mkey = (str(m["model"]), str(m["agent_provider"]))
+        m.update(model_eff.get(mkey, default_model_eff))
+        if mkey in model_auto:
+            m.update(model_auto[mkey])
+
+    base["pairings"] = compute_worker_reviewer_pairings(conn, where_sql, params)
+    outliers = compute_audit_outliers(conn, where_sql, params)
+    base["escalated_tasks"] = outliers["escalated_tasks"]
+    base["failed_steps"] = outliers["failed_steps"]
+    base["insights"] = build_bottleneck_insights(base)
 
     return base
 
@@ -1159,11 +1288,21 @@ def compare_analytics(
 
 
 def format_analytics_sections(analytics: dict[str, Any]) -> list[str]:
-    """Render Markdown sections for task composition, period trends, and rework causes."""
+    """Render Markdown sections for bottlenecks, composition, period trends, and rework causes."""
     lines: list[str] = []
+    insights = analytics.get("insights") or []
+    if insights:
+        lines.extend(["", "## Top Bottlenecks (Deterministic)"])
+        for item in insights:
+            lines.append(
+                f"- **[{str(item['severity']).upper()}] {item['title']}** "
+                f"({item['metric_label']}) — {item['knob']}"
+            )
+
     comp = analytics.get("composition") or {}
-    cats = comp.get("by_step_category") or []
+    cats = comp.get("by_step_type") or comp.get("by_step_category") or []
     tc = comp.get("turn_composition") or {}
+    fs = comp.get("failed_summary") or {}
     if cats:
         lines.extend(["", "## Task Composition"])
         lines.append(
@@ -1171,6 +1310,11 @@ def format_analytics_sections(analytics: dict[str, Any]) -> list[str]:
             f"· Tools {tc['tool_duration_pct']}% ({tc['tool_duration_seconds']:.1f}s) "
             f"· Avg {tc['avg_turns_per_task']} turns/task · {tc['avg_steps_per_turn']} steps/turn"
         )
+        if int(fs.get("failed_step_count") or 0) > 0:
+            lines.append(
+                f"- **Failed Steps (orthogonal)**: {fs['failed_step_count']} step(s), "
+                f"{fs['failed_duration_seconds']:.1f}s ({fs['failed_duration_pct']}% of step time)"
+            )
         for c in cats:
             lines.append(
                 f"- `{c['category']}` ({c['step_count']} steps): "
