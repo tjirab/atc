@@ -308,6 +308,30 @@ class GitHubTaskProvider:
                 cwd=workspace,
             )
 
+    async def get_review_state(self, workspace: Path, review_id: str) -> str:
+        """Return normalized PR state (`open`, `merged`, `closed`, or `unknown`)."""
+        out = await self._run(
+            "gh",
+            "pr",
+            "view",
+            str(review_id),
+            "--json",
+            "state",
+            cwd=workspace,
+        )
+        try:
+            data = json.loads(out or "{}")
+        except json.JSONDecodeError as exc:
+            raise TaskProviderError(f"Invalid JSON from gh pr view: {exc}") from exc
+        state = str(data.get("state") or "").strip().upper()
+        if state == "OPEN":
+            return "open"
+        if state == "MERGED":
+            return "merged"
+        if state == "CLOSED":
+            return "closed"
+        return "unknown"
+
     async def mark_review_ready(self, workspace: Path, review_id: str) -> None:
         """Mark a draft PR as ready for review (idempotent if already ready)."""
         try:

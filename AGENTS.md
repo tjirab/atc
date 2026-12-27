@@ -12,7 +12,7 @@ Operational guidelines for AI coding agents working on `atc`. Read the deeper co
 
 ```text
 src/atc/
-  cli.py           # CLI entrypoints (serve, add-repo, edit-repo, list-repos, list-providers, install-skills)
+  cli.py           # CLI entrypoints (serve, add-repo, edit-repo, list-repos, list-providers, install-skills, cleanup-worktrees)
   config.py        # OS paths, DEFAULT_SETTINGS, label specs
   web.py           # FastAPI routes, exports, SSE stream
   coordinator.py   # Thin Coordinator facade (provider resolution, controls, task state machine)
@@ -22,6 +22,7 @@ src/atc/
   followup.py      # FollowupRunner streaming chat and re-verify queuing
   phases/          # Phase runners: implement.py, review.py, fix.py, turn_runner.py
   workflow.py      # Deterministic git worktree, dep sync, merge prep, checks, commit/push, PR body helpers
+  worktree_cleanup.py # Automated/manual cleanup for done, merged, closed, and stale task worktrees
   db.py            # SQLite WAL persistence, migrations, CRUD, thin analytics delegators
   analytics.py     # Waterfalls, token I/O diagnostics, analytics rollups, exports, reports
   progress.py      # 6-stage canonical progress tracker

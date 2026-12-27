@@ -210,6 +210,36 @@ class LocalTaskProvider:
                 return
         raise TaskProviderError(f"Local task #{item_id} not found")
 
+    @staticmethod
+    def _find_review_entry(
+        tasks: list[dict[str, Any]], review_id: str
+    ) -> dict[str, Any] | None:
+        rid = str(review_id)
+        pr_id = f"pr-{rid}"
+        for entry in tasks:
+            pr_num = entry.get("pr_number")
+            if (pr_num is not None and str(pr_num) == rid) or str(entry.get("id")) == pr_id:
+                return entry
+        for entry in tasks:
+            if str(entry.get("id")) == rid:
+                return entry
+        return None
+
+    async def get_review_state(self, workspace: Path, review_id: str) -> str:
+        """Return normalized local PR state (`open`, `merged`, `closed`, or `unknown`)."""
+        data = self._load(workspace)
+        entry = self._find_review_entry(data["tasks"], review_id)
+        if entry is None:
+            return "unknown"
+        state = str(entry.get("state") or "").strip().upper()
+        if state == "OPEN":
+            return "open"
+        if state == "MERGED":
+            return "merged"
+        if state == "CLOSED":
+            return "closed"
+        return "unknown"
+
     async def mark_review_ready(self, workspace: Path, review_id: str) -> None:
         data = self._load(workspace)
         changed = False

@@ -21,6 +21,9 @@
     {% if task.status in ['needs_human', 'failed', 'cancelled'] %}
       <button class="btn-primary" onclick="retryTask({{ task.id }})">Retry Task</button>
     {% endif %}
+    {% if task.worktree_dir %}
+      <button type="button" class="btn-sm" id="cleanup-worktree-btn" onclick="cleanupTaskWorktree({{ task.id }})"{% if active_task_id == task.id %} disabled{% endif %}>Clean Worktree</button>
+    {% endif %}
     {% if task.status not in ['approved', 'done'] %}
       <button type="button" class="btn-sm" id="mark-done-btn" onclick="markTaskDone({{ task.id }})"{% if active_task_id == task.id %} disabled{% endif %}>Mark as Done</button>
     {% endif %}
@@ -874,6 +877,25 @@
     }
   }
 
+  async function cleanupTaskWorktree(taskId) {
+    const btn = document.getElementById('cleanup-worktree-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiPost(`/api/tasks/${taskId}/cleanup-worktree`, {});
+      const c = res.cleanup || {};
+      if (c.status === 'removed' || c.status === 'already_missing') {
+        showToast(c.reason || 'Worktree cleaned up');
+        setTimeout(() => window.location.reload(), 300);
+      } else {
+        showToast(`${c.status || 'skipped'}: ${c.reason || 'Worktree not removed'}`, c.status === 'error');
+        if (btn) btn.disabled = false;
+      }
+    } catch (err) {
+      showToast(err.message || 'Worktree cleanup failed', true);
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function checkTaskCI(taskId, autoFix = false) {
     const checkBtn = document.getElementById('check-ci-btn');
     const healBtn = document.getElementById('ci-self-heal-btn');
@@ -957,6 +979,8 @@
         const activeNow = ev.snapshot.active_task_id === TASK_ID;
         const markDoneBtn = document.getElementById('mark-done-btn');
         if (markDoneBtn) markDoneBtn.disabled = activeNow;
+        const cleanupBtn = document.getElementById('cleanup-worktree-btn');
+        if (cleanupBtn) cleanupBtn.disabled = activeNow;
         if (isTaskActive && !activeNow && reloadOnFinish) {
           isTaskActive = false;
           reloadOnFinish = false;

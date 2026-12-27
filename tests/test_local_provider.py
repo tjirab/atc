@@ -114,3 +114,54 @@ async def test_local_task_provider_lifecycle(tmp_path: Path) -> None:
     fu_item = await provider.get_item(ws, "103")
     assert fu_item.body == "Follow-up"
     assert fu_item.labels == ["chore"]
+
+    # get_review_state
+    assert await provider.get_review_state(ws, "1") == "open"
+    assert await provider.get_review_state(ws, "999") == "unknown"
+    saved = json.loads(qfile.read_text(encoding="utf-8"))
+    for entry in saved["tasks"]:
+        if entry.get("pr_number") == 1:
+            entry["state"] = "MERGED"
+    qfile.write_text(json.dumps(saved), encoding="utf-8")
+    assert await provider.get_review_state(ws, "1") == "merged"
+    saved["tasks"][-1]["pr_number"] = 2
+    saved["tasks"][-1]["state"] = "CLOSED"
+    saved["tasks"].append({"id": "pr-3", "pr_number": 3, "state": "WEIRD"})
+    qfile.write_text(json.dumps(saved), encoding="utf-8")
+    assert await provider.get_review_state(ws, "2") == "closed"
+    assert await provider.get_review_state(ws, "3") == "unknown"
+
+
+async def test_local_get_review_state_prefers_pr_over_issue_id_collision(tmp_path: Path) -> None:
+    provider = LocalTaskProvider()
+    ws = await provider.validate_workspace(tmp_path)
+    qfile = ws / ".atc" / "tasks.json"
+    qfile.parent.mkdir(parents=True, exist_ok=True)
+
+    # Closed issue "1" precedes open PR 1 -> must return "open"
+    qfile.write_text(
+        json.dumps(
+            {
+                "tasks": [
+                    {"id": "1", "title": "Issue 1", "state": "CLOSED"},
+                    {"id": "pr-1", "pr_number": 1, "title": "PR 1", "state": "OPEN"},
+                    {"id": "4", "title": "Issue 4", "state": "OPEN"},
+                    {"id": "pr-4", "title": "PR 4 without pr_number", "state": "CLOSED"},
+                    {"id": "50", "title": "Standalone entry", "state": "CLOSED"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert await provider.get_review_state(ws, "1") == "open"
+    assert await provider.get_review_state(ws, "4") == "closed"
+    assert await provider.get_review_state(ws, "50") == "closed"
+    assert await provider.get_review_state(ws, "999") == "unknown"
+
+    # Open issue "1" precedes merged PR 1 -> must return "merged"
+    data = json.loads(qfile.read_text(encoding="utf-8"))
+    data["tasks"][0]["state"] = "OPEN"
+    data["tasks"][1]["state"] = "MERGED"
+    qfile.write_text(json.dumps(data), encoding="utf-8")
+    assert await provider.get_review_state(ws, "1") == "merged"
+

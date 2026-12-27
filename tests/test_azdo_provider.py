@@ -967,3 +967,29 @@ async def test_post_comment_pr_and_work_item_cleans_tempfile(
     with pytest.raises(TaskProviderError, match="invoke failed"):
         await provider.post_comment(tmp_path, "pr", "25", "Fails cleanly")
     assert captured_tmp_path is not None and not captured_tmp_path.exists()
+
+
+async def test_azdo_get_review_state_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = AzureDevOpsTaskProvider()
+    response = '{"status": "active"}'
+
+    async def fake_run(self: AzureDevOpsTaskProvider, *args: str, cwd: Path | None = None) -> str:
+        if args[-2:] == ("get-url", "origin"):
+            return REMOTE_HTTPS
+        return response
+
+    monkeypatch.setattr(AzureDevOpsTaskProvider, "_run", fake_run)
+
+    assert await provider.get_review_state(tmp_path, "25") == "open"
+    response = '{"status": "completed"}'
+    assert await provider.get_review_state(tmp_path, "25") == "merged"
+    response = '{"status": "abandoned"}'
+    assert await provider.get_review_state(tmp_path, "25") == "closed"
+    response = '{"status": "other"}'
+    assert await provider.get_review_state(tmp_path, "25") == "unknown"
+    response = "[]"
+    with pytest.raises(TaskProviderError, match="Expected JSON object"):
+        await provider.get_review_state(tmp_path, "25")
+

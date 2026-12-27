@@ -35,6 +35,7 @@ uv run atc add-repo ~/code/my-lib --provider github --provider local --worker-mo
 uv run atc edit-repo 1 --worker-model gemini-4-neon-high --quota-group "Gemini Models"
 uv run atc list-repos
 uv run atc list-providers
+uv run atc cleanup-worktrees --dry-run
 ```
 
 Built-in plugins:
