@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -107,6 +107,7 @@ class Database:
                     needs_human_label TEXT NOT NULL DEFAULT 'auto-needs-human',
                     max_rounds INTEGER NOT NULL DEFAULT 3,
                     max_open_prs INTEGER NOT NULL DEFAULT 5,
+                    max_concurrent_tasks INTEGER NOT NULL DEFAULT 1,
                     last_polled_at TEXT,
                     open_prs_count INTEGER NOT NULL DEFAULT 0,
                     queued_issues_count INTEGER NOT NULL DEFAULT 0,
@@ -231,6 +232,7 @@ class Database:
                 ("sandbox_mode", "TEXT NOT NULL DEFAULT ''"),
                 ("sandbox_network", "TEXT NOT NULL DEFAULT ''"),
                 ("sandbox_image", "TEXT NOT NULL DEFAULT ''"),
+                ("max_concurrent_tasks", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "tasks": [
                 ("source_provider", "TEXT NOT NULL DEFAULT 'github'"),
@@ -357,6 +359,7 @@ class Database:
         needs_human_label: str = "auto-needs-human",
         max_rounds: int = 3,
         max_open_prs: int = 5,
+        max_concurrent_tasks: int = 1,
     ) -> dict[str, Any]:
         """Insert a repository and return its row."""
         now = utc_now_iso()
@@ -372,8 +375,8 @@ class Database:
                     worker_model, review_model, worker_effort, review_effort, quota_group,
                     sandbox_mode, sandbox_network, sandbox_image,
                     queue_label, in_progress_label, pr_open_label, needs_human_label,
-                    max_rounds, max_open_prs, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_rounds, max_open_prs, max_concurrent_tasks, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -397,6 +400,7 @@ class Database:
                     needs_human_label,
                     max_rounds,
                     max_open_prs,
+                    max(1, int(max_concurrent_tasks)),
                     now,
                 ),
             )
@@ -428,6 +432,7 @@ class Database:
             "needs_human_label",
             "max_rounds",
             "max_open_prs",
+            "max_concurrent_tasks",
         }
         if "task_providers" in fields and fields["task_providers"] is not None:
             providers = self._normalize_task_providers(fields.pop("task_providers"))
@@ -443,6 +448,8 @@ class Database:
                 continue
             if key == "enabled":
                 value = 1 if value else 0
+            elif key == "max_concurrent_tasks":
+                value = max(1, int(value))
             updates.append(f"{key} = ?")
             params.append(value)
 
@@ -669,35 +676,66 @@ class Database:
             ).fetchall()
         return [self._decode_task_row(row) for row in rows]
 
-    def find_resumable_task(self) -> dict[str, Any] | None:
+    def find_resumable_task(
+        self,
+        *,
+        exclude_task_ids: Collection[int] = (),
+        exclude_repo_ids: Collection[int] = (),
+    ) -> dict[str, Any] | None:
         """Return the oldest unfinished in-flight task belonging to an enabled repo."""
         placeholders = ",".join("?" for _ in RESUMABLE_STATUSES)
+        clauses = ["r.enabled = 1", f"t.status IN ({placeholders})"]
+        params: list[Any] = list(RESUMABLE_STATUSES)
+        if exclude_task_ids:
+            excl_t = ",".join("?" for _ in exclude_task_ids)
+            clauses.append(f"t.id NOT IN ({excl_t})")
+            params.extend(int(tid) for tid in exclude_task_ids)
+        if exclude_repo_ids:
+            excl_r = ",".join("?" for _ in exclude_repo_ids)
+            clauses.append(f"t.repo_id NOT IN ({excl_r})")
+            params.extend(int(rid) for rid in exclude_repo_ids)
         with self.connect() as conn:
             row = conn.execute(
                 f"""
                 SELECT t.id
                 FROM tasks t
                 JOIN repos r ON r.id = t.repo_id
-                WHERE r.enabled = 1 AND t.status IN ({placeholders})
+                WHERE {' AND '.join(clauses)}
                 ORDER BY t.id ASC
                 LIMIT 1
                 """,
-                RESUMABLE_STATUSES,
+                params,
             ).fetchone()
         return self.get_task(int(row["id"])) if row else None
 
-    def find_queued_task(self) -> dict[str, Any] | None:
+    def find_queued_task(
+        self,
+        *,
+        exclude_task_ids: Collection[int] = (),
+        exclude_repo_ids: Collection[int] = (),
+    ) -> dict[str, Any] | None:
         """Return the oldest manually queued task belonging to an enabled repo."""
+        clauses = ["r.enabled = 1", "t.status = 'queued'"]
+        params: list[Any] = []
+        if exclude_task_ids:
+            excl_t = ",".join("?" for _ in exclude_task_ids)
+            clauses.append(f"t.id NOT IN ({excl_t})")
+            params.extend(int(tid) for tid in exclude_task_ids)
+        if exclude_repo_ids:
+            excl_r = ",".join("?" for _ in exclude_repo_ids)
+            clauses.append(f"t.repo_id NOT IN ({excl_r})")
+            params.extend(int(rid) for rid in exclude_repo_ids)
         with self.connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT t.id
                 FROM tasks t
                 JOIN repos r ON r.id = t.repo_id
-                WHERE r.enabled = 1 AND t.status = 'queued'
+                WHERE {' AND '.join(clauses)}
                 ORDER BY t.id ASC
                 LIMIT 1
-                """
+                """,
+                params,
             ).fetchone()
         return self.get_task(int(row["id"])) if row else None
 

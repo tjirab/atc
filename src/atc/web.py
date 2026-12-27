@@ -89,6 +89,10 @@ def _opt_int(val: str | None) -> int | None:
         raise HTTPException(status_code=400, detail=f"Invalid integer parameter: {val}") from exc
 
 
+class CancelRunnerRequest(BaseModel):
+    task_id: int | None = None
+
+
 class ToggleRequest(BaseModel):
     enabled: bool
 
@@ -115,6 +119,7 @@ class AddRepoRequest(BaseModel):
     needs_human_label: str = "auto-needs-human"
     max_rounds: int = 3
     max_open_prs: int = 5
+    max_concurrent_tasks: int = 1
 
 
 class UpdateRepoRequest(BaseModel):
@@ -138,6 +143,7 @@ class UpdateRepoRequest(BaseModel):
     needs_human_label: str | None = None
     max_rounds: int | None = None
     max_open_prs: int | None = None
+    max_concurrent_tasks: int | None = None
 
 
 class TriggerIssueRequest(BaseModel):
@@ -258,6 +264,8 @@ def create_app(
                 "audit": audit,
                 "escalation": audit.get("escalation"),
                 "active_task_id": coord.active_task_id,
+                "active_task_ids": coord.active_task_ids,
+                "is_task_active": coord.is_task_active(task_id),
             },
         )
 
@@ -449,9 +457,18 @@ def create_app(
         return JSONResponse(snapshot)
 
     @app.post("/api/runner/cancel")
-    async def cancel_runner() -> JSONResponse:
-        cancelled = await coord.cancel_active_task()
+    async def cancel_runner(body: CancelRunnerRequest | None = None) -> JSONResponse:
+        cancelled = await coord.cancel_active_task(task_id=body.task_id if body else None)
         return JSONResponse({"cancelled": cancelled, "snapshot": coord.snapshot()})
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    async def cancel_task(task_id: int) -> JSONResponse:
+        if not db.get_task(task_id):
+            raise HTTPException(status_code=404, detail="Task not found")
+        cancelled = await coord.cancel_task(task_id)
+        return JSONResponse(
+            {"cancelled": cancelled, "task_id": task_id, "snapshot": coord.snapshot()}
+        )
 
     @app.post("/api/settings")
     async def update_settings(body: dict[str, Any]) -> JSONResponse:
@@ -477,6 +494,11 @@ def create_app(
                 if not raw_days.isdigit():
                     raise ValueError("worktree_stale_days must be a non-negative integer")
                 cleaned["worktree_stale_days"] = str(int(raw_days))
+            if "max_concurrent_tasks" in cleaned:
+                raw_conc = cleaned["max_concurrent_tasks"].strip()
+                if not raw_conc.isdigit() or int(raw_conc) < 1:
+                    raise ValueError("max_concurrent_tasks must be a positive integer (>= 1)")
+                cleaned["max_concurrent_tasks"] = str(int(raw_conc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         settings = db.update_settings(cleaned)
@@ -525,6 +547,7 @@ def create_app(
                 needs_human_label=body.needs_human_label,
                 max_rounds=max(1, body.max_rounds),
                 max_open_prs=max(0, body.max_open_prs),
+                max_concurrent_tasks=max(1, body.max_concurrent_tasks),
             )
         except sqlite3.IntegrityError as exc:
             raise HTTPException(
@@ -591,6 +614,11 @@ def create_app(
             needs_human_label=body.needs_human_label,
             max_rounds=max(1, body.max_rounds) if body.max_rounds is not None else None,
             max_open_prs=max(0, body.max_open_prs) if body.max_open_prs is not None else None,
+            max_concurrent_tasks=(
+                max(1, body.max_concurrent_tasks)
+                if body.max_concurrent_tasks is not None
+                else None
+            ),
         )
         coord._wake_event.set()
         coord._broadcast_state()

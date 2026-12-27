@@ -191,11 +191,12 @@ class CIGate:
 
                 return res
 
-        self._coord._active_turn_task = asyncio.create_task(_poll())
+        poll_task = asyncio.create_task(_poll())
+        self._coord._workers.set_turn_task(task_id, poll_task)
         try:
-            return await self._coord._active_turn_task
+            return await poll_task
         finally:
-            self._coord._active_turn_task = None
+            self._coord._workers.clear_turn_task(task_id)
 
     async def check_task_ci(self, task_id: int, *, auto_fix: bool = False) -> dict[str, Any]:
         """Inspect live remote CI checks for a task's PR and optionally trigger self-heal."""
@@ -243,14 +244,18 @@ class CIGate:
             task = self._coord.db.get_task(task_id)
             if not task:
                 raise LookupError(f"Task {task_id} not found")
-            if task["status"] in ACTIVE_TASK_STATUSES:
+            if task["status"] in ACTIVE_TASK_STATUSES or self._coord.is_task_active(task_id):
                 raise CoordinatorConflictError(f"Task #{task_id} is currently {task['status']}")
-            if not self._coord._is_enabled() and self._coord._is_busy():
+            wt_str = str(task.get("worktree_dir") or "").strip()
+            settings = self._coord.db.get_settings()
+            if not self._coord._is_enabled() and (
+                not self._coord._workers.has_capacity(settings)
+                or (wt_str and self._coord._workers.is_workdir_active(Path(wt_str)))
+            ):
                 raise CoordinatorConflictError(
                     "Coordinator is paused and another turn is currently executing; "
                     "wait for it to finish or cancel it first."
                 )
-            wt_str = str(task.get("worktree_dir") or "").strip()
             if not wt_str or not Path(wt_str).is_dir():
                 raise ValueError(
                     f"Task #{task_id} has no local worktree directory for CI self-heal"

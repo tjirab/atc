@@ -173,15 +173,13 @@ class WorktreeCleaner:
             self._coord._record_log(message, task_id=task_id, update_activity=False)
 
     def _collect_active_paths(self, all_wt_tasks: list[dict[str, Any]]) -> set[Path]:
-        active_id = self._coord.active_task_id if self._coord is not None else None
+        active_ids = set(self._coord.active_task_ids) if self._coord is not None else set()
         active_paths: set[Path] = set()
         for t in all_wt_tasks:
             wt_str = str(t.get("worktree_dir") or "").strip()
             if not wt_str:
                 continue
-            if t["status"] in ACTIVE_TASK_STATUSES or (
-                active_id is not None and int(t["id"]) == active_id
-            ):
+            if t["status"] in ACTIVE_TASK_STATUSES or int(t["id"]) in active_ids:
                 active_paths.add(Path(wt_str).resolve())
         return active_paths
 
@@ -212,11 +210,9 @@ class WorktreeCleaner:
         if not task:
             raise LookupError(f"Task {task_id} not found")
 
-        active_id = self._coord.active_task_id if self._coord is not None else None
+        active_ids = set(self._coord.active_task_ids) if self._coord is not None else set()
         wt_str = str(task.get("worktree_dir") or "").strip()
-        if task["status"] in ACTIVE_TASK_STATUSES or (
-            active_id is not None and task_id == active_id
-        ):
+        if task["status"] in ACTIVE_TASK_STATUSES or task_id in active_ids:
             res = WorktreeCleanupResult(
                 worktree_dir=Path(wt_str) if wt_str else Path("."),
                 status="skipped_active",
@@ -358,7 +354,7 @@ class WorktreeCleaner:
         all_wt_tasks = self.db.list_tasks_with_worktrees()
         active_paths = self._collect_active_paths(all_wt_tasks)
         summary = CleanupSummary(dry_run=dry_run, force=force)
-        active_id = self._coord.active_task_id if self._coord is not None else None
+        active_ids = set(self._coord.active_task_ids) if self._coord is not None else set()
 
         for repo in repos:
             repo_path = Path(str(repo["path"]))
@@ -377,8 +373,7 @@ class WorktreeCleaner:
                 latest = group[-1]
                 latest_id = int(latest["id"])
                 is_active = wt_path in active_paths or (
-                    latest["status"] in ACTIVE_TASK_STATUSES
-                    or (active_id is not None and latest_id == active_id)
+                    latest["status"] in ACTIVE_TASK_STATUSES or latest_id in active_ids
                 )
                 if is_active:
                     if not auto:

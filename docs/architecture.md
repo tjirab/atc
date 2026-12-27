@@ -47,6 +47,7 @@ flowchart TD
 | `src/atc/coordinator.py` | Thin `Coordinator` facade: provider resolution, lifecycle, controls, task state machine, delegators | ~915 LOC |
 | `src/atc/events.py` | `EventBus` pub/sub ring buffer, `CoordinatorConflictError`, timestamp, step-label, and desktop notification helpers | ~120 LOC |
 | `src/atc/scheduler.py` | `Scheduler`: background polling loop, quota gating, model discovery, round-robin task selection | ~325 LOC |
+| `src/atc/workers.py` | `WorkerPool`: concurrent worker slots, global/per-repo limits, per-task cancellation, token tracking, per-repo git locks | ~290 LOC |
 | `src/atc/ci_gate.py` | `CIGate`: remote CI polling, on-demand check/self-heal, CI and merge-conflict formatting helpers | ~325 LOC |
 | `src/atc/followup.py` | `FollowupRunner`: streaming in-task follow-up chat and re-verification queuing | ~350 LOC |
 | `src/atc/phases/` | Phase runners: `implement.py` (draft PR finalization), `review.py`, `fix.py` (cache-aware resume, merge prep), `turn_runner.py` (retries, step handler, escalation) | ~1,720 LOC |
@@ -180,4 +181,4 @@ Defined by `TaskProvider` in `src/atc/providers/base.py`:
 2. **Extract analytics from `src/atc/db.py`** *(completed)*: Kept `db.py` focused on schema, migrations, CRUD, and thin delegators; moved waterfall construction, token I/O diagnostics, duplicate-tool aggregation, analytics queries, exports, KPI stats, and Markdown report formatting into `src/atc/analytics.py`.
 3. **Formalize `TaskProvider` protocol** *(completed)*: Extracted granular `@runtime_checkable` capability protocols (`DraftReviewProvider`, `ReviewContextProvider`, `ReviewUpdateProvider`, `FollowupItemProvider`, `CICheckProvider`) and `ReviewContext` in `src/atc/providers/base.py`, and replaced duck-typed `getattr`/`callable` checks across `phases/` and `ci_gate.py` with `isinstance(...)`.
 4. **Worktree lifecycle cleanup** *(completed)*: Added safe worktree removal helpers in `workflow.py`, `WorktreeCleaner` in `worktree_cleanup.py`, automatic post-done/post-poll pruning (configurable via `auto_cleanup_worktrees` and `worktree_stale_days`), REST endpoints, dashboard actions, and `atc cleanup-worktrees`.
-5. **Parallel multi-task execution**: Replace the single `active_task_id` constraint with per-repo/per-worktree concurrency control and quota reservation.
+5. **Parallel multi-task execution** *(completed)*: Replaced the single `active_task_id` constraint with `WorkerPool` (`src/atc/workers.py`), configurable global and per-repo concurrency caps (`max_concurrent_tasks`), single-flight/lock-coordinated quota gating, per-task cancellation, and multi-worker dashboard/SSE tracking.

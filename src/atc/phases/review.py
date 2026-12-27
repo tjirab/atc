@@ -51,7 +51,7 @@ async def run_review_phase(
     provider = coord.resolve_task_provider_for_task(task, repo)
     agent = coord.resolve_agent(repo, is_review=True)
 
-    coord.engine_state = "running"
+    coord._mark_engine_running()
     coord.db.update_task(task_id, status="reviewing", phase="review")
     coord._broadcast_state()
 

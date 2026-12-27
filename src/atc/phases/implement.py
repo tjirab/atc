@@ -46,7 +46,7 @@ async def run_implement_phase(
             coord.db.update_task(task_id, status="waiting_quota")
             return False
 
-    coord.engine_state = "running"
+    coord._mark_engine_running()
     coord.db.update_task(task_id, status="implementing", phase="implement", stage="triage")
     coord._broadcast_state()
 
@@ -125,6 +125,7 @@ async def run_implement_phase(
             human_guidance=human_guidance,
         )
 
+    coord._workers.set_workdir(task_id, turn_workdir)
     result = await coord._run_turn_with_retries(
         task_id=task_id,
         repo=repo,
@@ -329,6 +330,7 @@ async def run_implement_phase(
         last_reviewed_sha="",
         human_guidance="",
     )
+    coord._workers.set_workdir(task_id, wt_path)
     coord._record_log(f"Implementation ready: PR #{pr_number} ({pr_url})", task_id=task_id)
     return True
 

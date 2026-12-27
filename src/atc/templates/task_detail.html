@@ -22,10 +22,10 @@
       <button class="btn-primary" onclick="retryTask({{ task.id }})">Retry Task</button>
     {% endif %}
     {% if task.worktree_dir %}
-      <button type="button" class="btn-sm" id="cleanup-worktree-btn" onclick="cleanupTaskWorktree({{ task.id }})"{% if active_task_id == task.id %} disabled{% endif %}>Clean Worktree</button>
+      <button type="button" class="btn-sm" id="cleanup-worktree-btn" onclick="cleanupTaskWorktree({{ task.id }})"{% if is_task_active %} disabled{% endif %}>Clean Worktree</button>
     {% endif %}
     {% if task.status not in ['approved', 'done'] %}
-      <button type="button" class="btn-sm" id="mark-done-btn" onclick="markTaskDone({{ task.id }})"{% if active_task_id == task.id %} disabled{% endif %}>Mark as Done</button>
+      <button type="button" class="btn-sm" id="mark-done-btn" onclick="markTaskDone({{ task.id }})"{% if is_task_active %} disabled{% endif %}>Mark as Done</button>
     {% endif %}
     {% include "_theme_switcher.html" %}
   </div>
@@ -236,7 +236,7 @@
     {% endfor %}
   </div>
 
-  <div id="followup-live" class="chat-live {% if active_task_id != task.id %}hidden{% endif %}">
+  <div id="followup-live" class="chat-live {% if not is_task_active %}hidden{% endif %}">
     <div class="activity-now">
       <span class="activity-dot activity-dot-running"></span>
       <span id="followup-live-status" class="activity-text">Running turn...</span>
@@ -677,7 +677,7 @@
 {% block scripts %}
 <script>
   const TASK_ID = {{ task.id }};
-  let isTaskActive = {{ 'true' if active_task_id == task.id else 'false' }};
+  let isTaskActive = {{ 'true' if is_task_active else 'false' }};
   let reloadOnFinish = isTaskActive;
 
   function copyResume() {
@@ -792,7 +792,7 @@
       if (streamWrap) streamWrap.classList.add('hidden');
       if (reverify) {
         reloadOnFinish = true;
-        isTaskActive = Boolean(res.snapshot && res.snapshot.active_task_id === TASK_ID);
+        isTaskActive = Boolean(res.snapshot && (res.snapshot.active_task_id === TASK_ID || (res.snapshot.active_task_ids || []).includes(TASK_ID)));
         if (live && (res.running || isTaskActive)) live.classList.remove('hidden');
         if (liveStatus) liveStatus.textContent = 'Queued fix, review & CI re-verification...';
         showToast(`Queued re-verification for task #${TASK_ID}`);
@@ -811,7 +811,7 @@
 
   async function cancelActiveTurn() {
     try {
-      const res = await apiPost('/api/runner/cancel');
+      const res = await apiPost(`/api/tasks/${TASK_ID}/cancel`);
       showToast(res.cancelled ? 'Cancellation requested' : 'No active turn');
     } catch (err) {
       showToast(err.message || 'Cancel failed', true);
@@ -906,7 +906,7 @@
       renderCIPanel(res.ci);
       if (res.triggered_fix) {
         reloadOnFinish = true;
-        isTaskActive = Boolean(res.snapshot && res.snapshot.active_task_id === TASK_ID);
+        isTaskActive = Boolean(res.snapshot && (res.snapshot.active_task_id === TASK_ID || (res.snapshot.active_task_ids || []).includes(TASK_ID)));
         const live = document.getElementById('followup-live');
         const liveStatus = document.getElementById('followup-live-status');
         if (live) live.classList.remove('hidden');
@@ -970,13 +970,15 @@
         if (liveStatus && ev.message) liveStatus.textContent = ev.message;
         if (liveTokens && ev.tokens) liveTokens.textContent = `${fmtNum(ev.tokens.total_tokens)} tok`;
       } else if (ev.type === 'state' && ev.snapshot) {
-        const snapTask = (ev.snapshot.active_task && ev.snapshot.active_task.id === TASK_ID)
-          ? ev.snapshot.active_task
-          : (ev.snapshot.tasks || []).find(t => t.id === TASK_ID);
+        const snapActiveList = Array.isArray(ev.snapshot.active_tasks) ? ev.snapshot.active_tasks : [];
+        const snapTask = snapActiveList.find(t => t.id === TASK_ID)
+          || ((ev.snapshot.active_task && ev.snapshot.active_task.id === TASK_ID) ? ev.snapshot.active_task : null)
+          || (ev.snapshot.tasks || []).find(t => t.id === TASK_ID);
         if (snapTask && snapTask.progress) {
           updateTaskProgressUI(snapTask.progress);
         }
-        const activeNow = ev.snapshot.active_task_id === TASK_ID;
+        const activeNow = ev.snapshot.active_task_id === TASK_ID
+          || (Array.isArray(ev.snapshot.active_task_ids) && ev.snapshot.active_task_ids.includes(TASK_ID));
         const markDoneBtn = document.getElementById('mark-done-btn');
         if (markDoneBtn) markDoneBtn.disabled = activeNow;
         const cleanupBtn = document.getElementById('cleanup-worktree-btn');
