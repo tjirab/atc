@@ -9,24 +9,29 @@
     <img src="/assets/atc-light.svg" alt="atc" class="brand-logo logo-light" style="height:28px;width:28px;">
     <div>
       <h1>Analytics &amp; Audit</h1>
-      <div class="brand-sub">Spend &amp; duration by step, task, repo, model, and over time</div>
+      <div class="brand-sub">Autonomy, deterministic bottlenecks, and efficiency tuning</div>
     </div>
   </div>
   <div class="actions">
-    <button class="btn-sm" onclick="copyOptimizationBrief('/api/audit/optimization-report?' + currentFilterParams().toString())">Copy Optimization Brief</button>
-    <a id="export-steps-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps">Export CSV (Steps)</a>
-    <a id="export-turns-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=turns">Export CSV (Turns)</a>
-    <a id="export-steps-json" class="btn btn-sm" href="/api/audit/export?format=json&amp;scope=steps">Export JSON</a>
+    <details class="export-menu" id="export-menu">
+      <summary class="btn btn-sm">Export &#9662;</summary>
+      <div class="export-menu-list">
+        <button type="button" class="btn-sm" id="copy-brief-btn">Copy Optimization Brief</button>
+        <a id="export-steps-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=steps">Export CSV (Steps)</a>
+        <a id="export-turns-csv" class="btn btn-sm" href="/api/audit/export?format=csv&amp;scope=turns">Export CSV (Turns)</a>
+        <a id="export-steps-json" class="btn btn-sm" href="/api/audit/export?format=json&amp;scope=steps">Export JSON</a>
+      </div>
+    </details>
     {% include "_theme_switcher.html" %}
   </div>
 </div>
 
 <!-- Filter Bar -->
-<div class="card">
+<div class="card" style="padding:12px 16px;">
   <div class="row-flex" style="gap:14px;">
     <label class="row-flex" style="gap:6px;">
       <span class="muted" style="font-size:12px;">Repository</span>
-      <select id="filter-repo" onchange="reloadAnalytics()">
+      <select id="filter-repo">
         <option value="">All Repositories</option>
         {% for r in repos %}
           <option value="{{ r.id }}">{{ r.name }}</option>
@@ -35,248 +40,228 @@
     </label>
     <label class="row-flex" style="gap:6px;">
       <span class="muted" style="font-size:12px;">Model</span>
-      <select id="filter-model" onchange="reloadAnalytics()">
+      <select id="filter-model">
         <option value="">All Models</option>
       </select>
     </label>
-    <label class="row-flex" style="gap:6px;">
-      <span class="muted" style="font-size:12px;">Window</span>
-      <select id="filter-days" onchange="reloadAnalytics()">
-        <option value="7">Last 7 days</option>
-        <option value="30" selected>Last 30 days</option>
-        <option value="90">Last 90 days</option>
-        <option value="0">All time</option>
-      </select>
-    </label>
-    <div class="filter-pills" id="window-pills" role="group" aria-label="Quick window presets">
-      <button type="button" class="filter-pill" data-days="7" onclick="setWindowDays('7')">7d</button>
-      <button type="button" class="filter-pill" data-days="30" onclick="setWindowDays('30')">30d</button>
-      <button type="button" class="filter-pill" data-days="90" onclick="setWindowDays('90')">90d</button>
-      <button type="button" class="filter-pill" data-days="0" onclick="setWindowDays('0')">All</button>
+    <div class="filter-pills" id="window-pills" role="group" aria-label="Time window">
+      <button type="button" class="filter-pill" data-days="7">7d</button>
+      <button type="button" class="filter-pill" data-days="30">30d</button>
+      <button type="button" class="filter-pill" data-days="90">90d</button>
+      <button type="button" class="filter-pill" data-days="0">All</button>
     </div>
     <div class="spacer"></div>
-    <button type="button" class="btn-sm" onclick="resetFilters()">Reset</button>
-    <button type="button" class="btn-sm" onclick="reloadAnalytics()">Refresh</button>
+    <button type="button" class="btn-sm" id="reset-filters-btn">Reset</button>
+    <button type="button" class="btn-sm" id="refresh-analytics-btn">Refresh</button>
   </div>
 </div>
 
-<!-- Summary KPIs -->
-<div class="card">
-  <div class="row-flex" style="margin-bottom:10px;">
-    <h2 class="card-title" style="margin:0;">Global / Filtered Summary</h2>
-    <div class="spacer"></div>
-    <span id="period-comparison-note" class="muted mono" style="font-size:11px;"></span>
-  </div>
-  <div class="grid-4" id="summary-kpis"></div>
-</div>
+<!-- Tab Bar -->
+<nav class="analytics-tabs" role="tablist" aria-label="Analytics sections">
+  <button type="button" class="analytics-tab active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+  <button type="button" class="analytics-tab" role="tab" aria-selected="false" data-tab="repos">Repos</button>
+  <button type="button" class="analytics-tab" role="tab" aria-selected="false" data-tab="models">Models &amp; Agents</button>
+  <button type="button" class="analytics-tab" role="tab" aria-selected="false" data-tab="audit">Tasks &amp; Audit</button>
+</nav>
 
-<!-- Over Time Chart -->
-<div class="card">
-  <div class="row-flex" style="margin-bottom:10px;">
-    <h2 class="card-title" style="margin:0;">Spend &amp; Duration Over Time</h2>
-    <div class="spacer"></div>
-    <button id="metric-tokens-btn" class="btn-sm btn-primary" onclick="setChartMetric('tokens')">Tokens / Day</button>
-    <button id="metric-dur-btn" class="btn-sm" onclick="setChartMetric('duration')">Duration / Day</button>
-    <button id="metric-tasks-btn" class="btn-sm" onclick="setChartMetric('tasks')">Tasks / Day</button>
-  </div>
-  <div id="over-time-chart" style="width:100%; overflow-x:auto;"></div>
-</div>
-
-<!-- Task Composition Profiling -->
-<div class="card" id="composition-card">
-  <div class="row-flex" style="margin-bottom:10px;">
-    <h2 class="card-title" style="margin:0;">Task Composition Profiling</h2>
-    <div class="spacer"></div>
-    <div class="legend">
-      <span class="legend-item"><span class="legend-swatch cat-swatch-llm"></span>LLM</span>
-      <span class="legend-item"><span class="legend-swatch cat-swatch-command"></span>Commands</span>
-      <span class="legend-item"><span class="legend-swatch cat-swatch-read"></span>Reads</span>
-      <span class="legend-item"><span class="legend-swatch cat-swatch-edit"></span>Edits</span>
-      <span class="legend-item"><span class="legend-swatch cat-swatch-error"></span>Errors</span>
-      <span class="legend-item"><span class="legend-swatch cat-swatch-other"></span>Other</span>
-    </div>
-  </div>
-  <div id="step-category-bar" style="margin-bottom:12px;"></div>
-  <div class="grid-4" id="composition-kpis" style="margin-bottom:14px;"></div>
-  <div class="grid-2">
-    <div>
-      <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:8px;">Phase &times; Tool Composition</div>
-      <div id="phase-matrix-box"></div>
-    </div>
-    <div>
-      <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:8px;">Step Category Share</div>
-      <div id="step-category-list" style="margin-bottom:14px;"></div>
-      <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:8px;">By Round Share</div>
-      <div id="by-round-box"></div>
-    </div>
-  </div>
-</div>
-
-<!-- Cross-Run Trend Comparison -->
-<div class="card" id="comparison-card">
-  <div class="row-flex" style="margin-bottom:10px;">
-    <h2 class="card-title" style="margin:0;">Cross-Run Trend Comparison</h2>
-    <div class="spacer"></div>
-    <div class="filter-pills" role="group" aria-label="Comparison dimension">
-      <button type="button" id="compare-dim-window" class="filter-pill active" onclick="setCompareDimension('window')">Time Windows</button>
-      <button type="button" id="compare-dim-model" class="filter-pill" onclick="setCompareDimension('model')">Models</button>
-      <button type="button" id="compare-dim-repo" class="filter-pill" onclick="setCompareDimension('repo')">Repositories</button>
-    </div>
-  </div>
-  <div class="row-flex" style="margin-bottom:12px; gap:10px;">
-    <label class="row-flex" style="gap:6px;">
-      <span class="muted mono" style="font-size:11px;">LEFT</span>
-      <select id="compare-left" onchange="loadComparison()"></select>
-    </label>
-    <span class="muted mono" style="font-size:11px;">vs</span>
-    <label class="row-flex" style="gap:6px;">
-      <span class="muted mono" style="font-size:11px;">RIGHT</span>
-      <select id="compare-right" onchange="loadComparison()"></select>
-    </label>
-    <div class="spacer"></div>
-    <button type="button" class="btn-sm" onclick="loadComparison()">Compare</button>
-  </div>
-  <div id="comparison-body"></div>
-</div>
-
-<!-- Token I/O Health & Optimization Opportunities -->
-<div class="card">
-  <div class="row-flex" style="margin-bottom:10px;">
-    <h2 class="card-title" style="margin:0;">Token I/O Health &amp; Optimization Opportunities</h2>
-    <div class="spacer"></div>
-    <div class="legend">
-      <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Uncached Input</span>
-      <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>Cache Read</span>
-      <span class="legend-item"><span class="legend-swatch" style="background:var(--lilac);"></span>Output</span>
-      <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Thinking</span>
-    </div>
-  </div>
-  <div id="token-io-bar" style="margin-bottom:12px;"></div>
-  <div class="grid-4" id="token-io-kpis" style="margin-bottom:14px;"></div>
-  <div style="border-top:1px solid var(--border); padding-top:10px;">
-    <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Repeated Tool Calls (Same Turn)</div>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead>
-          <tr>
-            <th>Tool</th>
-            <th>Command / Target</th>
-            <th>Extra Calls</th>
-            <th>Affected Turns</th>
-            <th>Wasted Time</th>
-          </tr>
-        </thead>
-        <tbody id="repeated-tools-tbody"></tbody>
-      </table>
-    </div>
-  </div>
-</div>
-
-<!-- Rework-Cause Attribution -->
-<div class="card" id="rework-causes-card">
-  <div class="row-flex" style="margin-bottom:10px;">
-    <h2 class="card-title" style="margin:0;">Rework-Cause Attribution</h2>
-    <div class="spacer"></div>
-    <span id="rework-summary-badge" class="muted mono" style="font-size:11px;"></span>
-  </div>
-  <div class="grid-2">
-    <div id="rework-causes-box"></div>
-    <div style="overflow-x:auto;">
-      <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Recent Reworked Tasks</div>
-      <table>
-        <thead>
-          <tr>
-            <th>Task</th>
-            <th>Primary Cause</th>
-            <th>Rework Tok</th>
-            <th>Rework %</th>
-            <th>Time</th>
-          </tr>
-        </thead>
-        <tbody id="rework-tasks-tbody"></tbody>
-      </table>
-    </div>
-  </div>
-</div>
-
-<!-- Phase & Step Type Breakdown -->
-<div class="grid-2">
+<!-- TAB 1: OVERVIEW -->
+<section id="tab-overview" class="analytics-panel" role="tabpanel">
   <div class="card">
-    <div class="row-flex" style="margin-bottom:12px;">
-      <h2 class="card-title" style="margin:0;">By Task Phase</h2>
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Autonomy &amp; Efficiency Pulse</h2>
       <div class="spacer"></div>
-      <div class="legend">
-        <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Tokens (% share)</span>
-        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Duration (% share)</span>
+      <span id="period-comparison-note" class="muted mono" style="font-size:11px;"></span>
+    </div>
+    <div class="grid-4" id="summary-kpis"></div>
+  </div>
+
+  <div class="card" id="insights-card">
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Top Bottlenecks</h2>
+      <div class="spacer"></div>
+      <span class="muted mono" style="font-size:11px;">Deterministic rules · zero LLM</span>
+    </div>
+    <div id="insights-list"></div>
+  </div>
+
+  <div class="card">
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Activity &amp; Outcome Trend</h2>
+      <div class="spacer"></div>
+      <div class="row-flex" style="gap:6px;">
+        <button type="button" id="metric-outcomes-btn" class="btn-sm btn-primary" data-chart-metric="outcomes">Outcomes / Day</button>
+        <button type="button" id="metric-tokens-btn" class="btn-sm" data-chart-metric="tokens">Tokens / Day</button>
+        <button type="button" id="metric-dur-btn" class="btn-sm" data-chart-metric="duration">Duration / Day</button>
+        <button type="button" id="metric-tasks-btn" class="btn-sm" data-chart-metric="tasks">Tasks / Day</button>
       </div>
     </div>
-    <div id="by-phase-box"></div>
+    <div id="over-time-legend" class="legend" style="margin-bottom:8px;"></div>
+    <div id="over-time-chart" style="width:100%; overflow-x:auto;"></div>
   </div>
-  <div class="card">
-    <div class="row-flex" style="margin-bottom:12px;">
-      <h2 class="card-title" style="margin:0;">By Execution Step / Tool</h2>
-      <div class="spacer"></div>
-      <div class="legend">
-        <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Tokens (LLM steps)</span>
-        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Duration (% share)</span>
-      </div>
-    </div>
-    <div id="by-step-box"></div>
-  </div>
-</div>
+</section>
 
-<!-- By Repository & By Model -->
-<div class="grid-2">
+<!-- TAB 2: REPOS -->
+<section id="tab-repos" class="analytics-panel hidden" role="tabpanel">
   <div class="card">
-    <h2 class="card-title">By Repository</h2>
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Repo Health Scorecard</h2>
+      <div class="spacer"></div>
+      <span class="muted mono" style="font-size:11px;">Click a row to filter by repo</span>
+    </div>
     <div style="overflow-x:auto;">
       <table>
         <thead>
           <tr>
-            <th>Repo</th>
-            <th>Tasks</th>
-            <th>Turns</th>
-            <th>Total Tokens</th>
-            <th>Avg / Task</th>
-            <th>Cache Hit</th>
-            <th>Rework %</th>
-            <th>Duration</th>
+            <th class="sortable-th" data-repo-sort="repo_name">Repo</th>
+            <th class="sortable-th" data-repo-sort="task_count">Tasks (Ship/Esc)</th>
+            <th class="sortable-th" data-repo-sort="touchless_rate_pct">Touchless %</th>
+            <th class="sortable-th" data-repo-sort="first_pass_rate_pct">First-Pass %</th>
+            <th class="sortable-th" data-repo-sort="rework_pct">Rework %</th>
+            <th>Primary Rework Cause</th>
+            <th class="sortable-th" data-repo-sort="avg_task_tokens">Avg Tok / Task</th>
+            <th class="sortable-th" data-repo-sort="avg_task_duration_seconds">Avg Dur</th>
+            <th class="sortable-th" data-repo-sort="cache_hit_pct">Cache Hit</th>
           </tr>
         </thead>
         <tbody id="by-repo-tbody"></tbody>
       </table>
     </div>
   </div>
+
+  <div class="card" id="rework-causes-card">
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Rework-Cause Attribution</h2>
+      <div class="spacer"></div>
+      <span id="rework-summary-badge" class="muted mono" style="font-size:11px;"></span>
+    </div>
+    <div class="grid-2">
+      <div id="rework-causes-box"></div>
+      <div style="overflow-x:auto;">
+        <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Recent Reworked Tasks</div>
+        <table>
+          <thead>
+            <tr>
+              <th>Task</th>
+              <th>Primary Cause</th>
+              <th>Rework Tok</th>
+              <th>Rework %</th>
+              <th>Time</th>
+            </tr>
+          </thead>
+          <tbody id="rework-tasks-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <details class="card collapsible-card" id="repo-compare-details">
+    <summary>
+      <span class="card-title" style="margin:0;">Compare Repositories &#9662;</span>
+    </summary>
+    <div class="row-flex" style="margin-bottom:12px; gap:10px;">
+      <label class="row-flex" style="gap:6px;">
+        <span class="muted mono" style="font-size:11px;">LEFT</span>
+        <select id="repo-compare-left"></select>
+      </label>
+      <span class="muted mono" style="font-size:11px;">vs</span>
+      <label class="row-flex" style="gap:6px;">
+        <span class="muted mono" style="font-size:11px;">RIGHT</span>
+        <select id="repo-compare-right"></select>
+      </label>
+      <div class="spacer"></div>
+      <button type="button" class="btn-sm" id="repo-compare-btn">Compare</button>
+    </div>
+    <div id="repo-compare-body"></div>
+  </details>
+</section>
+
+<!-- TAB 3: MODELS & AGENTS -->
+<section id="tab-models" class="analytics-panel hidden" role="tabpanel">
   <div class="card">
-    <h2 class="card-title">By Model</h2>
+    <h2 class="card-title">Model &amp; Provider Scorecard</h2>
     <div style="overflow-x:auto;">
       <table>
         <thead>
           <tr>
-            <th>Model</th>
-            <th>Turns</th>
-            <th>Tokens</th>
-            <th>Cache Hit</th>
-            <th>First-Pass</th>
-            <th>Rework %</th>
-            <th>Duration</th>
-            <th>Tok/s</th>
+            <th class="sortable-th" data-model-sort="model">Provider / Model</th>
+            <th class="sortable-th" data-model-sort="turn_count">Turns</th>
+            <th class="sortable-th" data-model-sort="first_pass_approval_rate_pct">First-Pass %</th>
+            <th class="sortable-th" data-model-sort="rework_pct">Rework %</th>
+            <th class="sortable-th" data-model-sort="failed_step_pct">Failed Steps</th>
+            <th class="sortable-th" data-model-sort="tokens_per_shipped_task">Tok / Shipped</th>
+            <th class="sortable-th" data-model-sort="cache_hit_pct">Cache Hit</th>
+            <th class="sortable-th" data-model-sort="tokens_per_second">Tok/s</th>
           </tr>
         </thead>
         <tbody id="by-model-tbody"></tbody>
       </table>
     </div>
   </div>
-</div>
 
-<!-- Heaviest / Slowest Tasks & Slowest Steps -->
-<div class="grid-2">
-  <div class="card">
+  <div class="card" id="pairings-card">
     <div class="row-flex" style="margin-bottom:10px;">
-      <h2 class="card-title" style="margin:0;">Heaviest &amp; Slowest Tasks</h2>
+      <h2 class="card-title" style="margin:0;">Worker &rarr; Reviewer Pairing Matrix</h2>
       <div class="spacer"></div>
-      <button id="tasks-mode-tokens" class="btn-sm btn-primary" onclick="setTasksMode('tokens')">Top Spend</button>
-      <button id="tasks-mode-duration" class="btn-sm" onclick="setTasksMode('duration')">Slowest</button>
+      <span class="muted mono" style="font-size:11px;">Implementer &rarr; Reviewer outcome ROI</span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Worker</th>
+            <th>Reviewer</th>
+            <th>Tasks</th>
+            <th>First-Pass %</th>
+            <th>Avg Rounds</th>
+            <th>Rework %</th>
+            <th>Avg Tok / Task</th>
+            <th>Avg Dur</th>
+          </tr>
+        </thead>
+        <tbody id="pairings-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card" id="comparison-card">
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">A/B Comparison</h2>
+      <div class="spacer"></div>
+      <div class="filter-pills" role="group" aria-label="Comparison dimension">
+        <button type="button" id="compare-dim-model" class="filter-pill active" data-compare-dim="model">Models</button>
+        <button type="button" id="compare-dim-window" class="filter-pill" data-compare-dim="window">Time Windows</button>
+        <button type="button" id="compare-dim-repo" class="filter-pill" data-compare-dim="repo">Repositories</button>
+      </div>
+    </div>
+    <div class="row-flex" style="margin-bottom:12px; gap:10px;">
+      <label class="row-flex" style="gap:6px;">
+        <span class="muted mono" style="font-size:11px;">LEFT</span>
+        <select id="compare-left"></select>
+      </label>
+      <span class="muted mono" style="font-size:11px;">vs</span>
+      <label class="row-flex" style="gap:6px;">
+        <span class="muted mono" style="font-size:11px;">RIGHT</span>
+        <select id="compare-right"></select>
+      </label>
+      <div class="spacer"></div>
+      <button type="button" class="btn-sm" id="compare-run-btn">Compare</button>
+    </div>
+    <div id="comparison-body"></div>
+  </div>
+</section>
+
+<!-- TAB 4: TASKS & AUDIT -->
+<section id="tab-audit" class="analytics-panel hidden" role="tabpanel">
+  <div class="card" id="outlier-tasks-card">
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Outlier Tasks</h2>
+      <div class="spacer"></div>
+      <div class="row-flex" style="gap:6px;">
+        <button type="button" id="tasks-mode-reworked" class="btn-sm btn-primary" data-tasks-mode="reworked">Most Reworked</button>
+        <button type="button" id="tasks-mode-escalated" class="btn-sm" data-tasks-mode="escalated">Escalated / Failed</button>
+        <button type="button" id="tasks-mode-tokens" class="btn-sm" data-tasks-mode="tokens">Heaviest Spend</button>
+        <button type="button" id="tasks-mode-duration" class="btn-sm" data-tasks-mode="duration">Slowest</button>
+      </div>
     </div>
     <div style="overflow-x:auto;">
       <table>
@@ -284,7 +269,7 @@
           <tr>
             <th>Task</th>
             <th>Status</th>
-            <th>Rounds</th>
+            <th>Rounds / Cause</th>
             <th>Tokens</th>
             <th>Duration</th>
           </tr>
@@ -293,80 +278,165 @@
       </table>
     </div>
   </div>
-  <div class="card">
-    <h2 class="card-title">Slowest &amp; Top-Spend Individual Steps</h2>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead>
-          <tr>
-            <th>Task / Phase</th>
-            <th>Step</th>
-            <th>Detail</th>
-            <th>Duration</th>
-            <th>Tokens</th>
-          </tr>
-        </thead>
-        <tbody id="slowest-steps-tbody"></tbody>
-      </table>
+
+  <div class="card" id="composition-card">
+    <div class="row-flex" style="margin-bottom:10px;">
+      <h2 class="card-title" style="margin:0;">Execution Composition &amp; Token I/O</h2>
+      <div class="spacer"></div>
+      <div class="legend">
+        <span class="legend-item"><span class="legend-swatch cat-swatch-llm"></span>LLM</span>
+        <span class="legend-item"><span class="legend-swatch cat-swatch-command"></span>Commands</span>
+        <span class="legend-item"><span class="legend-swatch cat-swatch-read"></span>Reads</span>
+        <span class="legend-item"><span class="legend-swatch cat-swatch-edit"></span>Edits</span>
+        <span class="legend-item"><span class="legend-swatch cat-swatch-other"></span>Other</span>
+      </div>
+    </div>
+    <div id="step-type-bar" style="margin-bottom:8px;"></div>
+    <div id="failed-steps-callout"></div>
+    <div class="grid-4" id="composition-kpis" style="margin:14px 0;"></div>
+    <div class="grid-2">
+      <div>
+        <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:8px;">Phase &times; Top Tools</div>
+        <div id="phase-matrix-box"></div>
+      </div>
+      <div>
+        <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:8px;">By Round Decay</div>
+        <div id="by-round-box" style="margin-bottom:16px;"></div>
+        <div id="token-io-section">
+          <div class="muted mono" style="font-size:11px; text-transform:uppercase; margin-bottom:6px;">Token I/O Health</div>
+          <div class="legend" style="margin-bottom:6px;">
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--sky);"></span>Uncached Input</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>Cache Read</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--lilac);"></span>Output</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Thinking</span>
+          </div>
+          <div id="token-io-bar"></div>
+          <div id="token-io-kpis" class="efficiency-strip"></div>
+        </div>
+      </div>
     </div>
   </div>
-</div>
+
+  <div class="grid-2">
+    <div class="card" id="repeated-tools-card">
+      <h2 class="card-title">Repeated Tool Calls (Same Turn)</h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Command / Target</th>
+              <th>Extra Calls</th>
+              <th>Turns</th>
+              <th>Wasted</th>
+            </tr>
+          </thead>
+          <tbody id="repeated-tools-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card" id="steps-forensics-card">
+      <div class="row-flex" style="margin-bottom:10px;">
+        <h2 class="card-title" style="margin:0;">Individual Steps</h2>
+        <div class="spacer"></div>
+        <div class="row-flex" style="gap:6px;">
+          <button type="button" id="steps-mode-slowest" class="btn-sm btn-primary" data-steps-mode="slowest">All Slowest</button>
+          <button type="button" id="steps-mode-failed" class="btn-sm" data-steps-mode="failed">Failed Only</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Task / Phase</th>
+              <th>Step</th>
+              <th>Detail</th>
+              <th>Duration</th>
+              <th>Tokens</th>
+            </tr>
+          </thead>
+          <tbody id="slowest-steps-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
 {% endblock %}
 
 {% block scripts %}
 <script>
   let ANALYTICS = {{ initial_analytics | tojson }};
   const ALL_REPOS = {{ repos | tojson }};
-  let CHART_METRIC = 'tokens';
-  let TASKS_MODE = 'tokens';
-  let COMPARE_DIM = 'window';
+  const VALID_TABS = new Set(['overview', 'repos', 'models', 'audit']);
+  let ACTIVE_TAB = 'overview';
+  let ACTIVE_DAYS = '30';
+  let CHART_METRIC = 'outcomes';
+  let TASKS_MODE = 'reworked';
+  let STEPS_MODE = 'slowest';
+  let COMPARE_DIM = 'model';
+  let REPO_SORT = { key: 'rework_pct', dir: 'desc' };
+  let MODEL_SORT = { key: 'turn_count', dir: 'desc' };
 
   function currentFilterParams() {
     const repo_id = document.getElementById('filter-repo').value;
     const model = document.getElementById('filter-model').value;
-    const days = document.getElementById('filter-days').value;
     const qs = new URLSearchParams();
     if (repo_id) qs.set('repo_id', repo_id);
     if (model) qs.set('model', model);
-    qs.set('days', days || '0');
+    qs.set('days', ACTIVE_DAYS || '0');
     return qs;
   }
 
-  function syncUrlFilters() {
+  function syncUrlState() {
     const qs = currentFilterParams();
-    const url = `${window.location.pathname}?${qs.toString()}`;
-    window.history.replaceState({}, '', url);
+    qs.set('tab', ACTIVE_TAB);
+    window.history.replaceState({}, '', `${window.location.pathname}?${qs.toString()}`);
   }
 
   function syncWindowPills() {
-    const curDays = document.getElementById('filter-days').value;
     document.querySelectorAll('#window-pills [data-days]').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.days === curDays);
+      btn.classList.toggle('active', btn.dataset.days === ACTIVE_DAYS);
     });
   }
 
-  function applyInitialFilters() {
+  function setActiveTab(tab, focusId = '') {
+    ACTIVE_TAB = VALID_TABS.has(tab) ? tab : 'overview';
+    document.querySelectorAll('.analytics-tab').forEach(btn => {
+      const isActive = btn.dataset.tab === ACTIVE_TAB;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    });
+    VALID_TABS.forEach(name => {
+      document.getElementById(`tab-${name}`).classList.toggle('hidden', name !== ACTIVE_TAB);
+    });
+    syncUrlState();
+    if (focusId === 'failed_steps') {
+      setStepsMode('failed');
+      scrollToEl('steps-forensics-card');
+    } else if (focusId === 'rework') {
+      scrollToEl('rework-causes-card');
+    } else if (focusId === 'token_io') {
+      scrollToEl('token-io-section');
+    } else if (focusId === 'repeated_tools') {
+      scrollToEl('repeated-tools-card');
+    }
+  }
+
+  function scrollToEl(id) {
+    const el = document.getElementById(id);
+    if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function applyInitialState() {
     const f = ANALYTICS.filters || {};
+    const urlParams = new URLSearchParams(window.location.search);
     const repoSel = document.getElementById('filter-repo');
-    const daysSel = document.getElementById('filter-days');
     if (f.repo_id) repoSel.value = String(f.repo_id);
-    daysSel.value = String(f.days ?? 30);
+    ACTIVE_DAYS = String(f.days ?? 30);
     renderModelFilter(f.model || '');
     syncWindowPills();
-  }
-
-  function setWindowDays(val) {
-    document.getElementById('filter-days').value = val;
-    syncWindowPills();
-    reloadAnalytics();
-  }
-
-  function resetFilters() {
-    document.getElementById('filter-repo').value = '';
-    document.getElementById('filter-model').value = '';
-    document.getElementById('filter-days').value = '30';
-    syncWindowPills();
-    reloadAnalytics();
+    const initialTab = urlParams.get('tab') || 'overview';
+    setActiveTab(initialTab);
   }
 
   function updateExportLinks() {
@@ -381,40 +451,28 @@
 
   async function reloadAnalytics() {
     syncWindowPills();
-    syncUrlFilters();
+    syncUrlState();
     updateExportLinks();
     try {
       const res = await fetch(`/api/analytics?${currentFilterParams().toString()}`);
       if (!res.ok) throw new Error(res.statusText);
       ANALYTICS = await res.json();
       renderAll();
+      populateCompareSelectors();
+      loadComparison();
+      if (document.getElementById('repo-compare-details').open) {
+        loadRepoCompare();
+      }
     } catch (err) {
       showToast(err.message, true);
     }
-  }
-
-  function setChartMetric(metric) {
-    CHART_METRIC = metric;
-    document.getElementById('metric-tokens-btn').className = metric === 'tokens' ? 'btn-sm btn-primary' : 'btn-sm';
-    document.getElementById('metric-dur-btn').className = metric === 'duration' ? 'btn-sm btn-primary' : 'btn-sm';
-    document.getElementById('metric-tasks-btn').className = metric === 'tasks' ? 'btn-sm btn-primary' : 'btn-sm';
-    renderOverTime();
-  }
-
-  function setTasksMode(mode) {
-    TASKS_MODE = mode;
-    document.getElementById('tasks-mode-tokens').className = mode === 'tokens' ? 'btn-sm btn-primary' : 'btn-sm';
-    document.getElementById('tasks-mode-duration').className = mode === 'duration' ? 'btn-sm btn-primary' : 'btn-sm';
-    renderTasksTable();
   }
 
   function fmtDeltaPill(delta, higherIsBetter, unit = '%') {
     if (!delta) return '';
     const abs = Number(delta.abs || 0);
     const dir = delta.direction || 'flat';
-    if (dir === 'flat') {
-      return '<span class="delta-pill delta-neutral">0% flat</span>';
-    }
+    if (dir === 'flat') return '<span class="delta-pill delta-neutral">0% flat</span>';
     const isGood = higherIsBetter ? dir === 'up' : dir === 'down';
     const cls = isGood ? 'delta-good' : 'delta-warn';
     const arrow = dir === 'up' ? '▲' : '▼';
@@ -441,6 +499,7 @@
 
   function renderSummary() {
     const s = ANALYTICS.summary || {};
+    const a = ANALYTICS.autonomy || {};
     const pc = ANALYTICS.period_comparison || {};
     const noteEl = document.getElementById('period-comparison-note');
     if (!pc.available) {
@@ -454,78 +513,155 @@
     document.getElementById('summary-kpis').innerHTML = `
       <div>
         <div class="row-flex" style="gap:8px; align-items:baseline;">
-          <div class="kpi-value" style="color:var(--sky)">${fmtNum(s.total_tokens)}</div>
-          ${fmtDeltaPill(d.total_tokens, false)}
+          <div class="kpi-value" style="color:var(--sage)">${Number(a.touchless_rate_pct || 0)}%</div>
         </div>
-        <div class="kpi-sub">In ${fmtNum(s.input_tokens)} · Out ${fmtNum(s.output_tokens)} · Think ${fmtNum(s.thinking_tokens)}</div>
+        <div class="kpi-sub">Touchless Ship Rate · ${Number(a.touchless_count || 0)}/${Number(a.finished_tasks || 0)} finished</div>
       </div>
       <div>
         <div class="row-flex" style="gap:8px; align-items:baseline;">
-          <div class="kpi-value" style="color:var(--apricot)">${fmtDur(s.total_duration_seconds)}</div>
-          ${fmtDeltaPill(d.total_duration_seconds, false)}
+          <div class="kpi-value" style="color:var(--sky)">${Number(a.first_pass_rate_pct || 0)}%</div>
+          ${fmtDeltaPill(d.first_pass_approval_rate_pct, true, 'pp')}
         </div>
-        <div class="kpi-sub">${Number(s.total_tasks || 0)} tasks (${Number(s.approved_count || 0)} approved) · ${Number(s.total_turns || 0)} turns</div>
+        <div class="kpi-sub">First-Pass Shipped · ${Number(a.escalated_count || 0)} escalated/failed</div>
       </div>
       <div>
         <div class="row-flex" style="gap:8px; align-items:baseline;">
-          <div class="kpi-value" style="color:var(--sage)">${fmtNum(s.avg_task_tokens)}</div>
+          <div class="kpi-value" style="color:var(--apricot)">${Number(a.rework_and_failure_drag_pct || 0)}%</div>
+          ${fmtDeltaPill(d.rework_pct, false, 'pp')}
+        </div>
+        <div class="kpi-sub">Rework &amp; Failure Drag (${fmtDur(a.rework_and_failure_drag_seconds)})</div>
+      </div>
+      <div>
+        <div class="row-flex" style="gap:8px; align-items:baseline;">
+          <div class="kpi-value">${fmtNum(a.avg_shipped_tokens || s.avg_task_tokens)}</div>
           ${fmtDeltaPill(d.avg_task_tokens, false)}
         </div>
-        <div class="kpi-sub">Avg Tokens / Task · Avg ${fmtDur(s.avg_task_duration_seconds)}</div>
-      </div>
-      <div>
-        <div class="row-flex" style="gap:8px; align-items:baseline;">
-          <div class="kpi-value">${Number(s.cache_hit_pct || 0)}%</div>
-          ${fmtDeltaPill(d.cache_hit_pct, true, 'pp')}
-        </div>
-        <div class="kpi-sub">Cache Hit · ${fmtNum(s.total_steps)} audited steps</div>
+        <div class="kpi-sub">Avg Tok / Shipped · ${fmtDur(a.avg_shipped_duration_seconds || s.avg_task_duration_seconds)} · Cache ${Number(s.cache_hit_pct || 0)}%</div>
       </div>`;
+  }
+
+  function renderInsights() {
+    const container = document.getElementById('insights-list');
+    const insights = ANALYTICS.insights || [];
+    if (!insights.length) {
+      container.innerHTML = '<div class="empty-state">No major bottlenecks triggered in this window. Autonomy and efficiency look healthy.</div>';
+      return;
+    }
+    container.innerHTML = `<div class="insight-list">${insights.map(item => {
+      const sev = item.severity === 'high' ? 'high' : (item.severity === 'medium' ? 'medium' : 'low');
+      const badgeCls = sev === 'high' ? 'badge-failed' : (sev === 'medium' ? 'badge-waiting_quota' : 'badge-provider');
+      const act = item.action || {};
+      const dataAttrs = [
+        `data-insight-tab="${escHtml(act.tab || 'overview')}"`,
+        act.focus ? `data-insight-focus="${escHtml(act.focus)}"` : '',
+        act.repo_id ? `data-insight-repo="${Number(act.repo_id)}"` : '',
+      ].filter(Boolean).join(' ');
+      return `
+        <div class="insight-card insight-card-${sev}">
+          <div class="row-flex" style="gap:8px;">
+            <span class="badge ${badgeCls}">${escHtml(sev)}</span>
+            <strong>${escHtml(item.title)}</strong>
+            <span class="spacer"></span>
+            <span class="mono muted">${escHtml(item.metric_label)}</span>
+          </div>
+          <div class="insight-meta">${escHtml(item.detail)}</div>
+          <div class="row-flex" style="margin-top:6px;">
+            <span class="insight-knob"><strong>Knob:</strong> ${escHtml(item.knob)}</span>
+            <span class="spacer"></span>
+            <button type="button" class="btn-sm" ${dataAttrs}>${escHtml(item.action_label || 'Drill down')} &rarr;</button>
+          </div>
+        </div>`;
+    }).join('')}</div>`;
+  }
+
+  function setChartMetric(metric) {
+    CHART_METRIC = metric;
+    const mapping = {
+      outcomes: 'metric-outcomes-btn',
+      tokens: 'metric-tokens-btn',
+      duration: 'metric-dur-btn',
+      tasks: 'metric-tasks-btn',
+    };
+    Object.entries(mapping).forEach(([key, id]) => {
+      document.getElementById(id).className = key === metric ? 'btn-sm btn-primary' : 'btn-sm';
+    });
+    renderOverTime();
   }
 
   function renderOverTime() {
     const container = document.getElementById('over-time-chart');
+    const legendEl = document.getElementById('over-time-legend');
     const series = ANALYTICS.over_time || [];
     if (!series.length) {
+      legendEl.innerHTML = '';
       container.innerHTML = '<div class="empty-state">No activity in the selected window.</div>';
       return;
     }
-    const metricVal = d => CHART_METRIC === 'tokens'
-      ? Number(d.total_tokens || 0)
-      : (CHART_METRIC === 'duration' ? Number(d.total_duration_seconds || 0) : Number(d.task_count || 0));
-    const fill = CHART_METRIC === 'tokens'
-      ? 'var(--sky)'
-      : (CHART_METRIC === 'duration' ? 'var(--apricot)' : 'var(--sage)');
-    const fmtVal = v => CHART_METRIC === 'tokens'
-      ? fmtNum(Math.round(v))
-      : (CHART_METRIC === 'duration' ? fmtDur(v) : String(Math.round(v)));
 
     const W = Math.max(640, series.length * 46);
     const H = 190;
     const padL = 56, padR = 16, padT = 16, padB = 34;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
+    const barGap = 8;
+    const barW = Math.max(12, Math.floor((plotW / series.length) - barGap));
+
+    if (CHART_METRIC === 'outcomes') {
+      legendEl.innerHTML = `
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--sage);"></span>First-Pass Shipped</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--apricot);"></span>Reworked Shipped</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--danger);"></span>Escalated / Failed</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:var(--plum);"></span>In-Flight / Other</span>`;
+      const totals = series.map(d =>
+        Number(d.first_pass_tasks || 0) + Number(d.reworked_tasks || 0) +
+        Number(d.escalated_tasks || 0) + Number(d.other_tasks || 0)
+      );
+      const maxVal = Math.max(1, ...totals);
+      const bars = series.map((d, idx) => {
+        const x = padL + idx * (barW + barGap);
+        let curY = padT + plotH;
+        const segments = [
+          { v: Number(d.first_pass_tasks || 0), color: 'var(--sage)' },
+          { v: Number(d.reworked_tasks || 0), color: 'var(--apricot)' },
+          { v: Number(d.escalated_tasks || 0), color: 'var(--danger)' },
+          { v: Number(d.other_tasks || 0), color: 'var(--plum)' },
+        ];
+        const rects = segments.filter(s => s.v > 0).map(s => {
+          const h = Math.max(2, Math.round((s.v / maxVal) * plotH));
+          curY -= h;
+          return `<rect x="${x}" y="${curY}" width="${barW}" height="${h}" rx="2" fill="${s.color}" opacity="0.9" />`;
+        }).join('');
+        const tip = `${d.date}: ${Number(d.first_pass_tasks || 0)} first-pass, ${Number(d.reworked_tasks || 0)} reworked, ${Number(d.escalated_tasks || 0)} escalated, ${Number(d.other_tasks || 0)} other`;
+        return `<g><title>${escHtml(tip)}</title>${rects}<text x="${x + barW / 2}" y="${H - 12}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)">${escHtml(String(d.date || '').slice(5))}</text></g>`;
+      }).join('');
+      container.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:190px; display:block;">
+          <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3,3" />
+          <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--border)" />
+          <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--mono)">${maxVal}</text>
+          <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--mono)">0</text>
+          ${bars}
+        </svg>`;
+      return;
+    }
+
+    legendEl.innerHTML = '';
+    const metricVal = d => CHART_METRIC === 'tokens'
+      ? Number(d.total_tokens || 0)
+      : (CHART_METRIC === 'duration' ? Number(d.total_duration_seconds || 0) : Number(d.task_count || 0));
+    const fill = CHART_METRIC === 'tokens' ? 'var(--sky)' : (CHART_METRIC === 'duration' ? 'var(--apricot)' : 'var(--sage)');
+    const fmtVal = v => CHART_METRIC === 'tokens' ? fmtNum(Math.round(v)) : (CHART_METRIC === 'duration' ? fmtDur(v) : String(Math.round(v)));
     const vals = series.map(metricVal);
     const maxVal = Math.max(1, ...vals);
     const avgVal = vals.reduce((a, b) => a + b, 0) / vals.length;
     const avgY = Math.round(padT + plotH - (avgVal / maxVal) * plotH);
-    const barGap = 8;
-    const barW = Math.max(12, Math.floor((plotW / series.length) - barGap));
-
     const bars = series.map((d, idx) => {
-      const val = vals[idx];
-      const barH = Math.max(2, Math.round((val / maxVal) * plotH));
+      const barH = Math.max(2, Math.round((vals[idx] / maxVal) * plotH));
       const x = padL + idx * (barW + barGap);
       const y = padT + (plotH - barH);
-      const tip = `${d.date}: ${fmtNum(d.total_tokens)} tokens, ${fmtDur(d.total_duration_seconds)} (${Number(d.task_count || 0)} tasks, ${Number(d.turn_count || 0)} turns)`;
-      const label = String(d.date || '').slice(5);
-      return `
-        <g>
-          <title>${escHtml(tip)}</title>
-          <rect x="${x}" y="${y}" width="${barW}" height="${barH}" rx="3" fill="${fill}" opacity="0.88" />
-          <text x="${x + barW / 2}" y="${H - 12}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)">${escHtml(label)}</text>
-        </g>`;
+      const tip = `${d.date}: ${fmtNum(d.total_tokens)} tokens, ${fmtDur(d.total_duration_seconds)} (${Number(d.task_count || 0)} tasks)`;
+      return `<g><title>${escHtml(tip)}</title><rect x="${x}" y="${y}" width="${barW}" height="${barH}" rx="3" fill="${fill}" opacity="0.88" /><text x="${x + barW / 2}" y="${H - 12}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)">${escHtml(String(d.date || '').slice(5))}</text></g>`;
     }).join('');
-
     container.innerHTML = `
       <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:190px; display:block;">
         <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3,3" />
@@ -538,219 +674,43 @@
       </svg>`;
   }
 
-  function renderComposition() {
-    const comp = ANALYTICS.composition || {};
-    const cats = comp.by_step_category || [];
-    const matrix = comp.phase_tool_matrix || [];
-    const rounds = comp.by_round || [];
-    const tc = comp.turn_composition || {};
-
-    const barEl = document.getElementById('step-category-bar');
-    if (cats.length) {
-      barEl.innerHTML = `
-        <div class="stacked-bar">
-          ${cats.map(c => `<div class="stacked-seg cat-swatch-${escHtml(c.category)}" style="width:${Number(c.pct_duration || 0)}%;" title="${escHtml(c.label)}: ${Number(c.pct_duration || 0)}% time (${fmtDur(c.total_duration_seconds)})"></div>`).join('')}
-        </div>
-        <div class="muted mono" style="font-size:11px; margin-top:5px;">
-          ${cats.map(c => `${escHtml(c.label)} ${Number(c.pct_duration || 0)}%`).join(' · ')}
-        </div>`;
-    } else {
-      barEl.innerHTML = '<div class="empty-state">No step-level composition data in this window yet.</div>';
-    }
-
-    document.getElementById('composition-kpis').innerHTML = `
-      <div>
-        <div class="kpi-value" style="color:var(--sky)">${Number(tc.llm_duration_pct || 0)}%</div>
-        <div class="kpi-sub">LLM Time (${fmtDur(tc.llm_duration_seconds)}) · Tools ${Number(tc.tool_duration_pct || 0)}%</div>
-      </div>
-      <div>
-        <div class="kpi-value" style="color:var(--sage)">${Number(tc.avg_turns_per_task || 0)}</div>
-        <div class="kpi-sub">Avg Turns / Task · ${Number(tc.avg_steps_per_turn || 0)} steps / turn</div>
-      </div>
-      <div>
-        <div class="kpi-value" style="color:var(--apricot)">${Number(tc.rework_duration_pct || 0)}%</div>
-        <div class="kpi-sub">Rework Time Share (${fmtDur(tc.rework_duration_seconds)})</div>
-      </div>
-      <div>
-        <div class="kpi-value">${fmtDur(tc.first_pass_duration_seconds)}</div>
-        <div class="kpi-sub">First-Pass Time (${Number(tc.avg_steps_per_task || 0)} avg steps / task)</div>
-      </div>`;
-
-    const matrixEl = document.getElementById('phase-matrix-box');
-    matrixEl.innerHTML = matrix.length
-      ? matrix.map(p => {
-          const catSegs = (p.categories || []).map(c =>
-            `<div class="stacked-seg cat-swatch-${escHtml(c.category)}" style="width:${Number(c.pct_phase_duration || 0)}%;" title="${escHtml(c.label)}: ${Number(c.pct_phase_duration || 0)}%"></div>`
-          ).join('');
-          const toolsHtml = (p.top_tools || []).map(t =>
-            `<span class="badge badge-provider">${escHtml(t.step_key)} · ${fmtDur(t.duration_seconds)} (${Number(t.pct_phase_duration || 0)}%)</span>`
-          ).join('');
-          return `
-            <div class="matrix-card">
-              <div class="row-flex" style="font-size:12px;">
-                <strong class="mono">${escHtml(p.kind)}</strong>
-                <span class="muted">${Number(p.turn_count || 0)} turns · ${Number(p.step_count || 0)} steps (${Number(p.avg_steps_per_turn || 0)}/turn)</span>
-                <span class="spacer"></span>
-                <span class="mono">${fmtNum(p.total_tokens)} tok (${Number(p.pct_tokens || 0)}%) · ${fmtDur(p.total_duration_seconds)} (${Number(p.pct_duration || 0)}%)</span>
-              </div>
-              <div class="stacked-bar" style="height:8px; margin-top:6px;">${catSegs}</div>
-              ${toolsHtml ? `<div class="matrix-tools">${toolsHtml}</div>` : ''}
-            </div>`;
-        }).join('')
-      : '<div class="empty-state">No phase matrix data available.</div>';
-
-    const catListEl = document.getElementById('step-category-list');
-    catListEl.innerHTML = cats.length
-      ? cats.map(c => `
-          <div style="margin-bottom:8px;">
-            <div class="row-flex" style="font-size:12px;">
-              <span class="legend-swatch cat-swatch-${escHtml(c.category)}"></span>
-              <strong>${escHtml(c.label)}</strong>
-              <span class="muted mono">${Number(c.step_count || 0)}× (${Number(c.pct_steps || 0)}%)</span>
-              <span class="spacer"></span>
-              <span class="mono">${fmtDur(c.total_duration_seconds)} (${Number(c.pct_duration || 0)}%) · ${fmtNum(c.total_tokens)} tok</span>
-            </div>
-            <div class="progress-track" style="height:6px; margin-top:4px;">
-              <div class="progress-fill cat-swatch-${escHtml(c.category)}" style="width:${Number(c.pct_duration || 0)}%;"></div>
-            </div>
-          </div>`).join('')
-      : '<div class="empty-state">No step categories recorded yet.</div>';
-
-    const roundEl = document.getElementById('by-round-box');
-    roundEl.innerHTML = rounds.length
-      ? rounds.map(r => `
-          <div style="margin-bottom:8px;">
-            <div class="row-flex" style="font-size:12px;">
-              <strong class="mono">Round ${Number(r.round || 1)}</strong>
-              <span class="muted">${Number(r.task_count || 0)} tasks · ${Number(r.turn_count || 0)} turns</span>
-              <span class="spacer"></span>
-              <span class="mono">${fmtNum(r.total_tokens)} tok (${Number(r.pct_tokens || 0)}%) · ${fmtDur(r.total_duration_seconds)} (${Number(r.pct_duration || 0)}%)</span>
-            </div>
-            <div class="metric-bars">
-              <div class="metric-bar-row"><span class="metric-bar-label">TOK</span><div class="progress-track"><div class="progress-fill" style="width:${Number(r.pct_tokens || 0)}%; background:var(--sky);"></div></div></div>
-              <div class="metric-bar-row"><span class="metric-bar-label">TIME</span><div class="progress-track"><div class="progress-fill" style="width:${Number(r.pct_duration || 0)}%; background:var(--apricot);"></div></div></div>
-            </div>
-          </div>`).join('')
-      : '<div class="empty-state">No rounds recorded yet.</div>';
-  }
-
-  function populateCompareSelectors() {
-    const leftSel = document.getElementById('compare-left');
-    const rightSel = document.getElementById('compare-right');
-    let opts = [];
-    if (COMPARE_DIM === 'window') {
-      opts = [
-        { val: '7', label: 'Last 7 days' },
-        { val: '30', label: 'Last 30 days' },
-        { val: '90', label: 'Last 90 days' },
-      ];
-    } else if (COMPARE_DIM === 'model') {
-      opts = (ANALYTICS.available_models || []).map(m => ({ val: m, label: m }));
-    } else {
-      opts = (ALL_REPOS || []).map(r => ({ val: String(r.id), label: r.name }));
-    }
-    const html = opts.map(o => `<option value="${escHtml(o.val)}">${escHtml(o.label)}</option>`).join('');
-    leftSel.innerHTML = html || '<option value="">(none)</option>';
-    rightSel.innerHTML = html || '<option value="">(none)</option>';
-    if (opts.length >= 2) {
-      leftSel.value = opts[0].val;
-      rightSel.value = opts[1].val;
-    } else if (opts.length === 1) {
-      leftSel.value = opts[0].val;
-      rightSel.value = opts[0].val;
-    }
-  }
-
-  function setCompareDimension(dim) {
-    COMPARE_DIM = dim;
-    ['window', 'model', 'repo'].forEach(d => {
-      document.getElementById(`compare-dim-${d}`).classList.toggle('active', d === dim);
+  function sortItems(items, state) {
+    const copy = [...(items || [])];
+    const mult = state.dir === 'asc' ? 1 : -1;
+    copy.sort((a, b) => {
+      const av = a[state.key];
+      const bv = b[state.key];
+      if (typeof av === 'string' || typeof bv === 'string') {
+        return String(av || '').localeCompare(String(bv || '')) * mult;
+      }
+      return (Number(av || 0) - Number(bv || 0)) * mult;
     });
-    populateCompareSelectors();
-    loadComparison();
+    return copy;
   }
 
-  function renderCompareSidePhases(side) {
-    const phases = side.by_phase || [];
-    const bar = phases.length
-      ? `<div class="stacked-bar" style="height:8px; margin-top:6px;">
-          ${phases.map(p => {
-            const bg = p.kind === 'implement' ? 'var(--sky)' : (p.kind === 'review' ? 'var(--sage)' : (p.kind === 'fix' ? 'var(--apricot)' : 'var(--lilac)'));
-            return `<div class="stacked-seg" style="width:${Number(p.pct_tokens || 0)}%; background:${bg};" title="${escHtml(p.kind)}: ${Number(p.pct_tokens || 0)}% tok"></div>`;
-          }).join('')}
-        </div>
-        <div class="muted mono" style="font-size:10px; margin-top:4px;">${phases.map(p => `${escHtml(p.kind)} ${Number(p.pct_tokens || 0)}%`).join(' · ')}</div>`
-      : '<div class="muted mono" style="font-size:11px; margin-top:6px;">No phase data</div>';
-    return `
-      <div class="compare-side">
-        <div class="row-flex">
-          <strong class="mono">${escHtml(side.label)}</strong>
-          <span class="spacer"></span>
-          <span class="muted mono">${Number(side.summary?.total_tasks || 0)} tasks · ${Number(side.summary?.total_turns || 0)} turns</span>
-        </div>
-        ${bar}
-      </div>`;
+  function updateSortHeaders(attr, state) {
+    document.querySelectorAll(`[${attr}]`).forEach(th => {
+      th.classList.toggle('sorted', th.getAttribute(attr) === state.key);
+    });
   }
 
-  async function loadComparison() {
-    const body = document.getElementById('comparison-body');
-    const left = document.getElementById('compare-left').value;
-    const right = document.getElementById('compare-right').value;
-    const qs = new URLSearchParams({ dimension: COMPARE_DIM });
-    if (left) qs.set('left', left);
-    if (right) qs.set('right', right);
-    const repo_id = document.getElementById('filter-repo').value;
-    const model = document.getElementById('filter-model').value;
-    const days = document.getElementById('filter-days').value;
-    if (COMPARE_DIM !== 'repo' && repo_id) qs.set('repo_id', repo_id);
-    if (COMPARE_DIM !== 'model' && model) qs.set('model', model);
-    if (COMPARE_DIM !== 'window') qs.set('days', days || '0');
-
-    try {
-      const res = await fetch(`/api/analytics/compare?${qs.toString()}`);
-      if (!res.ok) throw new Error(res.statusText);
-      const data = await res.json();
-      const lSum = data.left.summary || {};
-      const rSum = data.right.summary || {};
-      const deltas = data.deltas || {};
-      const metrics = [
-        { key: 'total_tasks', label: 'Tasks', fmt: v => fmtNum(v), higherGood: true, unit: '%' },
-        { key: 'avg_task_tokens', label: 'Avg Tokens / Task', fmt: v => fmtNum(v), higherGood: false, unit: '%' },
-        { key: 'avg_task_duration_seconds', label: 'Avg Duration / Task', fmt: v => fmtDur(v), higherGood: false, unit: '%' },
-        { key: 'cache_hit_pct', label: 'Cache Hit %', fmt: v => `${Number(v || 0)}%`, higherGood: true, unit: 'pp' },
-        { key: 'first_pass_approval_rate_pct', label: 'First-Pass Approval', fmt: v => `${Number(v || 0)}%`, higherGood: true, unit: 'pp' },
-        { key: 'rework_pct', label: 'Rework Tax %', fmt: v => `${Number(v || 0)}%`, higherGood: false, unit: 'pp' },
-        { key: 'tokens_per_second', label: 'Throughput (Tok/s)', fmt: v => String(Number(v || 0)), higherGood: true, unit: '%' },
-      ];
-      body.innerHTML = `
-        <div class="compare-grid">
-          ${renderCompareSidePhases(data.left)}
-          ${renderCompareSidePhases(data.right)}
-        </div>
-        <div style="overflow-x:auto;">
-          <table class="compare-table">
-            <thead>
-              <tr>
-                <th>Metric</th>
-                <th>${escHtml(data.left.label)}</th>
-                <th>${escHtml(data.right.label)}</th>
-                <th>Left vs Right</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${metrics.map(m => `
-                <tr>
-                  <td>${escHtml(m.label)}</td>
-                  <td class="mono"><strong>${escHtml(m.fmt(lSum[m.key]))}</strong></td>
-                  <td class="mono">${escHtml(m.fmt(rSum[m.key]))}</td>
-                  <td>${fmtDeltaPill(deltas[m.key], m.higherGood, m.unit)}</td>
-                </tr>`).join('')}
-            </tbody>
-          </table>
-        </div>`;
-    } catch (err) {
-      body.innerHTML = `<div class="empty-state">Unable to load comparison: ${escHtml(err.message)}</div>`;
-    }
+  function renderReposTable() {
+    updateSortHeaders('data-repo-sort', REPO_SORT);
+    const repos = sortItems(ANALYTICS.by_repo || [], REPO_SORT);
+    document.getElementById('by-repo-tbody').innerHTML = repos.length
+      ? repos.map(r => `
+          <tr class="clickable-row" data-select-repo="${Number(r.repo_id)}">
+            <td class="mono"><strong>${escHtml(r.repo_name)}</strong></td>
+            <td class="mono">${Number(r.task_count || 0)} (${Number(r.shipped_count || r.approved_count || 0)}/${Number(r.escalated_count || 0)})</td>
+            <td class="mono">${Number(r.touchless_rate_pct ?? 0)}%</td>
+            <td class="mono">${Number(r.first_pass_rate_pct ?? r.first_pass_approval_rate_pct ?? 0)}%</td>
+            <td class="mono">${Number(r.rework_pct ?? 0)}%</td>
+            <td>${r.primary_rework_cause_label ? `<span class="badge badge-paused">${escHtml(r.primary_rework_cause_label)}</span>` : '<span class="muted">&mdash;</span>'}</td>
+            <td class="mono">${fmtNum(r.avg_task_tokens)}</td>
+            <td class="mono">${fmtDur(r.avg_task_duration_seconds)}</td>
+            <td class="mono">${Number(r.cache_hit_pct ?? 0)}%</td>
+          </tr>`).join('')
+      : '<tr><td colspan="9" class="muted">No repository turns recorded.</td></tr>';
   }
 
   function renderReworkAttribution() {
@@ -761,8 +721,7 @@
       ? `${rw.total_rework_turns} rework turns across ${rw.total_rework_tasks} tasks · ${fmtNum(rw.total_rework_tokens)} tok · ${fmtDur(rw.total_rework_duration_seconds)}`
       : '0 rework turns in selected window';
 
-    const box = document.getElementById('rework-causes-box');
-    box.innerHTML = causes.length
+    document.getElementById('rework-causes-box').innerHTML = causes.length
       ? causes.map(c => {
           const samples = (c.sample_tasks || []).map(st =>
             `<a href="/tasks/${Number(st.task_id)}" class="mono" style="font-size:11px;">${escHtml(st.repo_name)}#${Number(st.issue_number)}</a>`
@@ -795,181 +754,446 @@
       : '<tr><td colspan="5" class="muted">No reworked tasks in this window.</td></tr>';
   }
 
-  function renderBarBreakdown(containerId, items, keyField, emptyMsg, isStep = false) {
-    const el = document.getElementById(containerId);
-    if (!items || !items.length) {
-      el.innerHTML = `<div class="empty-state">${escHtml(emptyMsg)}</div>`;
-      return;
-    }
-    el.innerHTML = items.map(item => {
-      const avgMax = isStep && item.avg_duration_seconds !== undefined
-        ? `<span class="muted mono" style="font-size:11px;">avg ${Number(item.avg_duration_seconds).toFixed(2)}s · max ${Number(item.max_duration_seconds).toFixed(2)}s</span>`
-        : '';
-      const tokBar = (!isStep || Number(item.total_tokens || 0) > 0)
-        ? `<div class="progress-track"><div class="progress-fill" style="width:${Number(item.pct_tokens || 0)}%; background:var(--sky);"></div></div>`
-        : '<span class="metric-bar-na">n/a (tool step)</span>';
-      return `
-      <div style="margin-bottom:12px;">
-        <div class="row-flex" style="font-size:12px;">
-          <strong class="mono">${escHtml(item[keyField])}</strong>
-          <span class="muted">${Number(item.turn_count ?? item.step_count ?? 0)}×</span>
-          ${avgMax}
-          <span class="spacer"></span>
-          <span class="mono">${fmtNum(item.total_tokens)} tok (${Number(item.pct_tokens || 0)}%) · ${fmtDur(item.total_duration_seconds)} (${Number(item.pct_duration || 0)}%)</span>
-        </div>
-        <div class="metric-bars">
-          <div class="metric-bar-row" title="Token share: ${escHtml(item.pct_tokens)}%">
-            <span class="metric-bar-label">TOK</span>
-            ${tokBar}
-          </div>
-          <div class="metric-bar-row" title="Duration share: ${escHtml(item.pct_duration)}%">
-            <span class="metric-bar-label">TIME</span>
-            <div class="progress-track"><div class="progress-fill" style="width:${Number(item.pct_duration || 0)}%; background:var(--apricot);"></div></div>
-          </div>
-        </div>
-      </div>`;
-    }).join('');
+  function renderModelsAndPairings() {
+    updateSortHeaders('data-model-sort', MODEL_SORT);
+    const models = sortItems(ANALYTICS.by_model || [], MODEL_SORT);
+    document.getElementById('by-model-tbody').innerHTML = models.length
+      ? models.map(m => `
+          <tr>
+            <td>
+              <span class="badge badge-provider">${escHtml(m.agent_provider || 'agent')}</span>
+              <strong class="mono">${escHtml(m.model)}</strong>
+            </td>
+            <td class="mono">${Number(m.turn_count || 0)}</td>
+            <td class="mono">${Number(m.first_pass_approval_rate_pct ?? 0)}%</td>
+            <td class="mono">${Number(m.rework_pct ?? 0)}%</td>
+            <td class="mono">${Number(m.failed_step_count || 0)} (${Number(m.failed_step_pct ?? 0)}%)</td>
+            <td class="mono">${fmtNum(m.tokens_per_shipped_task || 0)}</td>
+            <td class="mono">${Number(m.cache_hit_pct ?? 0)}%</td>
+            <td class="mono">${Number(m.tokens_per_second || 0)}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="8" class="muted">No model telemetry recorded.</td></tr>';
+
+    const pairings = ANALYTICS.pairings || [];
+    document.getElementById('pairings-tbody').innerHTML = pairings.length
+      ? pairings.map(p => `
+          <tr>
+            <td class="mono"><span class="badge badge-provider">${escHtml(p.worker_provider)}</span> ${escHtml(p.worker_model)}</td>
+            <td class="mono"><span class="badge badge-provider">${escHtml(p.reviewer_provider)}</span> ${escHtml(p.reviewer_model)}</td>
+            <td class="mono">${Number(p.task_count || 0)}</td>
+            <td class="mono">${Number(p.first_pass_rate_pct ?? 0)}%</td>
+            <td class="mono">${Number(p.avg_rounds || 0)}</td>
+            <td class="mono">${Number(p.rework_pct ?? 0)}%</td>
+            <td class="mono">${fmtNum(p.avg_task_tokens)}</td>
+            <td class="mono">${fmtDur(p.avg_task_duration_seconds)}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="8" class="muted">No tasks with both implement and review turns in this window yet.</td></tr>';
   }
 
-  function renderTokenIO() {
-    const io = ANALYTICS.token_io || {};
-    const barEl = document.getElementById('token-io-bar');
-    const kpiEl = document.getElementById('token-io-kpis');
-    const tbody = document.getElementById('repeated-tools-tbody');
+  function populateRepoCompareSelectors() {
+    const opts = (ALL_REPOS || []).map(r => `<option value="${escHtml(String(r.id))}">${escHtml(r.name)}</option>`).join('');
+    const leftSel = document.getElementById('repo-compare-left');
+    const rightSel = document.getElementById('repo-compare-right');
+    leftSel.innerHTML = opts || '<option value="">(none)</option>';
+    rightSel.innerHTML = opts || '<option value="">(none)</option>';
+    if (ALL_REPOS.length >= 2) {
+      leftSel.value = String(ALL_REPOS[0].id);
+      rightSel.value = String(ALL_REPOS[1].id);
+    }
+  }
 
-    const pctIn = Number(io.pct_input || 0);
-    const pctCache = Number(io.pct_cache_read || 0);
-    const pctOut = Number(io.pct_output || 0);
-    const pctThink = Number(io.pct_thinking || 0);
+  function populateCompareSelectors() {
+    const leftSel = document.getElementById('compare-left');
+    const rightSel = document.getElementById('compare-right');
+    let opts = [];
+    if (COMPARE_DIM === 'window') {
+      opts = [
+        { val: '7', label: 'Last 7 days' },
+        { val: '30', label: 'Last 30 days' },
+        { val: '90', label: 'Last 90 days' },
+      ];
+    } else if (COMPARE_DIM === 'model') {
+      opts = (ANALYTICS.available_models || []).map(m => ({ val: m, label: m }));
+    } else {
+      opts = (ALL_REPOS || []).map(r => ({ val: String(r.id), label: r.name }));
+    }
+    const html = opts.map(o => `<option value="${escHtml(o.val)}">${escHtml(o.label)}</option>`).join('');
+    leftSel.innerHTML = html || '<option value="">(none)</option>';
+    rightSel.innerHTML = html || '<option value="">(none)</option>';
+    if (opts.length >= 2) {
+      leftSel.value = opts[0].val;
+      rightSel.value = opts[1].val;
+    }
+  }
 
-    barEl.innerHTML = `
-      <div class="stacked-bar" title="Uncached Input ${pctIn}% · Cache Read ${pctCache}% · Output ${pctOut}% · Thinking ${pctThink}%">
-        <div class="stacked-seg" style="width:${pctIn}%; background:var(--sky);"></div>
-        <div class="stacked-seg" style="width:${pctCache}%; background:var(--sage);"></div>
-        <div class="stacked-seg" style="width:${pctOut}%; background:var(--lilac);"></div>
-        <div class="stacked-seg" style="width:${pctThink}%; background:var(--apricot);"></div>
-      </div>
-      <div class="muted mono" style="font-size:11px; margin-top:5px;">
-        Uncached In ${pctIn}% · Cache Read ${pctCache}% · Output ${pctOut}% · Thinking ${pctThink}%
+  function renderCompareSidePhases(side) {
+    const phases = side.by_phase || [];
+    const bar = phases.length
+      ? `<div class="stacked-bar" style="height:8px; margin-top:6px;">
+          ${phases.map(p => {
+            const bg = p.kind === 'implement' ? 'var(--sky)' : (p.kind === 'review' ? 'var(--sage)' : (p.kind === 'fix' ? 'var(--apricot)' : 'var(--lilac)'));
+            return `<div class="stacked-seg" style="width:${Number(p.pct_tokens || 0)}%; background:${bg};" title="${escHtml(p.kind)}: ${Number(p.pct_tokens || 0)}% tok"></div>`;
+          }).join('')}
+        </div>
+        <div class="muted mono" style="font-size:10px; margin-top:4px;">${phases.map(p => `${escHtml(p.kind)} ${Number(p.pct_tokens || 0)}%`).join(' · ')}</div>`
+      : '<div class="muted mono" style="font-size:11px; margin-top:6px;">No phase data</div>';
+    return `<div class="compare-side"><div class="row-flex"><strong class="mono">${escHtml(side.label)}</strong><span class="spacer"></span><span class="muted mono">${Number(side.summary?.total_tasks || 0)} tasks · ${Number(side.summary?.total_turns || 0)} turns</span></div>${bar}</div>`;
+  }
+
+  function renderComparisonTable(bodyEl, data) {
+    const lSum = data.left.summary || {};
+    const rSum = data.right.summary || {};
+    const deltas = data.deltas || {};
+    const metrics = [
+      { key: 'total_tasks', label: 'Tasks', fmt: v => fmtNum(v), higherGood: true, unit: '%' },
+      { key: 'avg_task_tokens', label: 'Avg Tokens / Task', fmt: v => fmtNum(v), higherGood: false, unit: '%' },
+      { key: 'avg_task_duration_seconds', label: 'Avg Duration / Task', fmt: v => fmtDur(v), higherGood: false, unit: '%' },
+      { key: 'cache_hit_pct', label: 'Cache Hit %', fmt: v => `${Number(v || 0)}%`, higherGood: true, unit: 'pp' },
+      { key: 'first_pass_approval_rate_pct', label: 'First-Pass Approval', fmt: v => `${Number(v || 0)}%`, higherGood: true, unit: 'pp' },
+      { key: 'rework_pct', label: 'Rework Tax %', fmt: v => `${Number(v || 0)}%`, higherGood: false, unit: 'pp' },
+      { key: 'tokens_per_second', label: 'Throughput (Tok/s)', fmt: v => String(Number(v || 0)), higherGood: true, unit: '%' },
+    ];
+    bodyEl.innerHTML = `
+      <div class="compare-grid">${renderCompareSidePhases(data.left)}${renderCompareSidePhases(data.right)}</div>
+      <div style="overflow-x:auto;">
+        <table class="compare-table">
+          <thead><tr><th>Metric</th><th>${escHtml(data.left.label)}</th><th>${escHtml(data.right.label)}</th><th>Left vs Right</th></tr></thead>
+          <tbody>${metrics.map(m => `<tr><td>${escHtml(m.label)}</td><td class="mono"><strong>${escHtml(m.fmt(lSum[m.key]))}</strong></td><td class="mono">${escHtml(m.fmt(rSum[m.key]))}</td><td>${fmtDeltaPill(deltas[m.key], m.higherGood, m.unit)}</td></tr>`).join('')}</tbody>
+        </table>
       </div>`;
+  }
 
-    kpiEl.innerHTML = `
-      <div>
-        <div class="kpi-value" style="color:var(--sage)">${Number(io.first_pass_approval_rate_pct || 0)}%</div>
-        <div class="kpi-sub">First-Pass Approval (Round 1)</div>
-      </div>
-      <div>
-        <div class="kpi-value" style="color:var(--apricot)">${Number(io.rework_pct || 0)}%</div>
-        <div class="kpi-sub">Rework Tax (${fmtNum(io.rework_tokens)} tok)</div>
-      </div>
-      <div>
-        <div class="kpi-value" style="color:${io.duplicate_tool_call_count ? 'var(--danger)' : 'var(--text)'}">${fmtNum(io.duplicate_tool_call_count)}</div>
-        <div class="kpi-sub">Duplicate Tool Calls (${fmtDur(io.duplicate_tool_wasted_seconds)} wasted)</div>
-      </div>
-      <div>
-        <div class="kpi-value" style="color:var(--sky)">${Number(io.thinking_share_of_output_pct || 0)}%</div>
-        <div class="kpi-sub">Thinking Share of Output</div>
-      </div>`;
+  async function fetchCompareInto(bodyId, dim, left, right) {
+    const bodyEl = document.getElementById(bodyId);
+    const qs = new URLSearchParams({ dimension: dim });
+    if (left) qs.set('left', left);
+    if (right) qs.set('right', right);
+    const repo_id = document.getElementById('filter-repo').value;
+    const model = document.getElementById('filter-model').value;
+    if (dim !== 'repo' && repo_id) qs.set('repo_id', repo_id);
+    if (dim !== 'model' && model) qs.set('model', model);
+    if (dim !== 'window') qs.set('days', ACTIVE_DAYS || '0');
+    try {
+      const res = await fetch(`/api/analytics/compare?${qs.toString()}`);
+      if (!res.ok) throw new Error(res.statusText);
+      renderComparisonTable(bodyEl, await res.json());
+    } catch (err) {
+      bodyEl.innerHTML = `<div class="empty-state">Unable to load comparison: ${escHtml(err.message)}</div>`;
+    }
+  }
 
-    const repeated = io.top_repeated_tools || [];
-    tbody.innerHTML = repeated.length
-      ? repeated.map(rt => `
-          <tr>
-            <td class="mono"><span class="badge badge-provider">${escHtml(rt.tool_name)}</span></td>
-            <td class="mono muted" style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(rt.label)}">${escHtml(rt.label)}</td>
-            <td class="mono">${Number(rt.extra_calls || 0)}</td>
-            <td class="mono">${Number(rt.affected_turns || 0)}</td>
-            <td class="mono" style="color:var(--danger);">${Number(rt.wasted_duration_seconds).toFixed(2)}s</td>
-          </tr>`).join('')
-      : '<tr><td colspan="5" class="muted">No same-turn duplicate tool calls detected in this window.</td></tr>';
+  function loadComparison() {
+    fetchCompareInto(
+      'comparison-body',
+      COMPARE_DIM,
+      document.getElementById('compare-left').value,
+      document.getElementById('compare-right').value
+    );
+  }
+
+  function loadRepoCompare() {
+    fetchCompareInto(
+      'repo-compare-body',
+      'repo',
+      document.getElementById('repo-compare-left').value,
+      document.getElementById('repo-compare-right').value
+    );
+  }
+
+  function setTasksMode(mode) {
+    TASKS_MODE = mode;
+    ['reworked', 'escalated', 'tokens', 'duration'].forEach(m => {
+      document.getElementById(`tasks-mode-${m}`).className = m === mode ? 'btn-sm btn-primary' : 'btn-sm';
+    });
+    renderTasksTable();
   }
 
   function renderTasksTable() {
-    const tasks = (TASKS_MODE === 'duration' ? ANALYTICS.slowest_tasks : ANALYTICS.heaviest_tasks) || [];
+    let tasks = [];
+    if (TASKS_MODE === 'reworked') {
+      tasks = (ANALYTICS.rework_attribution?.recent_rework_tasks || []).map(t => ({
+        task_id: t.task_id, repo_name: t.repo_name, issue_number: t.issue_number, issue_title: t.issue_title,
+        status: t.status, meta: `${t.cause_label} (${Number(t.rework_pct || 0)}%)`,
+        total_tokens: t.rework_tokens, total_duration_seconds: t.rework_duration_seconds,
+      }));
+    } else if (TASKS_MODE === 'escalated') {
+      tasks = (ANALYTICS.escalated_tasks || []).map(t => ({
+        task_id: t.task_id, repo_name: t.repo_name, issue_number: t.issue_number, issue_title: t.issue_title,
+        status: t.status, meta: t.error_message || `Round ${Number(t.round || 1)}`,
+        total_tokens: t.total_tokens, total_duration_seconds: t.total_duration_seconds,
+      }));
+    } else {
+      const src = TASKS_MODE === 'duration' ? ANALYTICS.slowest_tasks : ANALYTICS.heaviest_tasks;
+      tasks = (src || []).map(t => ({
+        task_id: t.task_id, repo_name: t.repo_name, issue_number: t.issue_number, issue_title: t.issue_title,
+        status: t.status, meta: `Round ${Number(t.round || 1)}`,
+        total_tokens: t.total_tokens, total_duration_seconds: t.total_duration_seconds,
+      }));
+    }
+
     const maxVal = Math.max(1, ...tasks.map(t => TASKS_MODE === 'duration' ? Number(t.total_duration_seconds || 0) : Number(t.total_tokens || 0)));
     document.getElementById('heaviest-tasks-tbody').innerHTML = tasks.length
       ? tasks.map(t => {
           const val = TASKS_MODE === 'duration' ? Number(t.total_duration_seconds || 0) : Number(t.total_tokens || 0);
           const pct = Math.round((val / maxVal) * 100);
-          const fill = TASKS_MODE === 'duration' ? 'var(--apricot)' : 'var(--sky)';
+          const fill = TASKS_MODE === 'duration' ? 'var(--apricot)' : (TASKS_MODE === 'escalated' ? 'var(--danger)' : 'var(--sky)');
           return `
-          <tr>
-            <td>
-              <a href="/tasks/${Number(t.task_id)}" class="mono"><strong>${escHtml(t.repo_name)}#${Number(t.issue_number)}</strong></a>
-              <div class="muted" style="font-size:11px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(t.issue_title || '')}</div>
-              <div class="progress-track" style="height:5px; margin-top:4px;"><div class="progress-fill" style="width:${pct}%; background:${fill};"></div></div>
-            </td>
-            <td><span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span></td>
-            <td class="mono">${Number(t.round || 1)}</td>
-            <td class="mono">${fmtNum(t.total_tokens)}</td>
-            <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
-          </tr>`;
+            <tr>
+              <td>
+                <a href="/tasks/${Number(t.task_id)}" class="mono"><strong>${escHtml(t.repo_name)}#${Number(t.issue_number)}</strong></a>
+                <div class="muted" style="font-size:11px; max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(t.issue_title || '')}</div>
+                <div class="progress-track" style="height:5px; margin-top:4px;"><div class="progress-fill" style="width:${pct}%; background:${fill};"></div></div>
+              </td>
+              <td><span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span></td>
+              <td class="muted" style="font-size:12px; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(t.meta)}">${escHtml(t.meta)}</td>
+              <td class="mono">${fmtNum(t.total_tokens)}</td>
+              <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
+            </tr>`;
         }).join('')
-      : '<tr><td colspan="5" class="muted">No tasks recorded.</td></tr>';
+      : '<tr><td colspan="5" class="muted">No matching tasks in this window.</td></tr>';
   }
 
-  function renderTables() {
-    const repos = ANALYTICS.by_repo || [];
-    document.getElementById('by-repo-tbody').innerHTML = repos.length
-      ? repos.map(r => `
-          <tr>
-            <td class="mono"><strong>${escHtml(r.repo_name)}</strong></td>
-            <td class="mono">${Number(r.task_count || 0)} (${Number(r.approved_count || 0)} ok)</td>
-            <td class="mono">${Number(r.turn_count || 0)}</td>
-            <td class="mono">${fmtNum(r.total_tokens)}</td>
-            <td class="mono">${fmtNum(r.avg_task_tokens)}</td>
-            <td class="mono">${Number(r.cache_hit_pct ?? 0)}%</td>
-            <td class="mono">${Number(r.rework_pct ?? 0)}%</td>
-            <td class="mono">${fmtDur(r.total_duration_seconds)}</td>
-          </tr>`).join('')
-      : '<tr><td colspan="8" class="muted">No repository turns recorded.</td></tr>';
+  function renderComposition() {
+    const comp = ANALYTICS.composition || {};
+    const types = comp.by_step_type || [];
+    const fs = comp.failed_summary || {};
+    const matrix = comp.phase_tool_matrix || [];
+    const rounds = comp.by_round || [];
+    const tc = comp.turn_composition || {};
 
-    const models = ANALYTICS.by_model || [];
-    document.getElementById('by-model-tbody').innerHTML = models.length
-      ? models.map(m => `
-          <tr>
-            <td class="mono"><strong>${escHtml(m.model)}</strong></td>
-            <td class="mono">${Number(m.turn_count || 0)}</td>
-            <td class="mono">${fmtNum(m.total_tokens)}</td>
-            <td class="mono">${Number(m.cache_hit_pct ?? 0)}%</td>
-            <td class="mono">${Number(m.first_pass_approval_rate_pct ?? 0)}%</td>
-            <td class="mono">${Number(m.rework_pct ?? 0)}%</td>
-            <td class="mono">${fmtDur(m.total_duration_seconds)}</td>
-            <td class="mono">${Number(m.tokens_per_second || 0)}</td>
-          </tr>`).join('')
-      : '<tr><td colspan="8" class="muted">No model telemetry recorded.</td></tr>';
+    const barEl = document.getElementById('step-type-bar');
+    barEl.innerHTML = types.length
+      ? `<div class="stacked-bar">${types.map(c => `<div class="stacked-seg cat-swatch-${escHtml(c.category)}" style="width:${Number(c.pct_duration || 0)}%;" title="${escHtml(c.label)}: ${Number(c.pct_duration || 0)}% time (${fmtDur(c.total_duration_seconds)})"></div>`).join('')}</div>
+         <div class="muted mono" style="font-size:11px; margin-top:5px;">${types.map(c => `${escHtml(c.label)} ${Number(c.pct_duration || 0)}%`).join(' · ')}</div>`
+      : '<div class="empty-state">No step-level composition data in this window yet.</div>';
 
-    renderTasksTable();
+    const failEl = document.getElementById('failed-steps-callout');
+    failEl.innerHTML = Number(fs.failed_step_count || 0) > 0
+      ? `<div class="failed-callout">
+           <span class="badge badge-failed">Failed Steps</span>
+           <span><strong>${Number(fs.failed_step_count)}</strong> failed/cancelled step(s) consumed <strong>${fmtDur(fs.failed_duration_seconds)}</strong> (${Number(fs.failed_duration_pct || 0)}% of step time) — tracked separately from step types.</span>
+           <span class="spacer"></span>
+           <button type="button" class="btn-sm" id="jump-failed-steps-btn">Inspect failed &rarr;</button>
+         </div>`
+      : '';
 
-    const steps = ANALYTICS.slowest_steps || [];
+    document.getElementById('composition-kpis').innerHTML = `
+      <div>
+        <div class="kpi-value" style="color:var(--sky)">${Number(tc.llm_duration_pct || 0)}%</div>
+        <div class="kpi-sub">LLM Time (${fmtDur(tc.llm_duration_seconds)}) · Tools ${Number(tc.tool_duration_pct || 0)}%</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--sage)">${Number(tc.avg_turns_per_task || 0)}</div>
+        <div class="kpi-sub">Avg Turns / Task · ${Number(tc.avg_steps_per_turn || 0)} steps / turn</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:var(--apricot)">${Number(tc.rework_duration_pct || 0)}%</div>
+        <div class="kpi-sub">Rework Time Share (${fmtDur(tc.rework_duration_seconds)})</div>
+      </div>
+      <div>
+        <div class="kpi-value" style="color:${Number(tc.failed_step_count || 0) ? 'var(--danger)' : 'var(--text)'}">${Number(tc.failed_duration_pct || 0)}%</div>
+        <div class="kpi-sub">Failed-Step Drag (${fmtDur(tc.failed_duration_seconds)})</div>
+      </div>`;
+
+    document.getElementById('phase-matrix-box').innerHTML = matrix.length
+      ? matrix.map(p => {
+          const catSegs = (p.categories || []).map(c =>
+            `<div class="stacked-seg cat-swatch-${escHtml(c.category)}" style="width:${Number(c.pct_phase_duration || 0)}%;" title="${escHtml(c.label)}: ${Number(c.pct_phase_duration || 0)}%"></div>`
+          ).join('');
+          const toolsHtml = (p.top_tools || []).map(t =>
+            `<span class="badge badge-provider">${escHtml(t.step_key)} · ${fmtDur(t.duration_seconds)} (${Number(t.pct_phase_duration || 0)}%)</span>`
+          ).join('');
+          const failNote = Number(p.failed_step_count || 0) > 0
+            ? `<span class="badge badge-failed">${Number(p.failed_step_count)} failed · ${fmtDur(p.failed_duration_seconds)}</span>`
+            : '';
+          return `
+            <div class="matrix-card">
+              <div class="row-flex" style="font-size:12px;">
+                <strong class="mono">${escHtml(p.kind)}</strong>
+                <span class="muted">${Number(p.turn_count || 0)} turns · ${Number(p.step_count || 0)} steps</span>
+                ${failNote}
+                <span class="spacer"></span>
+                <span class="mono">${fmtNum(p.total_tokens)} tok (${Number(p.pct_tokens || 0)}%) · ${fmtDur(p.total_duration_seconds)}</span>
+              </div>
+              <div class="stacked-bar" style="height:8px; margin-top:6px;">${catSegs}</div>
+              ${toolsHtml ? `<div class="matrix-tools">${toolsHtml}</div>` : ''}
+            </div>`;
+        }).join('')
+      : '<div class="empty-state">No phase matrix data available.</div>';
+
+    document.getElementById('by-round-box').innerHTML = rounds.length
+      ? rounds.map(r => `
+          <div style="margin-bottom:8px;">
+            <div class="row-flex" style="font-size:12px;">
+              <strong class="mono">Round ${Number(r.round || 1)}</strong>
+              <span class="muted">${Number(r.task_count || 0)} tasks · ${Number(r.turn_count || 0)} turns</span>
+              <span class="spacer"></span>
+              <span class="mono">${fmtNum(r.total_tokens)} tok (${Number(r.pct_tokens || 0)}%) · ${fmtDur(r.total_duration_seconds)}</span>
+            </div>
+            <div class="progress-track" style="height:6px; margin-top:4px;"><div class="progress-fill" style="width:${Number(r.pct_tokens || 0)}%; background:var(--sky);"></div></div>
+          </div>`).join('')
+      : '<div class="empty-state">No rounds recorded yet.</div>';
+
+    const io = ANALYTICS.token_io || {};
+    document.getElementById('token-io-bar').innerHTML = `
+      <div class="stacked-bar">
+        <div class="stacked-seg" style="width:${Number(io.pct_input || 0)}%; background:var(--sky);"></div>
+        <div class="stacked-seg" style="width:${Number(io.pct_cache_read || 0)}%; background:var(--sage);"></div>
+        <div class="stacked-seg" style="width:${Number(io.pct_output || 0)}%; background:var(--lilac);"></div>
+        <div class="stacked-seg" style="width:${Number(io.pct_thinking || 0)}%; background:var(--apricot);"></div>
+      </div>
+      <div class="muted mono" style="font-size:11px; margin-top:5px;">
+        In ${Number(io.pct_input || 0)}% · Cache ${Number(io.pct_cache_read || 0)}% · Out ${Number(io.pct_output || 0)}% · Think ${Number(io.pct_thinking || 0)}%
+      </div>`;
+    document.getElementById('token-io-kpis').innerHTML = `
+      <span class="efficiency-item">Rework Tax: <strong>${Number(io.rework_pct || 0)}%</strong></span>
+      <span class="efficiency-item">Duplicate Calls: <strong>${fmtNum(io.duplicate_tool_call_count)}</strong> (${fmtDur(io.duplicate_tool_wasted_seconds)})</span>
+      <span class="efficiency-item">Think/Out: <strong>${Number(io.thinking_share_of_output_pct || 0)}%</strong></span>`;
+  }
+
+  function setStepsMode(mode) {
+    STEPS_MODE = mode;
+    document.getElementById('steps-mode-slowest').className = mode === 'slowest' ? 'btn-sm btn-primary' : 'btn-sm';
+    document.getElementById('steps-mode-failed').className = mode === 'failed' ? 'btn-sm btn-primary' : 'btn-sm';
+    renderStepsTable();
+  }
+
+  function renderStepsTable() {
+    const steps = (STEPS_MODE === 'failed' ? ANALYTICS.failed_steps : ANALYTICS.slowest_steps) || [];
     document.getElementById('slowest-steps-tbody').innerHTML = steps.length
       ? steps.map(s => `
           <tr>
             <td class="mono"><a href="/tasks/${Number(s.task_id)}">${escHtml(s.repo_name)}#${Number(s.issue_number)}</a> <span class="muted">${escHtml(s.turn_kind)} r${Number(s.round || 1)}</span></td>
-            <td class="mono"><span class="badge badge-provider">${escHtml(s.tool_name || s.step_type)}</span></td>
+            <td class="mono"><span class="badge ${s.state && STEPS_MODE === 'failed' ? 'badge-failed' : 'badge-provider'}">${escHtml(s.tool_name || s.step_type)}</span></td>
             <td class="mono muted" style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(s.label)}">${escHtml(s.label)}</td>
             <td class="mono"><strong>${fmtDur(s.duration_seconds)}</strong></td>
             <td class="mono">${fmtNum(s.total_tokens)}</td>
           </tr>`).join('')
-      : '<tr><td colspan="5" class="muted">No step-level rows recorded yet (populated as new turns run).</td></tr>';
+      : `<tr><td colspan="5" class="muted">${STEPS_MODE === 'failed' ? 'No failed steps in this window.' : 'No step-level rows recorded yet.'}</td></tr>`;
+  }
+
+  function renderRepeatedTools() {
+    const repeated = (ANALYTICS.token_io || {}).top_repeated_tools || [];
+    document.getElementById('repeated-tools-tbody').innerHTML = repeated.length
+      ? repeated.map(rt => `
+          <tr>
+            <td class="mono"><span class="badge badge-provider">${escHtml(rt.tool_name)}</span></td>
+            <td class="mono muted" style="max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(rt.label)}">${escHtml(rt.label)}</td>
+            <td class="mono">${Number(rt.extra_calls || 0)}</td>
+            <td class="mono">${Number(rt.affected_turns || 0)}</td>
+            <td class="mono" style="color:var(--danger);">${Number(rt.wasted_duration_seconds).toFixed(2)}s</td>
+          </tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No same-turn duplicate tool calls detected.</td></tr>';
   }
 
   function renderAll() {
     renderModelFilter();
     renderSummary();
+    renderInsights();
     renderOverTime();
-    renderComposition();
-    renderTokenIO();
+    renderReposTable();
     renderReworkAttribution();
-    renderBarBreakdown('by-phase-box', ANALYTICS.by_phase, 'kind', 'No turn phases recorded.', false);
-    renderBarBreakdown('by-step-box', ANALYTICS.by_step_type, 'step_key', 'No step telemetry recorded yet.', true);
-    renderTables();
+    renderModelsAndPairings();
+    renderTasksTable();
+    renderComposition();
+    renderRepeatedTools();
+    renderStepsTable();
   }
 
-  applyInitialFilters();
+  // Event bindings (no inline dynamic onclick handlers)
+  document.getElementById('copy-brief-btn').addEventListener('click', () => {
+    document.getElementById('export-menu').open = false;
+    copyOptimizationBrief('/api/audit/optimization-report?' + currentFilterParams().toString());
+  });
+  document.getElementById('filter-repo').addEventListener('change', reloadAnalytics);
+  document.getElementById('filter-model').addEventListener('change', reloadAnalytics);
+  document.getElementById('reset-filters-btn').addEventListener('click', () => {
+    document.getElementById('filter-repo').value = '';
+    document.getElementById('filter-model').value = '';
+    ACTIVE_DAYS = '30';
+    reloadAnalytics();
+  });
+  document.getElementById('refresh-analytics-btn').addEventListener('click', reloadAnalytics);
+  document.getElementById('window-pills').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-days]');
+    if (!btn) return;
+    ACTIVE_DAYS = btn.dataset.days;
+    reloadAnalytics();
+  });
+  document.querySelector('.analytics-tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-tab]');
+    if (!btn) return;
+    setActiveTab(btn.dataset.tab);
+  });
+  document.getElementById('insights-list').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-insight-tab]');
+    if (!btn) return;
+    if (btn.dataset.insightRepo) {
+      document.getElementById('filter-repo').value = btn.dataset.insightRepo;
+      setActiveTab(btn.dataset.insightTab, btn.dataset.insightFocus || '');
+      reloadAnalytics();
+    } else {
+      setActiveTab(btn.dataset.insightTab, btn.dataset.insightFocus || '');
+    }
+  });
+  document.querySelectorAll('[data-chart-metric]').forEach(btn => {
+    btn.addEventListener('click', () => setChartMetric(btn.dataset.chartMetric));
+  });
+  document.querySelectorAll('[data-tasks-mode]').forEach(btn => {
+    btn.addEventListener('click', () => setTasksMode(btn.dataset.tasksMode));
+  });
+  document.querySelectorAll('[data-steps-mode]').forEach(btn => {
+    btn.addEventListener('click', () => setStepsMode(btn.dataset.stepsMode));
+  });
+  document.getElementById('failed-steps-callout').addEventListener('click', (e) => {
+    if (e.target.closest('#jump-failed-steps-btn')) {
+      setStepsMode('failed');
+      scrollToEl('steps-forensics-card');
+    }
+  });
+  document.querySelectorAll('[data-compare-dim]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      COMPARE_DIM = btn.dataset.compareDim;
+      document.querySelectorAll('[data-compare-dim]').forEach(b => b.classList.toggle('active', b === btn));
+      populateCompareSelectors();
+      loadComparison();
+    });
+  });
+  document.getElementById('compare-left').addEventListener('change', loadComparison);
+  document.getElementById('compare-right').addEventListener('change', loadComparison);
+  document.getElementById('compare-run-btn').addEventListener('click', loadComparison);
+  document.getElementById('repo-compare-left').addEventListener('change', loadRepoCompare);
+  document.getElementById('repo-compare-right').addEventListener('change', loadRepoCompare);
+  document.getElementById('repo-compare-btn').addEventListener('click', loadRepoCompare);
+  document.getElementById('repo-compare-details').addEventListener('toggle', (e) => {
+    if (e.target.open) loadRepoCompare();
+  });
+  document.getElementById('by-repo-tbody').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-select-repo]');
+    if (!row) return;
+    document.getElementById('filter-repo').value = row.dataset.selectRepo;
+    reloadAnalytics();
+  });
+  document.querySelectorAll('[data-repo-sort]').forEach(th => {
+    th.addEventListener('click', () => {
+      const key = th.dataset.repoSort;
+      REPO_SORT = { key, dir: REPO_SORT.key === key && REPO_SORT.dir === 'desc' ? 'asc' : 'desc' };
+      renderReposTable();
+    });
+  });
+  document.querySelectorAll('[data-model-sort]').forEach(th => {
+    th.addEventListener('click', () => {
+      const key = th.dataset.modelSort;
+      MODEL_SORT = { key, dir: MODEL_SORT.key === key && MODEL_SORT.dir === 'desc' ? 'asc' : 'desc' };
+      renderModelsAndPairings();
+    });
+  });
+
+  applyInitialState();
   updateExportLinks();
-  renderAll();
+  populateRepoCompareSelectors();
   populateCompareSelectors();
+  renderAll();
   loadComparison();
 </script>
 {% endblock %}

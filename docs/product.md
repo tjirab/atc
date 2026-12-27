@@ -73,5 +73,5 @@
 3. **Parallel Multi-Repo / Multi-Task Execution & Worktree Lifecycle** — Move beyond a single active task to concurrent isolated workers across repositories, paired with automated post-merge and stale worktree cleanup.
 4. **Agent Provider Expansion** — Bring `claude` and `codex` to full parity (graduating them from experimental), and add **Cursor** and **Grok** agent providers.
 5. **Task Provider Expansion** — Add **Jira** task provider (**Azure DevOps (`azdo`)** shipped).
-6. **GUI & Analytics Evolution** — Deeper task-composition profiling, cross-run trend comparisons, bottleneck insights, and richer dashboard ergonomics.
+6. **GUI & Analytics Evolution** — Phase 1 shipped: 4-tab tuning workbench (`Overview`, `Repos`, `Models & Agents`, `Tasks & Audit`), orthogonal failed-step accounting, zero-LLM deterministic bottleneck insights, Touchless Ship Rate, and Worker→Reviewer pairings. Planned: PR outcome quality (merged vs. closed & post-ready human commits), per-turn quota burn snapshots, pipeline wall-clock split, and federated baseline diffs.
 7. **Sandboxed Execution & Federated Local Teams** — Optional container/OS-level sandboxing per worktree (`src/atc/sandbox.py`: `seatbelt`, `bwrap`, `docker`, `podman` shipped as opt-in) and version-controlled per-repository configuration (`.atc.toml`).
