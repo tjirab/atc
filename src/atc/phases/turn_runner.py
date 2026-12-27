@@ -71,13 +71,14 @@ def make_turn_event_handler(
             if isinstance(step.get("usage"), dict):
                 step_usage = TokenUsage.from_dict(step["usage"])
                 step_usages[step_index] = step_usage
-                coord.active_turn_tokens = {
+                live_tokens = {
                     "input_tokens": sum(u.input_tokens for u in step_usages.values()),
                     "output_tokens": sum(u.output_tokens for u in step_usages.values()),
                     "thinking_tokens": sum(u.thinking_tokens for u in step_usages.values()),
                     "cache_read_tokens": sum(u.cache_read_tokens for u in step_usages.values()),
                     "total_tokens": sum(u.total_tokens for u in step_usages.values()),
                 }
+                coord._workers.set_turn_tokens(task_id, live_tokens)
 
             if on_text_delta is not None:
                 delta = step.get("text_delta")
@@ -141,7 +142,7 @@ def make_turn_event_handler(
                 task_id=task_id,
                 publish=True,
                 record=terminal,
-                tokens=coord.active_turn_tokens,
+                tokens=coord._workers.get_turn_tokens(task_id),
             )
 
     return on_event
@@ -178,7 +179,7 @@ async def run_turn_with_retries(
     current_resume = resume_conv_id
     outcome: AgentTurnResult | None = None
     for attempt in range(1, 4):
-        coord.active_turn_tokens = TokenUsage().to_dict()
+        coord._workers.reset_turn_tokens(task_id)
         turn_id = coord.db.create_turn(
             task_id,
             kind=kind,
@@ -224,23 +225,25 @@ async def run_turn_with_retries(
             sandbox=sandbox,
         )
 
+        turn_task = asyncio.create_task(agent.run_turn(req, on_event=on_event))
+        coord._workers.set_turn_task(task_id, turn_task)
         try:
-            coord._active_turn_task = asyncio.create_task(agent.run_turn(req, on_event=on_event))
-            result = await coord._active_turn_task
+            result = await turn_task
         except asyncio.CancelledError:
+            toks = coord._workers.get_turn_tokens(task_id)
             coord.db.finish_turn(
                 turn_id,
                 status="cancelled",
-                input_tokens=coord.active_turn_tokens["input_tokens"],
-                output_tokens=coord.active_turn_tokens["output_tokens"],
-                thinking_tokens=coord.active_turn_tokens["thinking_tokens"],
-                cache_read_tokens=coord.active_turn_tokens["cache_read_tokens"],
-                total_tokens=coord.active_turn_tokens["total_tokens"],
+                input_tokens=toks["input_tokens"],
+                output_tokens=toks["output_tokens"],
+                thinking_tokens=toks["thinking_tokens"],
+                cache_read_tokens=toks["cache_read_tokens"],
+                total_tokens=toks["total_tokens"],
                 error_message="Cancelled",
             )
             raise
         finally:
-            coord._active_turn_task = None
+            coord._workers.clear_turn_task(task_id)
 
         if result.conversation_id:
             current_resume = result.conversation_id
@@ -298,7 +301,7 @@ async def run_turn_with_retries(
                 coord.db.update_task(task_id, status="waiting_quota")
                 return None
             await coord._sleep_wakeable(120.0)
-            if not coord._is_enabled():
+            if coord._stop_requested or not coord._is_enabled():
                 return None
             continue
 

@@ -472,3 +472,75 @@ def test_classify_canceled_step_and_audit_review_session_escalation(tmp_path: Pa
     assert audit is not None
     assert audit["escalation"]["actions"][0]["label"] == "Inspect failed review session"
     assert audit["escalation"]["actions"][0]["command"] == "agy --resume review-conv-99"
+
+
+def test_repo_max_concurrent_tasks_migration_and_find_exclusions(tmp_path: Path) -> None:
+    db_path = tmp_path / "conc_legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE repos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            queue_label TEXT NOT NULL DEFAULT 'auto-ready',
+            in_progress_label TEXT NOT NULL DEFAULT 'auto-in-progress',
+            pr_open_label TEXT NOT NULL DEFAULT 'auto-pr-open',
+            needs_human_label TEXT NOT NULL DEFAULT 'auto-needs-human',
+            max_rounds INTEGER NOT NULL DEFAULT 3,
+            max_open_prs INTEGER NOT NULL DEFAULT 5,
+            last_polled_at TEXT,
+            open_prs_count INTEGER NOT NULL DEFAULT 0,
+            queued_issues_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO repos (name, path, created_at)
+            VALUES ('legacy', '/repos/legacy', '2026-12-17T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_path)
+    legacy = db.list_repos()[0]
+    assert legacy["max_concurrent_tasks"] == 1
+
+    r2 = db.add_repo("beta", "/repos/beta", max_concurrent_tasks=3)
+    assert r2["max_concurrent_tasks"] == 3
+    r2_upd = db.update_repo(r2["id"], max_concurrent_tasks=0)
+    assert r2_upd is not None
+    assert r2_upd["max_concurrent_tasks"] == 1
+    r2_upd = db.update_repo(r2["id"], max_concurrent_tasks=2)
+    assert r2_upd is not None
+    assert r2_upd["max_concurrent_tasks"] == 2
+
+    t_res_1 = db.create_task(legacy["id"], 1, status="reviewing", phase="review")
+    t_res_2 = db.create_task(r2["id"], 2, status="implementing", phase="implement")
+    t_q_1 = db.create_task(legacy["id"], 3, status="queued", phase="implement")
+    t_q_2 = db.create_task(r2["id"], 4, status="queued", phase="implement")
+
+    assert db.find_resumable_task()["id"] == t_res_1["id"]  # type: ignore[index]
+    assert (
+        db.find_resumable_task(exclude_task_ids=[t_res_1["id"]])["id"]  # type: ignore[index]
+        == t_res_2["id"]
+    )
+    assert (
+        db.find_resumable_task(exclude_repo_ids=[legacy["id"]])["id"]  # type: ignore[index]
+        == t_res_2["id"]
+    )
+    assert (
+        db.find_resumable_task(exclude_task_ids=[t_res_1["id"], t_res_2["id"]]) is None
+    )
+
+    assert db.find_queued_task()["id"] == t_q_1["id"]  # type: ignore[index]
+    assert (
+        db.find_queued_task(exclude_task_ids=[t_q_1["id"]])["id"]  # type: ignore[index]
+        == t_q_2["id"]
+    )
+    assert (
+        db.find_queued_task(exclude_repo_ids=[legacy["id"]])["id"]  # type: ignore[index]
+        == t_q_2["id"]
+    )
+    assert db.find_queued_task(exclude_task_ids=[t_q_1["id"], t_q_2["id"]]) is None

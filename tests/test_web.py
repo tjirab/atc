@@ -906,5 +906,73 @@ def test_worktree_cleanup_endpoints_and_settings_validation(tmp_path: Path) -> N
         assert client.post(f"/api/tasks/{task['id']}/cleanup-worktree", json={}).status_code == 400
 
 
+def test_parallel_concurrency_settings_repo_and_cancel_endpoints(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir()
+    db = Database(tmp_path / "atc.db")
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        home = client.get("/").text
+        assert 'name="max_concurrent_tasks"' in home
+        assert 'id="concurrency-badge"' in home
+        assert "cancelTask(" in home
+
+        # Settings validation for max_concurrent_tasks
+        assert client.post("/api/settings", json={"max_concurrent_tasks": "0"}).status_code == 400
+        assert (
+            client.post("/api/settings", json={"max_concurrent_tasks": "abc"}).status_code == 400
+        )
+        r_set = client.post("/api/settings", json={"max_concurrent_tasks": "3"})
+        assert r_set.status_code == 200
+        assert r_set.json()["settings"]["max_concurrent_tasks"] == "3"
+        assert r_set.json()["snapshot"]["concurrency"]["max_concurrent_tasks"] == 3
+
+        # Add & patch repo max_concurrent_tasks
+        r_add = client.post(
+            "/api/repos",
+            json={"path": str(repo_dir), "task_provider": "github", "max_concurrent_tasks": 2},
+        )
+        assert r_add.status_code == 201
+        repo_id = r_add.json()["repo"]["id"]
+        assert r_add.json()["repo"]["max_concurrent_tasks"] == 2
+
+        r_patch = client.patch(f"/api/repos/{repo_id}", json={"max_concurrent_tasks": 4})
+        assert r_patch.status_code == 200
+        assert r_patch.json()["repo"]["max_concurrent_tasks"] == 4
+
+        # Task cancel endpoint: 404 when missing, 200 cancelled=False when inactive
+        task = db.create_task(repo_id, 12, status="queued", phase="implement")
+        assert client.post("/api/tasks/999999/cancel").status_code == 404
+        r_cancel = client.post(f"/api/tasks/{task['id']}/cancel")
+        assert r_cancel.status_code == 200
+        assert r_cancel.json()["cancelled"] is False
+        assert r_cancel.json()["task_id"] == task["id"]
+
+        # /api/runner/cancel with explicit task_id body
+        r_rc = client.post("/api/runner/cancel", json={"task_id": task["id"]})
+        assert r_rc.status_code == 200
+        assert r_rc.json()["cancelled"] is False
+
+        # /api/state exposes active_task_ids, active_tasks, and concurrency summary
+        state = client.get("/api/state").json()
+        assert state["active_task_ids"] == []
+        assert state["active_tasks"] == []
+        assert state["concurrency"] == {
+            "active_count": 0,
+            "max_concurrent_tasks": 3,
+            "by_repo": {},
+        }
+
+        # Task detail renders cleanly with cancelTask endpoint
+        detail = client.get(f"/tasks/{task['id']}").text
+        assert "/api/tasks/${TASK_ID}/cancel" in detail
+
+
 
 

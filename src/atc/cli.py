@@ -106,6 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_p.add_argument(
         "--max-open-prs", type=int, default=5, help="Open PR cap (default: 5)"
     )
+    add_p.add_argument(
+        "--max-concurrent-tasks",
+        type=int,
+        default=1,
+        help="Per-repo concurrent task cap (default: 1)",
+    )
     add_p.add_argument("--disabled", action="store_true", help="Register repository as disabled")
     add_p.add_argument("--db", default=None, help="Path to SQLite database")
 
@@ -141,6 +147,12 @@ def build_parser() -> argparse.ArgumentParser:
     edit_p.add_argument("--queue-label", default=None, help="Queue label")
     edit_p.add_argument("--max-rounds", type=int, default=None, help="Max review/fix rounds")
     edit_p.add_argument("--max-open-prs", type=int, default=None, help="Open PR cap")
+    edit_p.add_argument(
+        "--max-concurrent-tasks",
+        type=int,
+        default=None,
+        help="Per-repo concurrent task cap",
+    )
     edit_p.add_argument("--enable", action="store_true", help="Enable repository")
     edit_p.add_argument("--disable", action="store_true", help="Disable repository")
     edit_p.add_argument("--db", default=None, help="Path to SQLite database")
@@ -306,6 +318,7 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
             queue_label=args.queue_label,
             max_rounds=max(1, args.max_rounds),
             max_open_prs=max(0, args.max_open_prs),
+            max_concurrent_tasks=max(1, args.max_concurrent_tasks),
         )
     except sqlite3.IntegrityError:
         print(f"Repository already registered: {root}", file=sys.stderr)
@@ -378,6 +391,11 @@ def _cmd_edit_repo(args: argparse.Namespace) -> int:
         queue_label=args.queue_label,
         max_rounds=max(1, args.max_rounds) if args.max_rounds is not None else None,
         max_open_prs=max(0, args.max_open_prs) if args.max_open_prs is not None else None,
+        max_concurrent_tasks=(
+            max(1, args.max_concurrent_tasks)
+            if args.max_concurrent_tasks is not None
+            else None
+        ),
     )
     assert repo is not None
     print(
@@ -401,9 +419,11 @@ def _cmd_list_repos(args: argparse.Namespace) -> int:
         providers_str = ",".join(r.get("task_providers") or [r["task_provider"]])
         model_str = f"  model={r['worker_model']}" if r.get("worker_model") else ""
         sandbox_str = f"  sandbox={r['sandbox_mode']}" if r.get("sandbox_mode") else ""
+        conc_val = int(r.get("max_concurrent_tasks") or 1)
+        conc_str = f"  conc={conc_val}" if conc_val > 1 else ""
         print(
             f"#{r['id']}  {r['name']:<14}  {state:<8}  "
-            f"providers={providers_str}  agent={agent_str}{model_str}{sandbox_str}  "
+            f"providers={providers_str}  agent={agent_str}{model_str}{sandbox_str}{conc_str}  "
             f"label={r['queue_label']}  prs={r['open_prs_count']}/{r['max_open_prs']}  {r['path']}"
         )
     return 0

@@ -35,6 +35,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "min_5h_pct": "20",
     "min_weekly_pct": "15",
     "poll_interval_sec": "300",
+    "max_concurrent_tasks": "1",
     "worker_model": "",
     "review_model": "",
     "worker_effort": "",

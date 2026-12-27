@@ -70,7 +70,7 @@
 
 1. **Security Hardening** — Fix stored XSS in `src/atc/templates/index.html`, add localhost `Host`/`Origin` validation against DNS rebinding and cross-tab CSRF, gate non-loopback `--host` binding behind explicit auth, redact secrets from outbound escalation comments, enforce `0600` DB file permissions, and scrub sensitive ambient cloud env vars in child processes (see [SECURITY.md](../SECURITY.md)).
 2. **Core Modular Refactoring** *(completed)* — Decomposed `coordinator.py` and `db.py` into cohesive submodules, and formalized extended `TaskProvider` capabilities as `@runtime_checkable` protocols in `src/atc/providers/base.py` (see [architecture.md](architecture.md)).
-3. **Parallel Multi-Repo / Multi-Task Execution & Worktree Lifecycle** — Move beyond a single active task to concurrent isolated workers across repositories, paired with automated post-merge and stale worktree cleanup.
+3. **Parallel Multi-Repo / Multi-Task Execution & Worktree Lifecycle** *(completed)* — Concurrent isolated workers across repositories and worktrees (`max_concurrent_tasks`, `src/atc/workers.py`) with shared quota coordination and automated post-merge/stale worktree cleanup.
 4. **Agent Provider Expansion** — Bring `claude` and `codex` to full parity (graduating them from experimental), and add **Cursor** and **Grok** agent providers.
 5. **Task Provider Expansion** — Add **Jira** task provider (**Azure DevOps (`azdo`)** shipped).
 6. **GUI & Analytics Evolution** — Deeper task-composition profiling, cross-run trend comparisons, bottleneck insights, and richer dashboard ergonomics.

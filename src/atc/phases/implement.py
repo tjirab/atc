@@ -46,7 +46,7 @@ async def run_implement_phase(
             coord.db.update_task(task_id, status="waiting_quota")
             return False
 
-    coord.engine_state = "running"
+    coord._mark_engine_running()
     coord.db.update_task(task_id, status="implementing", phase="implement", stage="triage")
     coord._broadcast_state()
 
@@ -100,6 +100,7 @@ async def run_implement_phase(
             worktree_dir=str(wt_setup.worktree_dir),
             branch=wt_setup.branch,
         )
+        coord._workers.set_workdir(task_id, wt_setup.worktree_dir)
         coord._record_log(
             f"Provisioned worktree {wt_setup.worktree_dir.name} on branch {wt_setup.branch}",
             task_id=task_id,

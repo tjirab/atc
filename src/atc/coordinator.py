@@ -74,6 +74,7 @@ from atc.providers import (
 from atc.sandbox import SandboxConfig, detect_sandbox_backends, resolve_sandbox_config
 from atc.scheduler import Scheduler
 from atc.turn_diagnostics import TurnStepTracker
+from atc.workers import WorkerPool
 from atc.workflow import (
     CheckResult,
     CommitPushResult,
@@ -148,21 +149,70 @@ class Coordinator:
         self.current_activity_at: str | None = None
         self.last_poll_at: str | None = None
         self.next_poll_at: str | None = None
-        self.active_task_id: int | None = None
-        self.active_turn_tokens: dict[str, int] = TokenUsage().to_dict()
         self.quota_report: QuotaReport | None = None
         self.quota_error: str | None = None
         self.quota_wait_until: str | None = None
         self.repo_queues: dict[str, list[dict[str, Any]]] = {}
         self.agent_models: dict[str, list[dict[str, str]]] = {}
 
+        self._workers = WorkerPool()
         self._wake_event = asyncio.Event()
         self._main_task: asyncio.Task[None] | None = None
-        self._active_turn_task: asyncio.Task[Any] | None = None
-        self._manual_task: asyncio.Task[None] | None = None
-        self._cancel_requested = False
         self._stop_requested = False
         self._last_check_results: dict[int, tuple[str, CheckResult]] = {}
+
+    # --- Active Execution Compatibility Properties ---
+
+    @property
+    def active_task_id(self) -> int | None:
+        return self._workers.primary_task_id()
+
+    @active_task_id.setter
+    def active_task_id(self, value: int | None) -> None:
+        self._workers.legacy_active_task_id = value
+
+    @property
+    def active_task_ids(self) -> list[int]:
+        return self._workers.active_task_ids()
+
+    @property
+    def active_turn_tokens(self) -> dict[str, int]:
+        primary = self._workers.primary_task_id()
+        if primary is not None and self._workers.get_slot(primary) is not None:
+            return self._workers.get_turn_tokens(primary)
+        return self._workers.legacy_turn_tokens
+
+    @active_turn_tokens.setter
+    def active_turn_tokens(self, value: dict[str, int]) -> None:
+        primary = self._workers.primary_task_id()
+        if primary is not None and self._workers.get_slot(primary) is not None:
+            self._workers.set_turn_tokens(primary, value)
+        self._workers.legacy_turn_tokens = dict(value)
+
+    @property
+    def _active_turn_task(self) -> asyncio.Task[Any] | None:
+        return self._workers.legacy_turn_task or self._workers.primary_turn_task()
+
+    @_active_turn_task.setter
+    def _active_turn_task(self, value: asyncio.Task[Any] | None) -> None:
+        self._workers.legacy_turn_task = value
+
+    @property
+    def _manual_task(self) -> asyncio.Task[None] | None:
+        return self._workers.latest_manual_task()
+
+    @_manual_task.setter
+    def _manual_task(self, value: asyncio.Task[None] | None) -> None:
+        if value is None:
+            return
+
+    @property
+    def _cancel_requested(self) -> bool:
+        return self._workers.has_any_cancel_requested()
+
+    @_cancel_requested.setter
+    def _cancel_requested(self, value: bool) -> None:
+        self._workers.legacy_cancel_requested = value
 
     # --- Provider Resolution ---
 
@@ -238,6 +288,10 @@ class Coordinator:
     # --- Workflow Hooks (indirection keeps module-level monkeypatching intact) ---
 
     async def _provision_worktree(self, *args: Any, **kwargs: Any) -> WorktreeSetup:
+        repo_path = args[0] if args else kwargs.get("repo_path")
+        if isinstance(repo_path, (Path, str)):
+            async with self._workers.repo_git_lock(Path(repo_path)):
+                return await provision_worktree(*args, **kwargs)
         return await provision_worktree(*args, **kwargs)
 
     async def _commit_and_push_worktree(self, *args: Any, **kwargs: Any) -> CommitPushResult:
@@ -268,15 +322,10 @@ class Coordinator:
         await self.refresh_quota()
 
     async def stop(self) -> None:
-        """Cancel any active turn and stop the background coordinator loop."""
+        """Cancel all active turns/workers and stop the background coordinator loop."""
         self._stop_requested = True
         self._wake_event.set()
-        if self._active_turn_task and not self._active_turn_task.done():
-            self._active_turn_task.cancel()
-        if self._manual_task and not self._manual_task.done():
-            self._manual_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._manual_task
+        await self._workers.stop_all()
         if self._main_task and not self._main_task.done():
             self._main_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -287,12 +336,32 @@ class Coordinator:
     def _is_enabled(self) -> bool:
         return self.db.get_settings().get("runner_enabled") == "true"
 
+    def is_task_active(self, task_id: int) -> bool:
+        return self._workers.is_task_active(task_id)
+
     def _is_busy(self) -> bool:
-        return (
-            self.active_task_id is not None
-            or (self._active_turn_task is not None and not self._active_turn_task.done())
-            or (self._manual_task is not None and not self._manual_task.done())
-        )
+        return not self._workers.has_capacity(self.db.get_settings())
+
+    def _mark_engine_running(self) -> None:
+        if self.engine_state not in ("draining", "weekly_paused"):
+            self.engine_state = "running"
+
+    def _reconcile_engine_state(
+        self, *, manual: bool = False, prev_engine_state: str = "paused"
+    ) -> None:
+        if self._workers.has_active_workers():
+            return
+        if self.engine_state == "weekly_paused":
+            self._set_activity("Paused — weekly quota floor reached.")
+            return
+        if self.engine_state == "waiting_quota" and self.quota_wait_until:
+            return
+        if manual:
+            self._restore_state_after_manual(prev_engine_state)
+        elif not self._is_enabled():
+            self.engine_state = "paused"
+            self.next_poll_at = None
+            self._set_activity("Coordinator paused.")
 
     def _restore_state_after_manual(self, prev_engine_state: str) -> None:
         """Restore engine_state and idle/paused activity after a manual follow-up or run."""
@@ -318,6 +387,8 @@ class Coordinator:
         now = _utc_iso()
         self.current_activity = message
         self.current_activity_at = now
+        if task_id is not None:
+            self._workers.set_activity(task_id, message, now)
         if publish:
             payload: dict[str, Any] = {
                 "message": message,
@@ -355,11 +426,14 @@ class Coordinator:
                 self.engine_state = "idle"
                 self._set_activity("Coordinator enabled — preparing to poll...")
             self.quota_wait_until = None
+            self._scheduler.clear_quota_backoff()
             self._record_log("Coordinator enabled.", update_activity=False)
         else:
-            if self._active_turn_task and not self._active_turn_task.done():
+            if self._workers.has_active_workers() or self._workers.has_active_turns():
                 self.engine_state = "draining"
-                self._record_log("Coordinator pausing after current turn finishes (draining)...")
+                self._record_log(
+                    "Coordinator pausing after active turn(s) finish (draining)..."
+                )
             else:
                 self.engine_state = "paused"
                 self.next_poll_at = None
@@ -368,13 +442,27 @@ class Coordinator:
         self._broadcast_state()
         return self.snapshot()
 
-    async def cancel_active_task(self) -> bool:
-        """Cancel the currently executing agent turn."""
-        if not self._active_turn_task or self._active_turn_task.done():
+    async def cancel_task(self, task_id: int) -> bool:
+        """Cancel a specific active task or follow-up turn."""
+        if not self._workers.cancel_task(task_id):
             return False
-        self._cancel_requested = True
-        self._active_turn_task.cancel()
-        self._record_log("Cancellation requested for active turn.", task_id=self.active_task_id)
+        self._record_log(f"Cancellation requested for task #{task_id}.", task_id=task_id)
+        return True
+
+    async def cancel_active_task(self, task_id: int | None = None) -> bool:
+        """Cancel a specific active task, or all active turns when `task_id` is omitted."""
+        if task_id is not None:
+            return await self.cancel_task(task_id)
+        cancelled_ids = self._workers.cancel_all()
+        if not cancelled_ids and not self._workers.legacy_cancel_requested:
+            return False
+        if len(cancelled_ids) == 1:
+            self._record_log(
+                f"Cancellation requested for task #{cancelled_ids[0]}.",
+                task_id=cancelled_ids[0],
+            )
+        else:
+            self._record_log("Cancellation requested for active turn(s).")
         return True
 
     async def trigger_issue(
@@ -485,7 +573,7 @@ class Coordinator:
         task = self.db.get_task(task_id)
         if not task:
             raise LookupError(f"Task {task_id} not found")
-        if self.active_task_id == task_id:
+        if self.is_task_active(task_id):
             raise CoordinatorConflictError(
                 f"Task #{task_id} is currently running; cancel it first."
             )
@@ -574,19 +662,25 @@ class Coordinator:
         """Clean up the worktree recorded on a single task."""
         return await self._worktree_cleaner.cleanup_task_worktree(task_id, **kwargs)
 
-    async def _run_manual_task_wrapper(self, task: dict[str, Any]) -> None:
-        try:
-            await self._execute_task(task, manual=True)
-        finally:
-            self._manual_task = None
+    def _spawn_task(self, task: dict[str, Any], *, manual: bool = False) -> asyncio.Task[None]:
+        task_id = int(task["id"])
+        wt_str = str(task.get("worktree_dir") or "").strip()
+        slot = self._workers.register_slot(
+            task_id,
+            int(task["repo_id"]),
+            manual=manual,
+            kind="task",
+            workdir=Path(wt_str) if wt_str else None,
+        )
+        prefix = "atc-manual-task" if manual else "atc-task"
+        runner = asyncio.create_task(
+            self._execute_task(task, manual=manual), name=f"{prefix}-{task_id}"
+        )
+        slot.runner_task = runner
+        return runner
 
     def _launch_manual_task(self, task: dict[str, Any]) -> None:
-        self.active_task_id = int(task["id"])
-        self._cancel_requested = False
-        self._manual_task = asyncio.create_task(
-            self._run_manual_task_wrapper(task),
-            name=f"atc-manual-task-{task['id']}",
-        )
+        self._spawn_task(task, manual=True)
 
     def snapshot(self) -> dict[str, Any]:
         """Return full dashboard state payload for `/api/state` and SSE."""
@@ -596,7 +690,25 @@ class Coordinator:
             (str(r["last_polled_at"]) for r in repos if r.get("last_polled_at")),
             default=None,
         )
-        active_task = self.db.get_task(self.active_task_id) if self.active_task_id else None
+        active_ids = self._workers.active_task_ids()
+        active_tasks: list[dict[str, Any]] = []
+        for tid in active_ids:
+            row = self.db.get_task(tid)
+            if not row:
+                continue
+            slot = self._workers.get_slot(tid)
+            row["live_tokens"] = self._workers.get_turn_tokens(tid)
+            row["live_activity"] = slot.activity if slot else self.current_activity
+            row["live_activity_at"] = slot.activity_at if slot else self.current_activity_at
+            row["worker_kind"] = slot.kind if slot else "task"
+            row["manual"] = slot.manual if slot else False
+            row["started_at"] = slot.started_at if slot else ""
+            active_tasks.append(row)
+        active_task = (
+            active_tasks[0]
+            if active_tasks
+            else (self.db.get_task(self.active_task_id) if self.active_task_id else None)
+        )
         agents_meta = [
             {**a, "models": self.agent_models.get(a["name"], [])}
             for a in self.agents.list_providers()
@@ -609,8 +721,11 @@ class Coordinator:
             "last_poll_at": last_poll_at,
             "next_poll_at": self.next_poll_at,
             "active_task_id": self.active_task_id,
+            "active_task_ids": active_ids,
             "active_task": active_task,
+            "active_tasks": active_tasks,
             "active_turn_tokens": dict(self.active_turn_tokens),
+            "concurrency": self._workers.concurrency_summary(settings),
             "quota": self.quota_report.to_dict() if self.quota_report else None,
             "quota_error": self.quota_error,
             "quota_wait_until": self.quota_wait_until,
@@ -635,8 +750,16 @@ class Coordinator:
             return
 
         prev_engine_state = self.engine_state
-        self.active_task_id = task_id
-        self._cancel_requested = False
+        wt_str = str(task.get("worktree_dir") or "").strip()
+        self._workers.ensure_slot(
+            task_id,
+            int(task["repo_id"]),
+            manual=manual,
+            kind="task",
+            workdir=Path(wt_str) if wt_str else None,
+            runner_task=asyncio.current_task(),
+        )
+        self._workers.clear_cancel(task_id)
         try:
             if task["phase"] == "implement":
                 ok = await self._run_implement_phase(task, repo, manual=manual)
@@ -648,7 +771,12 @@ class Coordinator:
                 if self._stop_requested:
                     return
                 if not manual and not self._is_enabled():
-                    self.engine_state = "paused"
+                    if self.engine_state != "weekly_paused":
+                        self.engine_state = (
+                            "draining"
+                            if self._workers.active_count(exclude_task_id=task_id) > 0
+                            else "paused"
+                        )
                     self._record_log(
                         f"Paused before {task['phase']} round {task['round']}.",
                         task_id=task_id,
@@ -673,7 +801,12 @@ class Coordinator:
                     if self._stop_requested:
                         return
                     if not manual and not self._is_enabled():
-                        self.engine_state = "paused"
+                        if self.engine_state != "weekly_paused":
+                            self.engine_state = (
+                                "draining"
+                                if self._workers.active_count(exclude_task_id=task_id) > 0
+                                else "paused"
+                            )
                         self._record_log(
                             f"Paused before fix round {task['round']}.", task_id=task_id
                         )
@@ -691,7 +824,7 @@ class Coordinator:
                         return
                     task = self.db.get_task(task_id) or task
         except asyncio.CancelledError:
-            if self._cancel_requested:
+            if self._workers.is_cancel_requested(task_id):
                 self.db.update_task(
                     task_id,
                     status="cancelled",
@@ -703,10 +836,9 @@ class Coordinator:
                 raise
         finally:
             self._last_check_results.pop(task_id, None)
-            self.active_task_id = None
-            self.active_turn_tokens = TokenUsage().to_dict()
-            if manual:
-                self._restore_state_after_manual(prev_engine_state)
+            self._workers.finish_slot(task_id)
+            self._reconcile_engine_state(manual=manual, prev_engine_state=prev_engine_state)
+            self._wake_event.set()
             self._broadcast_state()
 
     # --- Delegated Follow-up Chat ---

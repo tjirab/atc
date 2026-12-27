@@ -141,7 +141,7 @@ async def run_fix_phase(
     provider = coord.resolve_task_provider_for_task(task, repo)
     agent = coord.resolve_agent(repo, is_review=False)
 
-    coord.engine_state = "running"
+    coord._mark_engine_running()
     coord.db.update_task(task_id, status="fixing", phase="fix", stage="implement")
     coord._broadcast_state()
 

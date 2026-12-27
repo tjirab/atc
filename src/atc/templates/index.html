@@ -83,6 +83,10 @@
         <input name="poll_interval_sec" type="number" min="15" style="width:100%" />
       </label>
       <label>
+        <div class="muted" style="font-size:12px;">Max Concurrent Tasks</div>
+        <input name="max_concurrent_tasks" type="number" min="1" style="width:100%" />
+      </label>
+      <label>
         <div class="muted" style="font-size:12px;">Worker Model (optional)</div>
         <input name="worker_model" list="known-models-list" placeholder="default" style="width:100%" />
       </label>
@@ -226,6 +230,7 @@
 <div class="card">
   <div class="row-flex" style="margin-bottom: 10px;">
     <h2 class="card-title" style="margin:0;">Active Execution &amp; Live Activity</h2>
+    <span id="concurrency-badge" class="badge badge-provider">0/1 slots</span>
     <div class="spacer"></div>
     <div id="poll-clocks" class="poll-clocks">
       <span class="clock-pill">
@@ -469,6 +474,16 @@
     }
   }
 
+  async function cancelTask(taskId) {
+    try {
+      const res = await apiPost(`/api/tasks/${Number(taskId)}/cancel`);
+      applyState(res.snapshot);
+      showToast(res.cancelled ? `Cancellation requested for task #${Number(taskId)}` : 'Task is not active');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   async function addRepo(e) {
     e.preventDefault();
     const path = document.getElementById('new-repo-path').value.trim();
@@ -586,6 +601,7 @@
       queue_label: form.elements.namedItem('queue_label').value.trim() || 'auto-ready',
       max_rounds: Number(form.elements.namedItem('max_rounds').value || 3),
       max_open_prs: Number(form.elements.namedItem('max_open_prs').value || 5),
+      max_concurrent_tasks: Math.max(1, Number(form.elements.namedItem('max_concurrent_tasks').value || 1)),
     };
     try {
       const res = await apiPatch(`/api/repos/${repoId}`, payload);
@@ -780,19 +796,36 @@
       updatedEl.textContent = fmtRelativePast(STATE.current_activity_at, now);
       updatedEl.title = STATE.current_activity_at;
     }
+    document.querySelectorAll('[data-activity-ts]').forEach(el => {
+      const ts = el.getAttribute('data-activity-ts');
+      if (ts) {
+        el.textContent = fmtRelativePast(ts, now);
+        el.title = ts;
+      }
+    });
   }
 
   function renderActiveTask() {
     const box = document.getElementById('active-task-box');
     const cancelBtn = document.getElementById('cancel-task-btn');
-    const t = STATE.active_task;
+    const concBadge = document.getElementById('concurrency-badge');
+    const activeTasks = Array.isArray(STATE.active_tasks) && STATE.active_tasks.length
+      ? STATE.active_tasks
+      : (STATE.active_task ? [STATE.active_task] : []);
+    const conc = STATE.concurrency || {
+      active_count: activeTasks.length,
+      max_concurrent_tasks: Number(STATE.settings?.max_concurrent_tasks || 1),
+    };
+    if (concBadge) {
+      concBadge.textContent = `${Number(conc.active_count || 0)}/${Number(conc.max_concurrent_tasks || 1)} slots`;
+    }
     const engineState = STATE.engine_state || 'paused';
     const activity = STATE.current_activity || defaultActivityForState(engineState);
     const updatedAt = STATE.current_activity_at
       ? fmtRelativePast(STATE.current_activity_at, Date.now())
       : '';
 
-    if (!t) {
+    if (!activeTasks.length) {
       cancelBtn.classList.add('hidden');
       box.innerHTML = `
         <div class="activity-now">
@@ -805,23 +838,43 @@
     }
 
     cancelBtn.classList.remove('hidden');
-    const live = STATE.active_turn_tokens || {};
-    box.innerHTML = `
-      <div class="row-flex" style="margin-bottom: 6px;">
-        <span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span>
-        <strong>${escHtml(t.repo_name)}#${escHtml(t.issue_number)}</strong>
-        <span>${escHtml(t.issue_title || '')}</span>
-        <span class="spacer"></span>
-        <span class="mono">${escHtml(t.progress?.detail || `phase=${t.phase} round=${t.round}/${t.max_rounds}`)}</span>
-        <span class="mono">live turn: ${fmtNum(live.total_tokens)} tok</span>
-        <a class="btn btn-sm" href="/tasks/${Number(t.id)}">Inspect</a>
-      </div>
-      ${renderPhaseStepperHtml(t.progress)}
-      <div class="activity-now">
-        <span class="activity-dot activity-dot-${escHtml(engineState)}"></span>
-        <span class="activity-text" title="${escHtml(activity)}">${escHtml(activity)}</span>
-        <span id="activity-updated-at" class="muted mono" title="${escHtml(STATE.current_activity_at || '')}">${escHtml(updatedAt)}</span>
-      </div>`;
+    cancelBtn.textContent = activeTasks.length > 1
+      ? `Cancel All (${activeTasks.length})`
+      : 'Cancel Active Turn';
+
+    const nowMs = Date.now();
+    const cardsHtml = activeTasks.map((t, idx) => {
+      const tid = Number(t.id);
+      const live = t.live_tokens || (idx === 0 ? STATE.active_turn_tokens : {}) || {};
+      const tActivity = t.live_activity || (idx === 0 ? activity : `Running ${t.phase || 'task'}...`);
+      const tActivityAt = t.live_activity_at || (idx === 0 ? STATE.current_activity_at : '');
+      const tUpdated = tActivityAt ? fmtRelativePast(tActivityAt, nowMs) : '';
+      const kindBadge = t.worker_kind === 'followup'
+        ? '<span class="badge badge-provider">followup</span>'
+        : '';
+      return `
+        <div class="active-worker-card" data-active-task-id="${tid}">
+          <div class="row-flex" style="margin-bottom: 6px;">
+            <span class="badge badge-${escHtml(t.status)}">${escHtml(t.status)}</span>
+            ${kindBadge}
+            <strong>${escHtml(t.repo_name)}#${escHtml(t.issue_number)}</strong>
+            <span>${escHtml(t.issue_title || '')}</span>
+            <span class="spacer"></span>
+            <span class="mono">${escHtml(t.progress?.detail || `phase=${t.phase} round=${t.round}/${t.max_rounds}`)}</span>
+            <span class="mono">live turn: ${fmtNum(live.total_tokens)} tok</span>
+            <a class="btn btn-sm" href="/tasks/${Number(t.id)}">Inspect</a>
+            <button type="button" class="btn-danger btn-sm" onclick="cancelTask(${Number(t.id)})">Cancel</button>
+          </div>
+          ${renderPhaseStepperHtml(t.progress)}
+          <div class="activity-now" style="margin-top: 8px; background: var(--surface);">
+            <span class="activity-dot activity-dot-${escHtml(engineState)}"></span>
+            <span class="activity-text" title="${escHtml(tActivity)}">${escHtml(tActivity)}</span>
+            <span class="muted mono" data-activity-ts="${escHtml(tActivityAt || '')}" title="${escHtml(tActivityAt || '')}">${escHtml(tUpdated)}</span>
+          </div>
+        </div>`;
+    }).join('');
+
+    box.innerHTML = `<div class="active-workers-list">${cardsHtml}</div>`;
   }
 
   function renderRepos() {
@@ -941,6 +994,10 @@
               <input name="max_open_prs" type="number" min="0" value="${Number(r.max_open_prs ?? 5)}" style="width:100%" />
             </label>
             <label>
+              <div class="muted" style="font-size:11px;">Max Concurrent Tasks</div>
+              <input name="max_concurrent_tasks" type="number" min="1" value="${Number(r.max_concurrent_tasks ?? 1)}" style="width:100%" />
+            </label>
+            <label>
               <div class="muted" style="font-size:11px;">Sandbox Mode (override)</div>
               <select name="sandbox_mode" style="width:100%">
                 <option value="" ${!r.sandbox_mode ? 'selected' : ''}>global default</option>
@@ -972,6 +1029,7 @@
           </div>
         </form>` : '';
 
+      const activeRepoCount = Number(((STATE.concurrency || {}).by_repo || {})[String(rid)] || 0);
       return `
         <div class="card" id="repo-card-${rid}" style="margin:0; background:var(--surface-2);">
           <div class="row-flex" style="margin-bottom:8px;">
@@ -993,6 +1051,7 @@
           <div class="mono muted" style="margin-bottom:8px;">${escHtml(r.path)}</div>
           <div class="row-flex" style="font-size:12px; margin-bottom:8px;">
             <span>Open PRs: <strong>${Number(r.open_prs_count || 0)}/${Number(r.max_open_prs || 0)}</strong></span>
+            <span>Concurrency: <strong>${activeRepoCount}/${Number(r.max_concurrent_tasks || 1)}</strong></span>
             <span>Queue label: <code>${escHtml(r.queue_label)}</code></span>
             <span>Max rounds: <strong>${Number(r.max_rounds || 0)}</strong></span>
           </div>
@@ -1109,14 +1168,20 @@
       tbody.innerHTML = '<tr><td colspan="8" class="muted">No tasks match the current filters.</td></tr>';
       return;
     }
+    const activeIds = new Set(
+      Array.isArray(STATE.active_task_ids) && STATE.active_task_ids.length
+        ? STATE.active_task_ids.map(Number)
+        : (STATE.active_task_id ? [Number(STATE.active_task_id)] : [])
+    );
     tbody.innerHTML = tasks.map(t => {
       const tid = Number(t.id);
       const safePrUrl = safeHttpUrl(t.pr_url);
       const prLink = t.pr_number > 0
         ? (safePrUrl ? `<a href="${escHtml(safePrUrl)}" target="_blank" rel="noopener noreferrer">#${Number(t.pr_number)}</a>` : `#${Number(t.pr_number)}`)
         : '<span class="muted">-</span>';
+      const isActive = activeIds.has(tid);
       const canRetry = ['needs_human', 'failed', 'cancelled'].includes(t.status);
-      const canMarkDone = !['approved', 'done'].includes(t.status) && tid !== STATE.active_task_id;
+      const canMarkDone = !['approved', 'done'].includes(t.status) && !isActive;
       const tokTitle = `in=${fmtNum(t.input_tokens)} out=${fmtNum(t.output_tokens)} think=${fmtNum(t.thinking_tokens)} cache=${fmtNum(t.cache_read_tokens)}`;
       const roundBadge = Number(t.round || 1) > 1
         ? ` <span class="badge badge-paused" style="padding:1px 6px; font-size:10px;">r${Number(t.round)}</span>`
@@ -1142,6 +1207,7 @@
           <td>
             <div class="row-flex">
               <a class="btn btn-sm" href="/tasks/${tid}">Details</a>
+              ${isActive ? `<button class="btn-danger btn-sm" onclick="cancelTask(${tid})">Cancel</button>` : ''}
               ${canRetry ? `<button class="btn-sm" onclick="retryTask(${tid})">Retry</button>` : ''}
               ${canMarkDone ? `<button class="btn-sm" onclick="markTaskDone(${tid})">Mark Done</button>` : ''}
             </div>
@@ -1211,10 +1277,23 @@
       if (ev.type === 'state' && ev.snapshot) {
         applyState(ev.snapshot);
       } else if (ev.type === 'activity') {
-        if (ev.tokens) STATE.active_turn_tokens = ev.tokens;
+        const ts = ev.ts || new Date().toISOString();
+        if (ev.task_id != null && Array.isArray(STATE.active_tasks)) {
+          const target = STATE.active_tasks.find(item => Number(item.id) === Number(ev.task_id));
+          if (target) {
+            if (ev.tokens) target.live_tokens = ev.tokens;
+            if (ev.is_current !== false && ev.message) {
+              target.live_activity = ev.message;
+              target.live_activity_at = ts;
+            }
+          }
+        }
+        if (ev.tokens && (ev.task_id == null || Number(ev.task_id) === Number(STATE.active_task_id))) {
+          STATE.active_turn_tokens = ev.tokens;
+        }
         if (ev.is_current !== false && ev.message) {
           STATE.current_activity = ev.message;
-          STATE.current_activity_at = ev.ts || new Date().toISOString();
+          STATE.current_activity_at = ts;
         }
         renderActiveTask();
       }
