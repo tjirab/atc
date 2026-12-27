@@ -100,7 +100,6 @@ async def run_implement_phase(
             worktree_dir=str(wt_setup.worktree_dir),
             branch=wt_setup.branch,
         )
-        coord._workers.set_workdir(task_id, wt_setup.worktree_dir)
         coord._record_log(
             f"Provisioned worktree {wt_setup.worktree_dir.name} on branch {wt_setup.branch}",
             task_id=task_id,
@@ -126,6 +125,7 @@ async def run_implement_phase(
             human_guidance=human_guidance,
         )
 
+    coord._workers.set_workdir(task_id, turn_workdir)
     result = await coord._run_turn_with_retries(
         task_id=task_id,
         repo=repo,
@@ -330,6 +330,7 @@ async def run_implement_phase(
         last_reviewed_sha="",
         human_guidance="",
     )
+    coord._workers.set_workdir(task_id, wt_path)
     coord._record_log(f"Implementation ready: PR #{pr_number} ({pr_url})", task_id=task_id)
     return True
 

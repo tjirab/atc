@@ -382,10 +382,16 @@ class Scheduler:
 
         await self._coord._sleep_wakeable(sleep_secs)
         if clear_after_sleep:
-            self._quota_blocked_until.pop(key, None)
-            self._quota_notified.discard(key)
-            if not self._quota_blocked_until:
-                self._coord.quota_wait_until = None
+            async with self._quota_lock:
+                entry = self._quota_blocked_until.get(key)
+                if entry is not None and asyncio.get_running_loop().time() >= entry[0]:
+                    self._quota_blocked_until.pop(key, None)
+                    self._quota_notified.discard(key)
+                    if (
+                        not self._quota_blocked_until
+                        and self._coord.engine_state != "weekly_paused"
+                    ):
+                        self._coord.quota_wait_until = None
         return False
 
     def _blocked_repo_ids(self, repos: list[dict[str, Any]], settings: dict[str, str]) -> set[int]:

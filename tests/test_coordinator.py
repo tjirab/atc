@@ -829,7 +829,7 @@ async def test_coordinator_activity_and_poll_clock_edge_branches(tmp_path: Path)
     assert await coord._ensure_quota_ready("agy") is False
     assert coord.engine_state == "waiting_quota"
     assert coord.next_poll_at is None
-    assert coord.quota_wait_until is None
+    assert coord.quota_wait_until is not None
 
     # Restore healthy quota and test _run_loop() zero-repo idle, task execution, and loop error
     agy.quota = make_quota(five_h=0.9, weekly=0.9)
