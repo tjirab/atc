@@ -7,9 +7,14 @@ import contextlib
 import json
 import re
 from pathlib import Path
-from typing import Any
 
-from atc.providers.base import CICheckItem, CICheckResult, TaskProviderError, WorkItem
+from atc.providers.base import (
+    CICheckItem,
+    CICheckResult,
+    ReviewContext,
+    TaskProviderError,
+    WorkItem,
+)
 from atc.workflow import _tail
 
 _PR_URL_RE = re.compile(r"https?://\S+/pull/(\d+)")
@@ -40,7 +45,13 @@ def _extract_ci_log_excerpt(raw_log: str, limit: int = _MAX_CI_JOB_LOG_CHARS) ->
 
 
 class GitHubTaskProvider:
-    """TaskProvider backed by local `git` and GitHub CLI (`gh`)."""
+    """TaskProvider backed by local `git` and GitHub CLI (`gh`).
+
+    Implements :class:`TaskProvider` and all optional capability protocols:
+    :class:`DraftReviewProvider`, :class:`ReviewContextProvider`,
+    :class:`ReviewUpdateProvider`, :class:`FollowupItemProvider`, and
+    :class:`CICheckProvider`.
+    """
 
     name = "github"
     display_name = "GitHub Issues & PRs"
@@ -207,7 +218,7 @@ class GitHubTaskProvider:
         review_id: str,
         *,
         max_diff_chars: int = 50_000,
-    ) -> dict[str, Any]:
+    ) -> ReviewContext:
         """Pre-fetch PR metadata and bounded diff for automated review turns."""
         meta_raw = await self._run(
             "gh",

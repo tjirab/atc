@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from atc.prompts import build_worker_prompt
-from atc.providers import TaskProvider, TaskProviderError, WorkItem
+from atc.providers import DraftReviewProvider, TaskProvider, TaskProviderError, WorkItem
 from atc.workflow import (
     WorktreeSetup,
     derive_branch_name,
@@ -361,8 +361,7 @@ async def finalize_draft_pr(
     if check_res is not None and commit_sha:
         coord._last_check_results[task_id] = (commit_sha, check_res)
 
-    create_draft = getattr(provider, "create_draft_review", None)
-    if not callable(create_draft):
+    if not isinstance(provider, DraftReviewProvider):
         await coord._escalate_needs_human(
             task,
             repo,
@@ -402,7 +401,7 @@ async def finalize_draft_pr(
         check_result=check_res,
     )
     try:
-        pr_number, pr_url = await create_draft(
+        pr_number, pr_url = await provider.create_draft_review(
             repo_path,
             branch=branch,
             base_branch=default_branch,

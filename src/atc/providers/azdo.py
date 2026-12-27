@@ -15,7 +15,13 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from atc.agents.base import subprocess_session_kwargs, terminate_process_group
-from atc.providers.base import CICheckItem, CICheckResult, TaskProviderError, WorkItem
+from atc.providers.base import (
+    CICheckItem,
+    CICheckResult,
+    ReviewContext,
+    TaskProviderError,
+    WorkItem,
+)
 from atc.workflow import _tail
 
 _MAX_PR_DESC_CHARS = 4000
@@ -273,7 +279,13 @@ def _extract_ci_log_excerpt(raw_log: str, limit: int = _MAX_CI_JOB_LOG_CHARS) ->
 
 
 class AzureDevOpsTaskProvider:
-    """TaskProvider backed by local `git` and Azure CLI (`az` with `azure-devops` extension)."""
+    """TaskProvider backed by local `git` and Azure CLI (`az` with `azure-devops` extension).
+
+    Implements :class:`TaskProvider` and all optional capability protocols:
+    :class:`DraftReviewProvider`, :class:`ReviewContextProvider`,
+    :class:`ReviewUpdateProvider`, :class:`FollowupItemProvider`, and
+    :class:`CICheckProvider`.
+    """
 
     name = "azdo"
     display_name = "Azure DevOps (Boards & Repos)"
@@ -667,7 +679,7 @@ class AzureDevOpsTaskProvider:
         review_id: str,
         *,
         max_diff_chars: int = 50_000,
-    ) -> dict[str, Any]:
+    ) -> ReviewContext:
         """Pre-fetch Azure Repos PR metadata and bounded local git diff for review turns."""
         rid = _validate_numeric_id(review_id, kind="pull request")
         ctx = await self._resolve_context(workspace)

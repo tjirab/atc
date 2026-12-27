@@ -162,9 +162,15 @@ Defined by `AgentProvider` in `src/atc/agents/base.py`:
 
 ### Task Providers (`atc.task_providers`)
 Defined by `TaskProvider` in `src/atc/providers/base.py`:
-- `validate_workspace`, `count_open_reviews`, `list_queued_items`, `get_item`, `transition_item`, `mark_review_ready`, `post_comment`, `init_tags`
+- Core protocol: `validate_workspace`, `count_open_reviews`, `list_queued_items`, `get_item`, `transition_item`, `mark_review_ready`, `post_comment`, `init_tags`
+- Optional `@runtime_checkable` capability protocols (plus `ReviewContext` `TypedDict`):
+  - `DraftReviewProvider` (`create_draft_review`)
+  - `ReviewContextProvider` (`get_review_context -> ReviewContext`)
+  - `ReviewUpdateProvider` (`update_review`)
+  - `FollowupItemProvider` (`create_followup_item`)
+  - `CICheckProvider` (`get_review_checks -> CICheckResult`)
 
-*Protocol drift note*: `Coordinator` also invokes extended methods implemented on `GitHubTaskProvider` and `LocalTaskProvider` via duck typing (`create_draft_review`, `get_review_context`, `create_followup_item`, `update_review`, `get_review_checks`). Formalizing these optional/core methods on `TaskProvider` (with capability flags or defaults) is part of the planned refactor.
+`GitHubTaskProvider` and `AzureDevOpsTaskProvider` implement all five capability protocols; `LocalTaskProvider` implements the first four and intentionally omits `CICheckProvider`. Runtime callers in `src/atc/phases/` and `src/atc/ci_gate.py` narrow capabilities with `isinstance(provider, <CapabilityProtocol>)`.
 
 ---
 
@@ -172,6 +178,6 @@ Defined by `TaskProvider` in `src/atc/providers/base.py`:
 
 1. **Decompose `src/atc/coordinator.py`** *(completed)*: Extracted into `events.py` (`EventBus`), `scheduler.py` (`Scheduler`), `phases/` (`implement.py`, `review.py`, `fix.py`, `turn_runner.py`), `ci_gate.py` (`CIGate`), and `followup.py` (`FollowupRunner`), keeping `Coordinator` as a thin facade.
 2. **Extract analytics from `src/atc/db.py`** *(completed)*: Kept `db.py` focused on schema, migrations, CRUD, and thin delegators; moved waterfall construction, token I/O diagnostics, duplicate-tool aggregation, analytics queries, exports, KPI stats, and Markdown report formatting into `src/atc/analytics.py`.
-3. **Formalize `TaskProvider` protocol**: Eliminate duck-typed checks for extended PR/CI/follow-up methods so new providers (`azdo`, `jira`) implement an explicit contract.
+3. **Formalize `TaskProvider` protocol** *(completed)*: Extracted granular `@runtime_checkable` capability protocols (`DraftReviewProvider`, `ReviewContextProvider`, `ReviewUpdateProvider`, `FollowupItemProvider`, `CICheckProvider`) and `ReviewContext` in `src/atc/providers/base.py`, and replaced duck-typed `getattr`/`callable` checks across `phases/` and `ci_gate.py` with `isinstance(...)`.
 4. **Worktree lifecycle cleanup** *(completed)*: Added safe worktree removal helpers in `workflow.py`, `WorktreeCleaner` in `worktree_cleanup.py`, automatic post-done/post-poll pruning (configurable via `auto_cleanup_worktrees` and `worktree_stale_days`), REST endpoints, dashboard actions, and `atc cleanup-worktrees`.
 5. **Parallel multi-task execution**: Replace the single `active_task_id` constraint with per-repo/per-worktree concurrency control and quota reservation.
