@@ -6,7 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from atc.agents import AgentRegistry, AgentTurnRequest, AgentTurnResult, EventCallback, QuotaReport
+from atc.agents import (
+    AgentRegistry,
+    AgentTurnRequest,
+    AgentTurnResult,
+    EventCallback,
+    QuotaBucket,
+    QuotaGroup,
+    QuotaReport,
+)
 from atc.coordinator import Coordinator
 from atc.db import Database
 from atc.providers import TaskProviderError, TaskProviderRegistry, WorkItem
@@ -229,3 +237,133 @@ async def test_select_next_task_edge_branches(
     db.create_task(r3["id"], 11, status="reviewing", phase="review")
     assert await coord._select_next_task() is None
     monkeypatch.setattr(db, "find_resumable_task", orig_find_resumable)
+
+
+async def test_polling_emits_lightweight_activity_without_snapshot_broadcasts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    db, coord = _make_coord(tmp_path, _StubProvider(queued=[]))
+    db.set_setting("runner_enabled", "true")
+    for name in ("r1", "r2", "r3"):
+        d = tmp_path / name
+        d.mkdir()
+        db.add_repo(name, str(d), task_provider="github")
+
+    snapshot_calls = 0
+    orig_snapshot = coord.snapshot
+
+    def counting_snapshot(*, include_events: bool = True) -> dict[str, object]:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot(include_events=include_events)
+
+    monkeypatch.setattr(coord, "snapshot", counting_snapshot)
+
+    sub = coord.bus.subscribe()
+    try:
+        picked = await coord._select_next_task()
+        assert picked is None
+        assert snapshot_calls == 0
+        assert coord.bus.history() == []
+
+        seen: list[dict[str, object]] = []
+        while not sub.empty():
+            seen.append(sub.get_nowait())
+        assert [e["type"] for e in seen] == ["activity", "activity", "activity"]
+        assert [e["message"] for e in seen] == [
+            "Polling r1...",
+            "Polling r2...",
+            "Polling r3...",
+        ]
+        assert all(e["is_current"] is True and e["task_id"] is None for e in seen)
+
+        sched = Scheduler(coord)
+        coord._scheduler = sched
+        sched.last_quota_refresh = asyncio.get_running_loop().time()
+        coord.quota_report = QuotaReport(
+            selected_group="Gemini Models",
+            fetched_at="2026-12-28T19:00:00Z",
+            groups=[
+                QuotaGroup(
+                    name="Gemini Models",
+                    description="Gemini",
+                    buckets=[
+                        QuotaBucket("w", "Weekly", "weekly", 0.9, "2026-12-30T16:00:00Z"),
+                        QuotaBucket("5h", "5h", "5h", 0.9, "2026-12-28T22:00:00Z"),
+                    ],
+                )
+            ],
+        )
+
+        async def fake_ensure_quota_ready(
+            agent_name: str | None = None, quota_group: str | None = None
+        ) -> bool:
+            return True
+
+        async def fake_sleep(seconds: float) -> None:
+            coord._stop_requested = True
+
+        monkeypatch.setattr(coord, "_ensure_quota_ready", fake_ensure_quota_ready)
+        monkeypatch.setattr(coord, "_sleep_wakeable", fake_sleep)
+
+        await sched.run_loop()
+        assert snapshot_calls == 1
+
+        loop_events: list[dict[str, object]] = []
+        while not sub.empty():
+            loop_events.append(sub.get_nowait())
+        activity_msgs = [e["message"] for e in loop_events if e["type"] == "activity"]
+        assert "Checking repositories for queued work..." in activity_msgs
+        for name in ("r1", "r2", "r3"):
+            assert f"Polling {name}..." in activity_msgs
+        state_events = [e for e in loop_events if e["type"] == "state"]
+        assert len(state_events) == 1
+        snap = state_events[0]["snapshot"]
+        assert isinstance(snap, dict)
+        assert "events" not in snap
+    finally:
+        coord.bus.unsubscribe(sub)
+
+
+async def test_refresh_now_emits_activity_before_single_final_broadcast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, coord = _make_coord(tmp_path, _StubProvider(queued=[]))
+    for name in ("r1", "r2"):
+        d = tmp_path / name
+        d.mkdir()
+        db.add_repo(name, str(d), task_provider="github")
+
+    snapshot_calls = 0
+    orig_snapshot = coord.snapshot
+
+    def counting_snapshot(*, include_events: bool = True) -> dict[str, object]:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot(include_events=include_events)
+
+    monkeypatch.setattr(coord, "snapshot", counting_snapshot)
+
+    sub = coord.bus.subscribe()
+    try:
+        result = await coord.refresh_now()
+        # One snapshot for the single SSE broadcast, one for the returned dict.
+        assert snapshot_calls == 2
+        assert "events" in result
+
+        seen: list[dict[str, object]] = []
+        while not sub.empty():
+            seen.append(sub.get_nowait())
+        assert seen[0]["type"] == "activity"
+        assert seen[0]["message"] == "Refreshing quota and repositories..."
+        assert seen[0]["is_current"] is True
+
+        state_events = [e for e in seen if e["type"] == "state"]
+        assert len(state_events) == 1
+        snap = state_events[0]["snapshot"]
+        assert isinstance(snap, dict)
+        assert "events" not in snap
+    finally:
+        coord.bus.unsubscribe(sub)

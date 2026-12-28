@@ -26,7 +26,11 @@ def test_utc_iso_format() -> None:
 
 def test_event_bus_subscribe_publish_history_unsubscribe() -> None:
     bus = EventBus(max_history=2)
+    assert bus.has_subscribers() is False
     q = bus.subscribe()
+    assert bus.has_subscribers() is True
+    q2 = bus.subscribe()
+    assert bus.has_subscribers() is True
 
     bus.publish("activity", {"message": "first"}, record=True)
     bus.publish("state", {"ok": True}, record=False)
@@ -41,8 +45,12 @@ def test_event_bus_subscribe_publish_history_unsubscribe() -> None:
     assert first_ev["message"] == "first"
 
     bus.unsubscribe(q)
+    assert bus.has_subscribers() is True
     bus.publish("activity", {"message": "after-unsub"}, record=False)
     assert q.qsize() == 3
+
+    bus.unsubscribe(q2)
+    assert bus.has_subscribers() is False
 
 
 def test_event_bus_evicts_oldest_when_subscriber_queue_full() -> None:

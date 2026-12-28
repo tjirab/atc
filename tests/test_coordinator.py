@@ -4716,6 +4716,44 @@ async def test_coordinator_resolves_and_enforces_sandbox(tmp_path: Path) -> None
     assert agent.requests[-1].sandbox.mode == "seatbelt"
 
 
+async def test_broadcast_state_skips_without_subscribers_and_omits_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "atc.db")
+    agy = FakeAgentProvider("agy", make_quota(), [])
+    agent_reg, tp_reg = make_registries([agy], FakeTaskProvider())
+    coord = Coordinator(db, agents=agent_reg, task_providers=tp_reg)
+
+    snapshot_calls = 0
+    orig_snapshot = coord.snapshot
+
+    def counting_snapshot(*, include_events: bool = True) -> dict[str, object]:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot(include_events=include_events)
+
+    monkeypatch.setattr(coord, "snapshot", counting_snapshot)
+
+    coord._broadcast_state()
+    assert snapshot_calls == 0
+
+    coord._record_log("recorded-msg", update_activity=False)
+    sub = coord.bus.subscribe()
+    try:
+        coord._broadcast_state()
+        assert snapshot_calls == 1
+        ev = sub.get_nowait()
+        assert ev["type"] == "state"
+        assert "events" not in ev["snapshot"]
+    finally:
+        coord.bus.unsubscribe(sub)
+
+    full_snap = coord.snapshot()
+    assert any(e["message"] == "recorded-msg" for e in full_snap["events"])
+    slim_snap = coord.snapshot(include_events=False)
+    assert "events" not in slim_snap
+
+
 
 
 

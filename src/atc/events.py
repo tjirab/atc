@@ -103,6 +103,9 @@ class EventBus:
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(queue)
 
+    def has_subscribers(self) -> bool:
+        return bool(self._subscribers)
+
     def history(self) -> list[dict[str, Any]]:
         return list(self._history)
 
