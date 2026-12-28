@@ -2752,6 +2752,10 @@ def get_kpi_stats(db: Any) -> dict[str, Any]:
                 SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
                 SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_count,
                 SUM(CASE WHEN status = 'needs_human' THEN 1 ELSE 0 END) AS needs_human_count,
+                SUM(
+                    CASE WHEN status IN ('awaiting_input', 'awaiting_approval')
+                    THEN 1 ELSE 0 END
+                ) AS awaiting_human_count,
                 SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
                 SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
                 SUM(
@@ -2824,6 +2828,7 @@ def get_kpi_stats(db: Any) -> dict[str, Any]:
         "approved_count": int(task_counts["approved_count"] or 0),
         "done_count": int(task_counts["done_count"] or 0),
         "needs_human_count": int(task_counts["needs_human_count"] or 0),
+        "awaiting_human_count": int(task_counts["awaiting_human_count"] or 0),
         "failed_count": int(task_counts["failed_count"] or 0),
         "cancelled_count": int(task_counts["cancelled_count"] or 0),
         "active_count": int(task_counts["active_count"] or 0),

@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from atc.config import ASSETS_DIR, RUNNER_LABEL_SPECS
 from atc.coordinator import Coordinator, CoordinatorConflictError
 from atc.db import Database
+from atc.human_input import validate_artifact_mode
 from atc.providers import TaskProviderError
 from atc.sandbox import (
     parse_env_allowlist,
@@ -110,6 +111,7 @@ class AddRepoRequest(BaseModel):
     worker_effort: str = ""
     review_effort: str = ""
     quota_group: str = ""
+    artifact_mode: str = ""
     sandbox_mode: str = ""
     sandbox_network: str = ""
     sandbox_image: str = ""
@@ -134,6 +136,7 @@ class UpdateRepoRequest(BaseModel):
     worker_effort: str | None = None
     review_effort: str | None = None
     quota_group: str | None = None
+    artifact_mode: str | None = None
     sandbox_mode: str | None = None
     sandbox_network: str | None = None
     sandbox_image: str | None = None
@@ -149,6 +152,7 @@ class UpdateRepoRequest(BaseModel):
 class TriggerIssueRequest(BaseModel):
     issue_number: int
     provider: str | None = None
+    artifact_mode: str = ""
 
 
 class RetryTaskRequest(BaseModel):
@@ -162,6 +166,16 @@ class MarkDoneRequest(BaseModel):
 class FollowUpRequest(BaseModel):
     message: str
     reverify: bool = False
+
+
+class TaskInputRequest(BaseModel):
+    answers: dict[str, Any] = {}
+    note: str = ""
+
+
+class PlanReviewRequest(BaseModel):
+    decision: str
+    feedback: str = ""
 
 
 class CheckCIRequest(BaseModel):
@@ -476,6 +490,10 @@ def create_app(
         try:
             if "sandbox_mode" in cleaned:
                 cleaned["sandbox_mode"] = validate_sandbox_mode(cleaned["sandbox_mode"])
+            if "default_artifact_mode" in cleaned:
+                cleaned["default_artifact_mode"] = validate_artifact_mode(
+                    cleaned["default_artifact_mode"]
+                )
             if "sandbox_network" in cleaned:
                 cleaned["sandbox_network"] = validate_sandbox_network(cleaned["sandbox_network"])
             if "sandbox_image" in cleaned:
@@ -517,6 +535,7 @@ def create_app(
             if body.review_agent_provider:
                 coord.agents.get(body.review_agent_provider)
             sandbox_mode = validate_sandbox_mode(body.sandbox_mode, allow_empty=True)
+            artifact_mode = validate_artifact_mode(body.artifact_mode, allow_empty=True)
             sandbox_network = validate_sandbox_network(body.sandbox_network, allow_empty=True)
             sandbox_image = validate_sandbox_image(body.sandbox_image, allow_empty=True)
             root = await providers[0].validate_workspace(body.path)
@@ -538,6 +557,7 @@ def create_app(
                 worker_effort=body.worker_effort,
                 review_effort=body.review_effort,
                 quota_group=body.quota_group,
+                artifact_mode=artifact_mode,
                 sandbox_mode=sandbox_mode,
                 sandbox_network=sandbox_network,
                 sandbox_image=sandbox_image,
@@ -579,6 +599,11 @@ def create_app(
                 if body.sandbox_mode is not None
                 else None
             )
+            artifact_mode = (
+                validate_artifact_mode(body.artifact_mode, allow_empty=True)
+                if body.artifact_mode is not None
+                else None
+            )
             sandbox_network = (
                 validate_sandbox_network(body.sandbox_network, allow_empty=True)
                 if body.sandbox_network is not None
@@ -605,6 +630,7 @@ def create_app(
             worker_effort=body.worker_effort,
             review_effort=body.review_effort,
             quota_group=body.quota_group,
+            artifact_mode=artifact_mode,
             sandbox_mode=sandbox_mode,
             sandbox_network=sandbox_network,
             sandbox_image=sandbox_image,
@@ -658,6 +684,7 @@ def create_app(
                 repo_id,
                 body.issue_number,
                 provider_name=body.provider,
+                artifact_mode=body.artifact_mode,
             )
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -712,6 +739,38 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(result)
+
+    @app.post("/api/tasks/{task_id}/input")
+    async def submit_task_input(task_id: int, body: TaskInputRequest) -> JSONResponse:
+        try:
+            task = await coord.submit_task_input(
+                task_id,
+                answers=body.answers,
+                note=body.note,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CoordinatorConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"task": task, "snapshot": coord.snapshot()})
+
+    @app.post("/api/tasks/{task_id}/plan-review")
+    async def review_task_plan(task_id: int, body: PlanReviewRequest) -> JSONResponse:
+        try:
+            task = await coord.review_task_plan(
+                task_id,
+                decision=body.decision,
+                feedback=body.feedback,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CoordinatorConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"task": task, "snapshot": coord.snapshot()})
 
     @app.post("/api/tasks/{task_id}/check-ci")
     async def check_task_ci(task_id: int, body: CheckCIRequest | None = None) -> JSONResponse:

@@ -50,6 +50,7 @@ flowchart TD
 | `src/atc/workers.py` | `WorkerPool`: concurrent worker slots, global/per-repo limits, per-task cancellation, token tracking, per-repo git locks | ~290 LOC |
 | `src/atc/ci_gate.py` | `CIGate`: remote CI polling, on-demand check/self-heal, CI and merge-conflict formatting helpers | ~325 LOC |
 | `src/atc/followup.py` | `FollowupRunner`: streaming in-task follow-up chat and re-verification queuing | ~350 LOC |
+| `src/atc/human_input.py` | `HumanInputHandler`: output artifact resolution (`auto`/`pr`/`plan`), structured user-input pausing/submission, and plan review/approval workflow | ~390 LOC |
 | `src/atc/phases/` | Phase runners: `implement.py` (draft PR finalization), `review.py`, `fix.py` (cache-aware resume, merge prep), `turn_runner.py` (retries, step handler, escalation) | ~1,720 LOC |
 | `src/atc/workflow.py` | Deterministic worktree provisioning, safe removal, dep sync, merge prep, repo checks, commit/push, PR body formatting | ~1,350 LOC |
 | `src/atc/worktree_cleanup.py` | `WorktreeCleaner`: automated/manual pruning of done, merged/closed PR, and stale task worktrees | ~370 LOC |
@@ -92,6 +93,12 @@ stateDiagram-v2
     queued --> waiting_quota: quota below threshold
     implementing --> waiting_quota: quota exhausted mid-turn
     waiting_quota --> implementing: quota reset
+    implementing --> awaiting_input: ambiguous task (needs_input)
+    implementing --> awaiting_approval: plan artifact ready (plan_ready)
+    awaiting_input --> queued: user submits answers
+    awaiting_approval --> queued: user approves PR or requests revisions
+    awaiting_approval --> done: user approves plan as final
+    fixing --> awaiting_input: fix requires user decision
     implementing --> reviewing: draft PR opened / updated
     implementing --> needs_human: blocked / unrecoverable failure
     implementing --> failed: unexpected error

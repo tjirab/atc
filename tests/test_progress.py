@@ -239,6 +239,45 @@ def test_build_task_progress_statuses_and_persisted_stage() -> None:
     assert manual_done["detail"] == "Done · Marked manually"
     assert all(s["state"] == "completed" for s in manual_done["steps"])
 
+    plan_done = build_task_progress(
+        {
+            "status": "done",
+            "phase": "done",
+            "stage": "done",
+            "artifact_type": "plan",
+            "plan_status": "approved",
+            "round": 1,
+            "max_rounds": 3,
+        }
+    )
+    assert plan_done["state"] == "completed"
+    assert plan_done["detail"] == "Done · Plan approved"
+
+    awaiting_input = build_task_progress(
+        {
+            "status": "awaiting_input",
+            "phase": "implement",
+            "stage": "triage",
+            "round": 1,
+            "max_rounds": 3,
+        }
+    )
+    assert awaiting_input["state"] == "paused"
+    assert awaiting_input["detail"] == "Awaiting input · Triaging"
+
+    awaiting_plan = build_task_progress(
+        {
+            "status": "awaiting_approval",
+            "phase": "implement",
+            "stage": "triage",
+            "round": 1,
+            "max_rounds": 3,
+        }
+    )
+    assert awaiting_plan["current_stage"] == "plan"
+    assert awaiting_plan["state"] == "paused"
+    assert awaiting_plan["detail"] == "Awaiting plan approval · Planning"
+
     halted = build_task_progress(
         {
             "status": "needs_human",

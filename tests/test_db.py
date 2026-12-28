@@ -544,3 +544,46 @@ def test_repo_max_concurrent_tasks_migration_and_find_exclusions(tmp_path: Path)
         == t_q_2["id"]
     )
     assert db.find_queued_task(exclude_task_ids=[t_q_1["id"], t_q_2["id"]]) is None
+
+
+def test_artifact_columns_pending_questions_and_awaiting_status_guard(tmp_path: Path) -> None:
+    db = Database(tmp_path / "artifacts.db")
+    repo = db.add_repo("alpha", str(tmp_path), artifact_mode="plan")
+    assert repo["artifact_mode"] == "plan"
+    updated_repo = db.update_repo(repo["id"], artifact_mode="auto")
+    assert updated_repo is not None and updated_repo["artifact_mode"] == "auto"
+
+    task = db.create_task(repo["id"], 99, artifact_mode="plan", artifact_type="plan")
+    assert task["artifact_mode"] == "plan"
+    assert task["artifact_type"] == "plan"
+    assert task["pending_questions"] == []
+
+    # Valid JSON list via pending_questions kwarg
+    qs = [{"id": "q1", "question": "Proceed?"}]
+    updated = db.update_task(
+        task["id"],
+        status="awaiting_input",
+        pending_questions=qs,
+        plan_markdown="## Plan",
+        plan_status="pending_approval",
+    )
+    assert updated is not None
+    assert updated["pending_questions"] == qs
+    assert db.has_active_task_for_issue(repo["id"], 99) is True
+
+    # awaiting_approval also prevents duplicate pickup
+    db.update_task(task["id"], status="awaiting_approval")
+    assert db.has_active_task_for_issue(repo["id"], 99) is True
+
+    # Malformed pending_questions_json decodes safely to []
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE tasks SET pending_questions_json = ? WHERE id = ?",
+            ("{bad-json", task["id"]),
+        )
+    decoded = db.get_task(task["id"])
+    assert decoded is not None and decoded["pending_questions"] == []
+
+    # KPI count tracks awaiting_human_count
+    db.update_task(task["id"], status="awaiting_input")
+    assert db.get_kpi_stats()["awaiting_human_count"] == 1

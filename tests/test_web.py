@@ -974,5 +974,134 @@ def test_parallel_concurrency_settings_repo_and_cancel_endpoints(tmp_path: Path)
         assert "/api/tasks/${TASK_ID}/cancel" in detail
 
 
+def test_web_artifact_mode_user_input_and_plan_review_routes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("atc.human_input.send_desktop_notification", lambda *_a, **_kw: None)
+    repo_dir = tmp_path / "beta"
+    repo_dir.mkdir()
+    db = Database(tmp_path / "atc.db")
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        # Settings validation for default_artifact_mode
+        assert (
+            client.post("/api/settings", json={"default_artifact_mode": "bad"}).status_code == 400
+        )
+        r_set = client.post("/api/settings", json={"default_artifact_mode": "plan"})
+        assert r_set.status_code == 200
+        assert r_set.json()["settings"]["default_artifact_mode"] == "plan"
+
+        # Repo & trigger artifact_mode
+        assert (
+            client.post("/api/repos", json={"path": str(repo_dir), "artifact_mode": "nope"})
+            .status_code
+            == 400
+        )
+        r_repo = client.post("/api/repos", json={"path": str(repo_dir), "artifact_mode": "plan"})
+        assert r_repo.status_code == 201
+        repo_id = r_repo.json()["repo"]["id"]
+        assert r_repo.json()["repo"]["artifact_mode"] == "plan"
+
+        r_patch = client.patch(f"/api/repos/{repo_id}", json={"artifact_mode": "auto"})
+        assert r_patch.status_code == 200
+        assert r_patch.json()["repo"]["artifact_mode"] == "auto"
+
+        r_trig = client.post(
+            f"/api/repos/{repo_id}/trigger", json={"issue_number": 31, "artifact_mode": "plan"}
+        )
+        assert r_trig.status_code == 201
+        task_id = r_trig.json()["task"]["id"]
+        assert r_trig.json()["task"]["artifact_mode"] == "plan"
+
+        # /api/tasks/{id}/input error mapping (404, 400, 409) and happy path
+        assert client.post("/api/tasks/99999/input", json={"note": "x"}).status_code == 404
+        assert client.post(f"/api/tasks/{task_id}/input", json={"note": "x"}).status_code == 400
+
+        db.update_task(
+            task_id,
+            status="awaiting_input",
+            last_summary="Need choice",
+            pending_questions=[
+                {
+                    "id": "mode",
+                    "question": "Which mode?",
+                    "context": "Impacts API",
+                    "options": [{"label": "Fast", "description": "Quick"}],
+                    "recommended": "Fast",
+                    "allow_multiple": False,
+                }
+            ],
+        )
+        detail_input = client.get(f"/tasks/{task_id}").text
+        assert 'id="user-input-card"' in detail_input
+        assert "Which mode?" in detail_input
+        assert "Recommended" in detail_input
+
+        home = client.get("/").text
+        assert 'id="human-attention-card"' in home
+        assert 'name="default_artifact_mode"' in home
+
+        monkeypatch.setattr(coord, "is_task_active", lambda _tid: True)
+        assert client.post(f"/api/tasks/{task_id}/input", json={"note": "x"}).status_code == 409
+        monkeypatch.setattr(coord, "is_task_active", lambda _tid: False)
+
+        r_in = client.post(
+            f"/api/tasks/{task_id}/input",
+            json={"answers": {"mode": {"selected": "Fast", "custom": ""}}, "note": "Go"},
+        )
+        assert r_in.status_code == 200
+        assert r_in.json()["task"]["status"] == "queued"
+
+        # /api/tasks/{id}/plan-review error mapping (404, 400, 409) and happy path
+        assert (
+            client.post("/api/tasks/99999/plan-review", json={"decision": "approve"}).status_code
+            == 404
+        )
+        assert (
+            client.post(f"/api/tasks/{task_id}/plan-review", json={"decision": "approve"})
+            .status_code
+            == 400
+        )
+
+        db.update_task(
+            task_id,
+            status="awaiting_approval",
+            artifact_type="plan",
+            plan_markdown="## Execution Plan\n- Step A",
+            plan_status="pending_approval",
+            last_summary="Plan ready",
+        )
+        detail_plan = client.get(f"/tasks/{task_id}").text
+        assert 'id="plan-review-card"' in detail_plan
+        assert "Review &amp; Approve Implementation Plan" in detail_plan
+
+        monkeypatch.setattr(coord, "is_task_active", lambda _tid: True)
+        assert (
+            client.post(
+                f"/api/tasks/{task_id}/plan-review", json={"decision": "approve"}
+            ).status_code
+            == 409
+        )
+        monkeypatch.setattr(coord, "is_task_active", lambda _tid: False)
+
+        r_plan = client.post(
+            f"/api/tasks/{task_id}/plan-review",
+            json={"decision": "approve_done", "feedback": "Approved"},
+        )
+        assert r_plan.status_code == 200
+        assert r_plan.json()["task"]["status"] == "done"
+        assert r_plan.json()["task"]["plan_status"] == "approved"
+
+        # Completed plan artifact renders as collapsible details
+        detail_after = client.get(f"/tasks/{task_id}").text
+        assert "Plan Artifact" in detail_after
+
+
 
 

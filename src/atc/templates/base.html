@@ -178,7 +178,7 @@
     .badge-approved, .badge-done, .badge-idle, .badge-success {
       background: var(--sage-bg); color: var(--sage); border-color: var(--sage-border);
     }
-    .badge-waiting_quota, .badge-draining, .badge-queued, .badge-paused {
+    .badge-waiting_quota, .badge-draining, .badge-queued, .badge-paused, .badge-awaiting_input, .badge-awaiting_approval {
       background: var(--apricot-bg); color: var(--apricot); border-color: var(--apricot-border);
     }
     .badge-needs_human, .badge-failed, .badge-weekly_paused, .badge-error, .badge-cancelled {
@@ -335,6 +335,36 @@
     .escalation-card-warn {
       border-color: var(--apricot-border);
       background: linear-gradient(180deg, var(--apricot-bg) 0%, var(--surface) 140px);
+    }
+    .human-input-card, .plan-review-card {
+      border-color: var(--apricot-border);
+      background: linear-gradient(180deg, var(--apricot-bg) 0%, var(--surface) 120px);
+    }
+    .question-item {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; margin-bottom: 10px;
+    }
+    .question-options {
+      display: flex; flex-direction: column; gap: 6px; margin: 8px 0;
+    }
+    .question-option {
+      display: flex; align-items: flex-start; gap: 8px; padding: 7px 10px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+      cursor: pointer; font-size: 13px;
+    }
+    .question-option:hover { border-color: var(--apricot); }
+    .question-option input { margin-top: 2px; }
+    .plan-content-pre {
+      white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px;
+      line-height: 1.55; background: var(--log-bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 14px; margin: 10px 0 12px 0; max-height: 520px; overflow: auto;
+      color: var(--text);
+    }
+    .attention-banner-list { display: flex; flex-direction: column; gap: 8px; }
+    .attention-banner-item {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      padding: 10px 12px; border-radius: 8px;
+      background: var(--surface-2); border: 1px solid var(--apricot-border);
     }
     .escalation-header {
       display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px;

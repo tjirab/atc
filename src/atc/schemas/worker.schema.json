@@ -3,8 +3,65 @@
   "properties": {
     "status": {
       "type": "string",
-      "enum": ["done", "blocked"],
-      "description": "Whether implementation, verification, and push/PR creation succeeded or is blocked."
+      "enum": ["done", "blocked", "needs_input", "plan_ready"],
+      "description": "Whether implementation succeeded ('done'), is blocked ('blocked'), requires user decisions in the GUI ('needs_input'), or produced a reviewable plan ('plan_ready')."
+    },
+    "artifact_type": {
+      "type": "string",
+      "enum": ["pr", "plan"],
+      "description": "Output artifact decided for the task: 'pr' for implementation + pull request, or 'plan' for a reviewable implementation plan."
+    },
+    "plan_markdown": {
+      "type": "string",
+      "description": "Complete Markdown implementation/architecture plan when status is 'plan_ready' (and artifact_type is 'plan')."
+    },
+    "questions": {
+      "type": "array",
+      "description": "Structured clarifying questions to present to the user in the dashboard GUI when status is 'needs_input'.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Short unique identifier for the question (e.g. 'auth_mode')."
+          },
+          "question": {
+            "type": "string",
+            "description": "Concise question for the user."
+          },
+          "context": {
+            "type": "string",
+            "description": "Optional brief context or trade-off explaining why the decision matters."
+          },
+          "options": {
+            "type": "array",
+            "description": "Optional multiple-choice options for the user to pick from.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "description": "Short option label."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "Optional explanation of this option."
+                }
+              },
+              "required": ["label"]
+            }
+          },
+          "recommended": {
+            "type": "string",
+            "description": "Optional label of the recommended option."
+          },
+          "allow_multiple": {
+            "type": "boolean",
+            "description": "Whether the user may select multiple options."
+          }
+        },
+        "required": ["question"]
+      }
     },
     "pr_number": {
       "type": "integer",

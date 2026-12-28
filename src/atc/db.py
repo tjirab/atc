@@ -43,6 +43,7 @@ from atc.progress import build_task_progress
 
 RESUMABLE_STATUSES = ("implementing", "reviewing", "fixing", "waiting_quota")
 ACTIVE_TASK_STATUSES = ("queued", "implementing", "reviewing", "fixing", "waiting_quota")
+AWAITING_HUMAN_STATUSES = ("awaiting_input", "awaiting_approval")
 
 
 def utc_now_iso() -> str:
@@ -98,6 +99,7 @@ class Database:
                     worker_effort TEXT NOT NULL DEFAULT '',
                     review_effort TEXT NOT NULL DEFAULT '',
                     quota_group TEXT NOT NULL DEFAULT '',
+                    artifact_mode TEXT NOT NULL DEFAULT '',
                     sandbox_mode TEXT NOT NULL DEFAULT '',
                     sandbox_network TEXT NOT NULL DEFAULT '',
                     sandbox_image TEXT NOT NULL DEFAULT '',
@@ -139,6 +141,11 @@ class Database:
                     last_reviewed_sha TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     human_guidance TEXT NOT NULL DEFAULT '',
+                    artifact_mode TEXT NOT NULL DEFAULT '',
+                    artifact_type TEXT NOT NULL DEFAULT '',
+                    plan_markdown TEXT NOT NULL DEFAULT '',
+                    plan_status TEXT NOT NULL DEFAULT '',
+                    pending_questions_json TEXT NOT NULL DEFAULT '[]',
                     started_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     finished_at TEXT
@@ -229,6 +236,7 @@ class Database:
                 ("worker_effort", "TEXT NOT NULL DEFAULT ''"),
                 ("review_effort", "TEXT NOT NULL DEFAULT ''"),
                 ("quota_group", "TEXT NOT NULL DEFAULT ''"),
+                ("artifact_mode", "TEXT NOT NULL DEFAULT ''"),
                 ("sandbox_mode", "TEXT NOT NULL DEFAULT ''"),
                 ("sandbox_network", "TEXT NOT NULL DEFAULT ''"),
                 ("sandbox_image", "TEXT NOT NULL DEFAULT ''"),
@@ -241,6 +249,11 @@ class Database:
                 ("last_review_summary", "TEXT NOT NULL DEFAULT ''"),
                 ("last_review_blocking_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("last_reviewed_sha", "TEXT NOT NULL DEFAULT ''"),
+                ("artifact_mode", "TEXT NOT NULL DEFAULT ''"),
+                ("artifact_type", "TEXT NOT NULL DEFAULT ''"),
+                ("plan_markdown", "TEXT NOT NULL DEFAULT ''"),
+                ("plan_status", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_questions_json", "TEXT NOT NULL DEFAULT '[]'"),
             ],
             "turns": [
                 ("agent_provider", "TEXT NOT NULL DEFAULT 'agy'"),
@@ -350,6 +363,7 @@ class Database:
         worker_effort: str = "",
         review_effort: str = "",
         quota_group: str = "",
+        artifact_mode: str = "",
         sandbox_mode: str = "",
         sandbox_network: str = "",
         sandbox_image: str = "",
@@ -373,10 +387,10 @@ class Database:
                     name, path, enabled, task_provider, task_providers_json,
                     agent_provider, review_agent_provider,
                     worker_model, review_model, worker_effort, review_effort, quota_group,
-                    sandbox_mode, sandbox_network, sandbox_image,
+                    artifact_mode, sandbox_mode, sandbox_network, sandbox_image,
                     queue_label, in_progress_label, pr_open_label, needs_human_label,
                     max_rounds, max_open_prs, max_concurrent_tasks, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -391,6 +405,7 @@ class Database:
                     worker_effort,
                     review_effort,
                     quota_group,
+                    artifact_mode,
                     sandbox_mode,
                     sandbox_network,
                     sandbox_image,
@@ -423,6 +438,7 @@ class Database:
             "worker_effort",
             "review_effort",
             "quota_group",
+            "artifact_mode",
             "sandbox_mode",
             "sandbox_network",
             "sandbox_image",
@@ -494,6 +510,8 @@ class Database:
         stage: str = "",
         round_num: int = 1,
         max_rounds: int = 3,
+        artifact_mode: str = "",
+        artifact_type: str = "",
     ) -> dict[str, Any]:
         """Insert a task row and return the enriched task dict."""
         now = utc_now_iso()
@@ -511,8 +529,9 @@ class Database:
                 """
                 INSERT INTO tasks (
                     repo_id, source_provider, issue_number, issue_title, issue_url,
-                    status, phase, stage, round, max_rounds, started_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, phase, stage, round, max_rounds, artifact_mode, artifact_type,
+                    started_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     repo_id,
@@ -525,6 +544,8 @@ class Database:
                     resolved_stage,
                     round_num,
                     max_rounds,
+                    artifact_mode,
+                    artifact_type,
                     now,
                     now,
                 ),
@@ -576,6 +597,13 @@ class Database:
             )
         except json.JSONDecodeError:
             item["last_review_blocking"] = []
+        try:
+            parsed_questions = json.loads(item.get("pending_questions_json") or "[]")
+            item["pending_questions"] = (
+                parsed_questions if isinstance(parsed_questions, list) else []
+            )
+        except json.JSONDecodeError:
+            item["pending_questions"] = []
         if item.get("status") in ("needs_human", "failed", "cancelled"):
             esc = analyze_escalation(item)
             item["escalation_title"] = esc["title"] if esc else ""
@@ -607,6 +635,11 @@ class Database:
             "last_reviewed_sha",
             "error_message",
             "human_guidance",
+            "artifact_mode",
+            "artifact_type",
+            "plan_markdown",
+            "plan_status",
+            "pending_questions_json",
             "finished_at",
         }
         updates: list[str] = ["updated_at = ?"]
@@ -616,6 +649,8 @@ class Database:
             fields["blocking_issues_json"] = json.dumps(fields.pop("blocking_issues"))
         if "last_review_blocking" in fields:
             fields["last_review_blocking_json"] = json.dumps(fields.pop("last_review_blocking"))
+        if "pending_questions" in fields:
+            fields["pending_questions_json"] = json.dumps(fields.pop("pending_questions"))
 
         for key, value in fields.items():
             if key not in allowed:
@@ -740,8 +775,9 @@ class Database:
         return self.get_task(int(row["id"])) if row else None
 
     def has_active_task_for_issue(self, repo_id: int, issue_number: int) -> bool:
-        """Return True if an active or queued task already exists for this issue."""
-        placeholders = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+        """Return True if an active, queued, or awaiting-human task exists for this issue."""
+        open_statuses = (*ACTIVE_TASK_STATUSES, *AWAITING_HUMAN_STATUSES)
+        placeholders = ",".join("?" for _ in open_statuses)
         with self.connect() as conn:
             row = conn.execute(
                 f"""
@@ -750,7 +786,7 @@ class Database:
                 WHERE repo_id = ? AND issue_number = ? AND status IN ({placeholders})
                 LIMIT 1
                 """,
-                (repo_id, issue_number, *ACTIVE_TASK_STATUSES),
+                (repo_id, issue_number, *open_statuses),
             ).fetchone()
         return row is not None
 
