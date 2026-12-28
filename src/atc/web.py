@@ -237,7 +237,7 @@ def create_app(
         return templates.TemplateResponse(
             request,
             "index.html",
-            {"initial_state": coord.snapshot()},
+            {"initial_state": coord.snapshot(include_events=False)},
         )
 
     @app.get("/analytics", response_class=HTMLResponse)
@@ -437,7 +437,9 @@ def create_app(
 
         async def stream() -> AsyncIterator[str]:
             try:
-                init_payload = json.dumps({"type": "state", "snapshot": coord.snapshot()})
+                init_payload = json.dumps(
+                    {"type": "state", "snapshot": coord.snapshot(include_events=False)}
+                )
                 yield f"data: {init_payload}\n\n"
                 while True:
                     if await request.is_disconnected():

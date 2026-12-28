@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -1101,6 +1102,46 @@ def test_web_artifact_mode_user_input_and_plan_review_routes(
         # Completed plan artifact renders as collapsible details
         detail_after = client.get(f"/tasks/{task_id}").text
         assert "Plan Artifact" in detail_after
+
+
+async def test_api_state_preserves_events_while_sse_and_dashboard_omit_events(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "atc.db")
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    coord._record_log("audit-history-marker", update_activity=False)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        r_state = client.get("/api/state")
+        assert r_state.status_code == 200
+        body = r_state.json()
+        assert "events" in body
+        assert any(e["message"] == "audit-history-marker" for e in body["events"])
+
+        r_home = client.get("/")
+        assert r_home.status_code == 200
+        assert "audit-history-marker" not in r_home.text
+
+    class _DisconnectedRequest:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    sse_route = next(r for r in app.routes if getattr(r, "path", None) == "/events")
+    resp = await sse_route.endpoint(_DisconnectedRequest())
+    chunks = [chunk async for chunk in resp.body_iterator]
+    assert chunks
+    raw_first = chunks[0].decode() if isinstance(chunks[0], bytes) else str(chunks[0])
+    assert raw_first.startswith("data: ")
+    payload = json.loads(raw_first.removeprefix("data: ").strip())
+    assert payload["type"] == "state"
+    assert "events" not in payload["snapshot"]
+    assert payload["snapshot"]["engine_state"] == coord.engine_state
+    assert not coord.bus.has_subscribers()
 
 
 

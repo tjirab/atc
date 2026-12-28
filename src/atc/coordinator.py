@@ -420,7 +420,13 @@ class Coordinator:
             )
 
     def _broadcast_state(self) -> None:
-        self.bus.publish("state", {"snapshot": self.snapshot()}, record=False)
+        if not self.bus.has_subscribers():
+            return
+        self.bus.publish(
+            "state",
+            {"snapshot": self.snapshot(include_events=False)},
+            record=False,
+        )
 
     async def set_runner_enabled(self, enabled: bool) -> dict[str, Any]:
         """Enable or pause the coordinator globally (draining gracefully if mid-turn)."""
@@ -690,7 +696,7 @@ class Coordinator:
     def _launch_manual_task(self, task: dict[str, Any]) -> None:
         self._spawn_task(task, manual=True)
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, include_events: bool = True) -> dict[str, Any]:
         """Return full dashboard state payload for `/api/state` and SSE."""
         settings = self.db.get_settings()
         repos = self.db.list_repos()
@@ -721,7 +727,7 @@ class Coordinator:
             {**a, "models": self.agent_models.get(a["name"], [])}
             for a in self.agents.list_providers()
         ]
-        return {
+        payload: dict[str, Any] = {
             "engine_state": self.engine_state,
             "runner_enabled": settings.get("runner_enabled") == "true",
             "current_activity": self.current_activity,
@@ -742,11 +748,13 @@ class Coordinator:
             "repo_queues": self.repo_queues,
             "tasks": self.db.list_tasks(limit=100),
             "kpis": self.db.get_kpi_stats(),
-            "events": self.bus.history(),
             "available_agents": agents_meta,
             "available_task_providers": self.task_providers.list_providers(),
             "available_sandboxes": detect_sandbox_backends(),
         }
+        if include_events:
+            payload["events"] = self.bus.history()
+        return payload
 
     # --- Task Execution State Machine ---
 

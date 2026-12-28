@@ -156,8 +156,7 @@ class Scheduler:
         prev_activity = self._coord.current_activity
         prev_activity_at = self._coord.current_activity_at
         if was_idle:
-            self._coord._set_activity("Refreshing quota and repositories...")
-            self._coord._broadcast_state()
+            self._coord._set_activity("Refreshing quota and repositories...", publish=True)
         await self._coord.refresh_models()
         await self._coord.refresh_quota()
         for repo in self._coord.db.list_repos():
@@ -244,8 +243,9 @@ class Scheduler:
 
                 self._coord.next_poll_at = None
                 if not self._coord._workers.has_active_workers():
-                    self._coord._set_activity("Checking repositories for queued work...")
-                    self._coord._broadcast_state()
+                    self._coord._set_activity(
+                        "Checking repositories for queued work...", publish=True
+                    )
 
                 task = await self._coord._select_next_task()
                 if task is not None and (
@@ -449,8 +449,7 @@ class Scheduler:
             if int(repo["id"]) in excl_repo_ids:
                 continue
             if not self._coord._workers.has_active_workers():
-                self._coord._set_activity(f"Polling {repo['name']}...")
-                self._coord._broadcast_state()
+                self._coord._set_activity(f"Polling {repo['name']}...", publish=True)
             try:
                 issues = await self._coord.poll_repo(repo)
             except (TaskProviderError, KeyError) as exc:
