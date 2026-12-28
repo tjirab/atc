@@ -15,6 +15,7 @@ import uvicorn
 from atc.agents import AgentRegistry
 from atc.config import SKILLS_DIR, resolve_db_path
 from atc.db import Database
+from atc.human_input import validate_artifact_mode
 from atc.providers import TaskProviderError, TaskProviderRegistry
 from atc.sandbox import (
     detect_sandbox_backends,
@@ -83,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_p.add_argument("--review-model", default="", help="Per-repo review model override")
     add_p.add_argument("--quota-group", default="", help="Per-repo quota group override")
     add_p.add_argument(
+        "--artifact-mode",
+        default="",
+        help="Per-repo default output artifact mode (auto, pr, plan)",
+    )
+    add_p.add_argument(
         "--sandbox-mode",
         default="",
         help="Per-repo sandbox backend override (off, auto, seatbelt, bwrap, docker, podman)",
@@ -129,6 +135,11 @@ def build_parser() -> argparse.ArgumentParser:
     edit_p.add_argument("--worker-model", default=None, help="Per-repo worker model override")
     edit_p.add_argument("--review-model", default=None, help="Per-repo review model override")
     edit_p.add_argument("--quota-group", default=None, help="Per-repo quota group override")
+    edit_p.add_argument(
+        "--artifact-mode",
+        default=None,
+        help="Per-repo default output artifact mode (auto, pr, plan)",
+    )
     edit_p.add_argument(
         "--sandbox-mode",
         default=None,
@@ -292,6 +303,7 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
         if args.review_agent:
             agents.get(args.review_agent)
         sandbox_mode = validate_sandbox_mode(args.sandbox_mode, allow_empty=True)
+        artifact_mode = validate_artifact_mode(args.artifact_mode, allow_empty=True)
         sandbox_network = validate_sandbox_network(args.sandbox_network, allow_empty=True)
         sandbox_image = validate_sandbox_image(args.sandbox_image, allow_empty=True)
         root = asyncio.run(resolved_providers[0].validate_workspace(args.path))
@@ -312,6 +324,7 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
             worker_model=args.worker_model,
             review_model=args.review_model,
             quota_group=args.quota_group,
+            artifact_mode=artifact_mode,
             sandbox_mode=sandbox_mode,
             sandbox_network=sandbox_network,
             sandbox_image=sandbox_image,
@@ -353,6 +366,11 @@ def _cmd_edit_repo(args: argparse.Namespace) -> int:
             if args.sandbox_mode is not None
             else None
         )
+        artifact_mode = (
+            validate_artifact_mode(args.artifact_mode, allow_empty=True)
+            if args.artifact_mode is not None
+            else None
+        )
         sandbox_network = (
             validate_sandbox_network(args.sandbox_network, allow_empty=True)
             if args.sandbox_network is not None
@@ -385,6 +403,7 @@ def _cmd_edit_repo(args: argparse.Namespace) -> int:
         worker_model=args.worker_model,
         review_model=args.review_model,
         quota_group=args.quota_group,
+        artifact_mode=artifact_mode,
         sandbox_mode=sandbox_mode,
         sandbox_network=sandbox_network,
         sandbox_image=sandbox_image,

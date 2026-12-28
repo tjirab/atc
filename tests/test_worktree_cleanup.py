@@ -650,3 +650,31 @@ def test_cli_cleanup_worktrees(
     rc_err = cli_main(["cleanup-worktrees", "--db", str(db_path)])
     assert rc_err == 1
     assert "[error]" in capsys.readouterr().out
+
+
+async def test_cleanup_protects_awaiting_human_worktrees(tmp_path: Path) -> None:
+    repo_path, wt_root = _init_repo(tmp_path)
+    db = Database(tmp_path / "awaiting.db")
+    repo = db.add_repo("alpha", str(repo_path))
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    cleaner = WorktreeCleaner(db, task_providers=providers)
+
+    for idx, status in enumerate(("awaiting_input", "awaiting_approval"), start=1):
+        setup = await provision_worktree(
+            repo_path, f"feat/{idx}-wait", base_dir=wt_root, sync_deps=False
+        )
+        task = db.create_task(repo["id"], idx, status=status, phase="implement")
+        db.update_task(
+            task["id"], worktree_dir=str(setup.worktree_dir), branch=f"feat/{idx}-wait"
+        )
+        res = await cleaner.cleanup_task_worktree(task["id"], base_dir=wt_root)
+        assert res.status == "skipped_active"
+        assert setup.worktree_dir.exists()
+
+        summary = await cleaner.cleanup_worktrees(
+            repo_id=repo["id"], base_dir=wt_root, stale_days=0
+        )
+        assert any(
+            r.task_id == task["id"] and r.status == "skipped_active" for r in summary.results
+        )
+        assert setup.worktree_dir.exists()

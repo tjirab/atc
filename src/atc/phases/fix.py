@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from atc.db import Database
+from atc.human_input import normalize_pending_questions
 from atc.prompts import build_fix_prompt
 from atc.providers import TaskProviderError, WorkItem
 from atc.workflow import (
@@ -279,6 +280,22 @@ async def run_fix_phase(
     fix_status = str(out.get("status") or "")
     fix_summary = str(out.get("summary") or "")
     conv_id = result.conversation_id or task.get("worker_conv_id") or ""
+
+    if fix_status == "needs_input":
+        questions = normalize_pending_questions(out.get("questions"), fallback_summary=fix_summary)
+        await coord._pause_for_input(
+            task,
+            repo,
+            questions=questions,
+            summary=fix_summary or "User input required during fix round.",
+            conv_id=conv_id,
+            branch=branch,
+            worktree_dir=str(worktree_path),
+            pr_number=pr_number,
+            pr_url=pr_url,
+            stage="implement",
+        )
+        return False
 
     if fix_status != "done":
         await coord._escalate_needs_human(

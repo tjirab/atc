@@ -53,6 +53,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ci_checks_enabled": "true",
     "ci_timeout_sec": "600",
     "ci_poll_interval_sec": "15",
+    "default_artifact_mode": "auto",
     "sandbox_mode": "off",
     "sandbox_network": "agents-only",
     "sandbox_image": "python:3.12-slim",

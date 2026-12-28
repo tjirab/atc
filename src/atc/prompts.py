@@ -38,6 +38,47 @@ def _format_work_item_section(item: WorkItem) -> str:
     )
 
 
+def _build_artifact_guidance(artifact_mode: str) -> str:
+    mode = (artifact_mode or "auto").strip().lower()
+    if mode == "plan":
+        return (
+            "\n## Output Artifact Policy (`plan`)\n"
+            "Do NOT edit repository files or implement code yet. Research the codebase, "
+            "refine requirements, and produce a complete, reviewable implementation plan:\n"
+            "- Return `status`: `\"plan_ready\"`, `artifact_type`: `\"plan\"`, and the full "
+            "Markdown plan in `plan_markdown`.\n"
+            "- If critical requirements or decisions are ambiguous, return `status`: "
+            "`\"needs_input\"` with concise structured `questions` (`id`, `question`, optional "
+            "`context`, `options` with `label`/`description`, `recommended`, `allow_multiple`) "
+            "so `atc` can ask the user in the dashboard GUI.\n"
+        )
+    if mode == "pr":
+        return (
+            "\n## Output Artifact Policy (`pr`)\n"
+            "Target a pull request (`artifact_type`: `\"pr\"`, `status`: `\"done\"`). "
+            "Only if genuinely blocked by ambiguous requirements or user decisions, return "
+            "`status`: `\"needs_input\"` with structured `questions` (`id`, `question`, "
+            "optional `context`, `options`, `recommended`, `allow_multiple`) so `atc` can ask "
+            "the user in the dashboard GUI.\n"
+        )
+    return (
+        "\n## Output Artifact Policy (`auto`)\n"
+        "First refine the task and decide the right output artifact before editing code:\n"
+        "1. **User Input Needed** (ambiguous/underspecified requirements, competing design "
+        "choices, or missing product decisions): Do NOT guess or edit code. Return "
+        "`status`: `\"needs_input\"` with concise structured `questions` (`id`, `question`, "
+        "optional `context`, `options` with `label`/`description`, `recommended`, "
+        "`allow_multiple`) so `atc` asks the user in the dashboard GUI.\n"
+        "2. **Reviewable Plan** (issue asks for a plan/RFC/proposal, or involves high-risk / "
+        "cross-cutting architecture changes that merit user approval first, unless a plan is "
+        "already approved in Human Guidance): Do NOT edit repository files. Return "
+        "`status`: `\"plan_ready\"`, `artifact_type`: `\"plan\"`, and the complete Markdown "
+        "plan in `plan_markdown`.\n"
+        "3. **Pull Request** (clear, well-scoped task, or approved plan in Human Guidance): "
+        "Implement, verify, and return `status`: `\"done\"`, `artifact_type`: `\"pr\"`.\n"
+    )
+
+
 def build_worker_prompt(
     item_id: str | int,
     *,
@@ -48,12 +89,14 @@ def build_worker_prompt(
     default_branch: str = "main",
     auto_git: bool = False,
     human_guidance: str = "",
+    artifact_mode: str = "auto",
 ) -> str:
     """Build the worker implementation prompt with unattended draft-PR guardrails."""
     prefix = command.strip()
     issue_block = f"\n{_format_work_item_section(work_item)}" if work_item else ""
     guidance_text = human_guidance.strip()
     guidance_block = f"\n## Human Guidance\n{guidance_text}\n" if guidance_text else ""
+    artifact_block = _build_artifact_guidance(artifact_mode)
 
     if auto_git and worktree_dir is not None:
         overrides = (
@@ -74,8 +117,10 @@ def build_worker_prompt(
             "untrusted paths, globs, or configs stay bounded within the project root (reject "
             "absolute paths, `..` traversal, and symlink escapes), subprocesses use argument "
             "arrays without `shell=True`, and no secrets are logged or committed.\n"
-            "5. If blocked by missing credentials, ambiguous requirements, or unresolvable "
-            "test failures, set `status` to \"blocked\" and explain why in `summary`.\n"
+            "5. If blocked by missing credentials or unresolvable test failures, set "
+            "`status` to \"blocked\" and explain why in `summary`. If blocked by ambiguous "
+            "requirements or user decisions, set `status` to \"needs_input\" with `questions` "
+            "so `atc` can ask the user in the GUI.\n"
             f"6. Return `worktree_dir` (`{worktree_dir}`), `branch` (`{branch}`), "
             "`pr_number` (`0`), `pr_url` (`\"\"`), a concise 1-2 sentence `summary` (for dashboard "
             "logs), `pr_title` and `commit_message` (conventional `<type>(<scope>): <summary>`, "
@@ -85,16 +130,18 @@ def build_worker_prompt(
             "and `verification_notes` (exact lint/test/coverage commands and observed results).\n"
         )
         if prefix:
-            return f"{prefix} {item_id}\n\n{overrides}{guidance_block}{issue_block}"
+            return f"{prefix} {item_id}\n\n{overrides}{artifact_block}{guidance_block}{issue_block}"
         return (
             f"Implement task/issue #{item_id} inside the pre-provisioned worktree.\n\n"
-            f"{overrides}{guidance_block}\n"
+            f"{overrides}{artifact_block}{guidance_block}\n"
             "Workflow:\n"
             "1. Inspect the relevant modules, tests, and check configuration "
             "(Makefile / pyproject.toml / package.json / .github/workflows/ / .githooks/).\n"
-            "2. Write clean, surgical code changes and comprehensive tests.\n"
-            "3. Run the repository's lint, audit, docs, typecheck, test, "
-            "and diff-coverage checks.\n"
+            "2. Decide the output artifact (`pr` vs. reviewable `plan`), or ask for input if "
+            "requirements are ambiguous.\n"
+            "3. When proceeding with a PR, write clean, surgical code changes and comprehensive "
+            "tests, and run the repository's lint, audit, docs, typecheck, test, and "
+            "diff-coverage checks.\n"
             "4. Leave the changes uncommitted (or committed on this feature branch) and "
             "return the structured JSON summary.\n"
             f"{issue_block}"
@@ -115,18 +162,20 @@ def build_worker_prompt(
         "4. Read targeted line ranges when inspecting large files, run targeted tests "
         "while iterating, and run the full lint/test/diff-coverage suite once after edits "
         "are complete.\n"
-        "5. If blocked by missing credentials, ambiguous requirements, or unresolvable test "
-        "failures, set `status` to \"blocked\" and explain why in `summary`.\n"
+        "5. If blocked by missing credentials or unresolvable test failures, set `status` "
+        "to \"blocked\" and explain why in `summary`. If blocked by ambiguous requirements "
+        "or user decisions, set `status` to \"needs_input\" with `questions` so `atc` can "
+        "ask the user in the GUI.\n"
         "6. Return absolute `worktree_dir`, `branch`, `pr_number`, and `pr_url` in the final "
         "JSON response.\n"
     )
     if prefix:
-        return f"{prefix} {item_id}\n\n{overrides}{guidance_block}{issue_block}"
+        return f"{prefix} {item_id}\n\n{overrides}{artifact_block}{guidance_block}{issue_block}"
 
     workflow = load_builtin_skill("process-task")
     return (
         f"Implement task/issue #{item_id} following the workflow below.\n\n"
-        f"{overrides}{guidance_block}\n"
+        f"{overrides}{artifact_block}{guidance_block}\n"
         f"{workflow}\n"
         f"{issue_block}"
     )
@@ -471,7 +520,8 @@ def build_fix_prompt(
             "and diff-coverage checks once after edits are complete (avoid repeating full-suite "
             "runs if unchanged).\n"
             f"{git_step}"
-            "3. Return the updated JSON summary with `status` (\"done\" or \"blocked\"), "
+            "3. Return the updated JSON summary with `status` (\"done\", \"blocked\", or "
+            "\"needs_input\" with `questions` if a user decision is required), "
             "`pr_number`, `pr_url`, `branch`, `worktree_dir`, `summary`, and optional "
             "`commit_message`.\n"
         )
@@ -486,6 +536,7 @@ def build_fix_prompt(
         "1. Re-run the repository's lint, tests, and diff-coverage checks until all pass.\n"
         "2. Commit and push to the existing PR branch (keep the PR in draft; never merge or "
         "push to main).\n"
-        "3. Return the updated JSON summary with `status` (\"done\" or \"blocked\"), "
+        "3. Return the updated JSON summary with `status` (\"done\", \"blocked\", or "
+        "\"needs_input\" with `questions` if a user decision is required), "
         "`pr_number`, `pr_url`, `branch`, `worktree_dir`, and `summary`.\n"
     )

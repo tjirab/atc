@@ -71,10 +71,14 @@ Inside `$WORKTREE_DIR`, bootstrap dependencies based on the repository toolchain
 
 ---
 
-### Step 3: Research & Plan
+### Step 3: Research, Refine Artifact & Plan
 
 1. Inspect the relevant modules, tests, and configuration files inside `$WORKTREE_DIR`.
-2. For non-trivial changes, outline:
+2. Decide the appropriate output artifact before editing code:
+   - **Ask user input** when requirements are ambiguous, underspecified, or require product/design decisions.
+   - **Reviewable plan** when the task explicitly asks for a plan/RFC/proposal or involves high-risk architectural changes needing approval before implementation.
+   - **Pull request** when requirements are clear and well-scoped for direct implementation.
+3. For non-trivial changes, outline:
    - Acceptance criteria and edge cases
    - Files to add or modify
    - Test strategy covering both normal and failure paths

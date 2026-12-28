@@ -75,6 +75,8 @@ def infer_stage_from_task(
     status = str(task.get("status") or "")
     if status in ("approved", "done"):
         return "done"
+    if status == "awaiting_approval":
+        return "plan"
 
     persisted = str(task.get("stage") or "").strip()
     if persisted in STAGE_KEYS and persisted != "done":
@@ -149,7 +151,7 @@ def build_task_progress(
         state = "active"
     elif status == "queued":
         state = "queued"
-    elif status == "waiting_quota":
+    elif status in ("waiting_quota", "awaiting_input", "awaiting_approval"):
         state = "paused"
     elif status == "cancelled":
         state = "cancelled"
@@ -187,7 +189,17 @@ def build_task_progress(
     if status == "approved":
         detail = "Done · PR approved"
     elif status == "done":
-        detail = "Done · Marked manually"
+        if (
+            str(task.get("artifact_type") or "") == "plan"
+            and str(task.get("plan_status") or "") == "approved"
+        ):
+            detail = "Done · Plan approved"
+        else:
+            detail = "Done · Marked manually"
+    elif status == "awaiting_input":
+        detail = f"Awaiting input · {current_label}"
+    elif status == "awaiting_approval":
+        detail = "Awaiting plan approval · Planning"
     elif state == "halted":
         detail = f"Stopped at {current_label} · Round {round_num}/{max_rounds}"
     elif state == "cancelled":

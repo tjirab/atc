@@ -45,6 +45,7 @@ from atc.events import (
     utc_iso as _utc_iso,
 )
 from atc.followup import FollowupRunner
+from atc.human_input import HumanInputHandler, validate_artifact_mode
 from atc.phases import (
     ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS as _ORCHESTRATOR_FRESH_FIX_CONTEXT_TOKENS,
 )
@@ -111,6 +112,8 @@ _DONE_CLEANUP_LABEL_FIELDS: dict[str, tuple[str, ...]] = {
     "fixing": ("in_progress_label", "queue_label"),
     "waiting_quota": ("in_progress_label", "queue_label"),
     "needs_human": ("needs_human_label", "in_progress_label"),
+    "awaiting_input": ("in_progress_label", "queue_label"),
+    "awaiting_approval": ("in_progress_label", "queue_label"),
     "failed": ("needs_human_label", "in_progress_label"),
     "cancelled": ("needs_human_label", "in_progress_label"),
 }
@@ -138,6 +141,7 @@ class Coordinator:
         self._scheduler = Scheduler(self)
         self._ci_gate = CIGate(self)
         self._followup = FollowupRunner(self)
+        self._human_input = HumanInputHandler(self)
         self._worktree_cleaner = WorktreeCleaner(
             self.db,
             task_providers=self.task_providers,
@@ -471,8 +475,10 @@ class Coordinator:
         issue_number: int,
         *,
         provider_name: str | None = None,
+        artifact_mode: str = "",
     ) -> dict[str, Any]:
         """Queue a specific work item for immediate pickup."""
+        clean_mode = validate_artifact_mode(artifact_mode, allow_empty=True)
         repo = self.db.get_repo(repo_id)
         if not repo:
             raise ValueError(f"Repository {repo_id} not found")
@@ -495,6 +501,7 @@ class Coordinator:
             stage="triage",
             round_num=1,
             max_rounds=int(repo["max_rounds"]),
+            artifact_mode=clean_mode,
         )
         self._record_log(
             f"Manually queued {repo['name']}#{issue_number} ({provider.name}): "
@@ -555,6 +562,7 @@ class Coordinator:
             error_message="",
             human_guidance=clean_guidance,
             blocking_issues=next_blocking,
+            pending_questions=[],
             finished_at=None,
         )
         assert updated is not None
@@ -858,6 +866,38 @@ class Coordinator:
     ) -> dict[str, Any]:
         """Send an in-task follow-up chat message or queue a fix+review+CI re-verification."""
         return await self._followup.followup_task(task_id, message, reverify=reverify)
+
+    # --- Delegated Human Input & Plan Review ---
+
+    async def _pause_for_input(self, *args: Any, **kwargs: Any) -> None:
+        await self._human_input.pause_for_input(*args, **kwargs)
+
+    async def _pause_for_plan_approval(self, *args: Any, **kwargs: Any) -> None:
+        await self._human_input.pause_for_plan_approval(*args, **kwargs)
+
+    async def submit_task_input(
+        self,
+        task_id: int,
+        *,
+        answers: dict[str, Any] | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Persist user answers to pending questions and re-queue the task."""
+        return await self._human_input.submit_user_input(
+            task_id, answers=answers, note=note
+        )
+
+    async def review_task_plan(
+        self,
+        task_id: int,
+        *,
+        decision: str,
+        feedback: str = "",
+    ) -> dict[str, Any]:
+        """Process a user's plan review decision (`approve`, `revise`, or `approve_done`)."""
+        return await self._human_input.review_plan(
+            task_id, decision=decision, feedback=feedback
+        )
 
     # --- Delegated CI Gating ---
 

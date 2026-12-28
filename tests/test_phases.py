@@ -580,3 +580,140 @@ async def test_coordinator_facade_edge_branches(
     monkeypatch.setattr(coord, "_run_review_phase", review_cancels)
     with pytest.raises(asyncio.CancelledError):
         await coord._execute_task(db.get_task(fix_task["id"]) or fix_task)
+
+
+async def test_implement_and_fix_handle_needs_input_and_plan_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("atc.human_input.send_desktop_notification", lambda *_a, **_kw: None)
+    db, coord, repo, wt_dir, _provider, _agent = _make_env(tmp_path)
+
+    def _mk_result(conv_id: str, output: dict[str, object]) -> AgentTurnResult:
+        return AgentTurnResult(
+            status="SUCCESS",
+            conversation_id=conv_id,
+            structured_output=output,
+            response_text="",
+            usage=TokenUsage(10, 5, 0, 0, 15),
+            duration_seconds=0.1,
+            num_turns=1,
+        )
+
+    # 1) implement -> needs_input
+    t_input = db.create_task(repo["id"], 101, status="queued", phase="implement")
+
+    async def turn_needs_input(**kwargs: object) -> AgentTurnResult:
+        return _mk_result(
+            "conv-in",
+            {
+                "status": "needs_input",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "feat/101",
+                "worktree_dir": str(wt_dir),
+                "summary": "Which cache backend?",
+                "questions": [{"id": "cache", "question": "Redis or memory?"}],
+            },
+        )
+
+    monkeypatch.setattr(coord, "_run_turn_with_retries", turn_needs_input)
+    ok = await run_implement_phase(coord, t_input, repo)
+    assert ok is False
+    saved = db.get_task(t_input["id"])
+    assert saved is not None and saved["status"] == "awaiting_input"
+    assert saved["pending_questions"][0]["id"] == "cache"
+
+    # 2) implement -> plan_ready with plan_markdown
+    t_plan = db.create_task(repo["id"], 102, status="queued", phase="implement")
+
+    async def turn_plan_ready(**kwargs: object) -> AgentTurnResult:
+        return _mk_result(
+            "conv-plan",
+            {
+                "status": "plan_ready",
+                "artifact_type": "plan",
+                "plan_markdown": "## Proposal\nStep 1",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "feat/102",
+                "worktree_dir": str(wt_dir),
+                "summary": "Plan ready",
+            },
+        )
+
+    monkeypatch.setattr(coord, "_run_turn_with_retries", turn_plan_ready)
+    assert await run_implement_phase(coord, t_plan, repo) is False
+    saved_plan = db.get_task(t_plan["id"])
+    assert saved_plan is not None and saved_plan["status"] == "awaiting_approval"
+    assert saved_plan["plan_markdown"] == "## Proposal\nStep 1"
+
+    # 3) implement -> done with artifact_type=plan and plan_markdown
+    t_plan2 = db.create_task(repo["id"], 103, status="queued", phase="implement")
+
+    async def turn_done_plan(**kwargs: object) -> AgentTurnResult:
+        return _mk_result(
+            "conv-plan2",
+            {
+                "status": "done",
+                "artifact_type": "plan",
+                "plan_markdown": "## Arch Plan",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "",
+                "worktree_dir": str(wt_dir),
+                "summary": "Plan complete",
+            },
+        )
+
+    monkeypatch.setattr(coord, "_run_turn_with_retries", turn_done_plan)
+    assert await run_implement_phase(coord, t_plan2, repo) is False
+    saved_plan2 = db.get_task(t_plan2["id"])
+    assert saved_plan2 is not None and saved_plan2["status"] == "awaiting_approval"
+
+    # 4) implement -> plan_ready with empty plan and empty summary escalates
+    t_empty = db.create_task(repo["id"], 104, status="queued", phase="implement")
+
+    async def turn_empty_plan(**kwargs: object) -> AgentTurnResult:
+        return _mk_result(
+            "conv-empty",
+            {
+                "status": "plan_ready",
+                "artifact_type": "plan",
+                "plan_markdown": "   ",
+                "pr_number": 0,
+                "pr_url": "",
+                "branch": "",
+                "worktree_dir": "",
+                "summary": "",
+            },
+        )
+
+    monkeypatch.setattr(coord, "_run_turn_with_retries", turn_empty_plan)
+    assert await run_implement_phase(coord, t_empty, repo) is False
+    saved_empty = db.get_task(t_empty["id"])
+    assert saved_empty is not None and saved_empty["status"] == "needs_human"
+    assert "without plan content" in saved_empty["error_message"]
+
+    # 5) fix -> needs_input
+    t_fix = db.create_task(repo["id"], 105, status="fixing", phase="fix")
+    db.update_task(t_fix["id"], worktree_dir=str(wt_dir), branch="feat/105", pr_number=7)
+
+    async def fix_needs_input(**kwargs: object) -> AgentTurnResult:
+        return _mk_result(
+            "conv-fix",
+            {
+                "status": "needs_input",
+                "pr_number": 7,
+                "pr_url": "https://example.com/pr/7",
+                "branch": "feat/105",
+                "worktree_dir": str(wt_dir),
+                "summary": "Pick error code",
+                "questions": [{"id": "code", "question": "Return 400 or 422?"}],
+            },
+        )
+
+    monkeypatch.setattr(coord, "_run_turn_with_retries", fix_needs_input)
+    assert await run_fix_phase(coord, db.get_task(t_fix["id"]) or t_fix, repo) is False
+    saved_fix = db.get_task(t_fix["id"])
+    assert saved_fix is not None and saved_fix["status"] == "awaiting_input"
+    assert saved_fix["stage"] == "implement"

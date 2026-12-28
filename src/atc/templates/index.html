@@ -179,6 +179,14 @@
         <input name="ci_poll_interval_sec" type="number" min="1" style="width:100%" />
       </label>
       <label>
+        <div class="muted" style="font-size:12px;">Default Output Artifact</div>
+        <select name="default_artifact_mode" style="width:100%">
+          <option value="auto">auto (PR, plan, or ask)</option>
+          <option value="pr">pr (implement directly)</option>
+          <option value="plan">plan (review before coding)</option>
+        </select>
+      </label>
+      <label>
         <div class="muted" style="font-size:12px;">Sandbox Mode</div>
         <select name="sandbox_mode" style="width:100%">
           <option value="off">off</option>
@@ -247,6 +255,15 @@
   <div id="active-task-box"></div>
 </div>
 
+<!-- Waiting for User Input / Plan Approval -->
+<div id="human-attention-card" class="card human-input-card hidden">
+  <div class="row-flex" style="margin-bottom: 10px;">
+    <h2 class="card-title" style="margin:0; color:var(--apricot);">Waiting for Your Input / Approval</h2>
+    <span id="human-attention-count" class="badge badge-awaiting_input">0</span>
+  </div>
+  <div id="human-attention-list" class="attention-banner-list"></div>
+</div>
+
 <!-- Repositories -->
 <div class="card">
   <div class="row-flex" style="margin-bottom: 12px;">
@@ -281,6 +298,8 @@
       <option value="reviewing">reviewing</option>
       <option value="fixing">fixing</option>
       <option value="queued">queued</option>
+      <option value="awaiting_input">awaiting_input</option>
+      <option value="awaiting_approval">awaiting_approval</option>
       <option value="needs_human">needs_human</option>
       <option value="failed">failed</option>
       <option value="cancelled">cancelled</option>
@@ -595,6 +614,7 @@
       worker_effort: form.elements.namedItem('worker_effort').value.trim(),
       review_effort: form.elements.namedItem('review_effort').value.trim(),
       quota_group: form.elements.namedItem('quota_group').value,
+      artifact_mode: form.elements.namedItem('artifact_mode').value,
       sandbox_mode: form.elements.namedItem('sandbox_mode').value,
       sandbox_network: form.elements.namedItem('sandbox_network').value,
       sandbox_image: form.elements.namedItem('sandbox_image').value.trim(),
@@ -690,7 +710,7 @@
       </div>
       <div>
         <div class="kpi-value" style="color:var(--apricot)">${Number(k.needs_human_count || 0)}</div>
-        <div class="kpi-sub">Needs Human (${Number(k.failed_count || 0)} failed)</div>
+        <div class="kpi-sub">Needs Human (${Number(k.failed_count || 0)} failed${Number(k.awaiting_human_count || 0) > 0 ? ` · ${Number(k.awaiting_human_count)} awaiting` : ''})</div>
       </div>
       <div>
         <div class="kpi-value" style="color:var(--sky)">${fmtNum(k.total_tokens)}</div>
@@ -926,6 +946,7 @@
       const agentTag = rp && rp !== ap ? `${ap} / rev:${rp}` : ap;
       const modelTag = r.worker_model ? `model:${r.worker_model}` : '';
       const qgTag = r.quota_group ? `quota:${r.quota_group}` : '';
+      const artTag = r.artifact_mode ? `artifact:${r.artifact_mode}` : '';
       const sbTag = r.sandbox_mode ? `sandbox:${r.sandbox_mode}` : '';
       const isEditing = EDITING_REPOS.has(rid);
 
@@ -998,6 +1019,15 @@
               <input name="max_concurrent_tasks" type="number" min="1" value="${Number(r.max_concurrent_tasks ?? 1)}" style="width:100%" />
             </label>
             <label>
+              <div class="muted" style="font-size:11px;">Output Artifact Mode (override)</div>
+              <select name="artifact_mode" style="width:100%">
+                <option value="" ${!r.artifact_mode ? 'selected' : ''}>global default</option>
+                <option value="auto" ${r.artifact_mode === 'auto' ? 'selected' : ''}>auto</option>
+                <option value="pr" ${r.artifact_mode === 'pr' ? 'selected' : ''}>pr</option>
+                <option value="plan" ${r.artifact_mode === 'plan' ? 'selected' : ''}>plan</option>
+              </select>
+            </label>
+            <label>
               <div class="muted" style="font-size:11px;">Sandbox Mode (override)</div>
               <select name="sandbox_mode" style="width:100%">
                 <option value="" ${!r.sandbox_mode ? 'selected' : ''}>global default</option>
@@ -1039,6 +1069,7 @@
             <span class="badge badge-provider">${escHtml(agentTag)}</span>
             ${modelTag ? `<span class="badge badge-provider">${escHtml(modelTag)}</span>` : ''}
             ${qgTag ? `<span class="badge badge-provider">${escHtml(qgTag)}</span>` : ''}
+            ${artTag ? `<span class="badge badge-provider">${escHtml(artTag)}</span>` : ''}
             ${sbTag ? `<span class="badge badge-provider">${escHtml(sbTag)}</span>` : ''}
             <span class="spacer"></span>
             <a class="btn btn-sm" href="/analytics?repo_id=${rid}">Analytics</a>
@@ -1078,7 +1109,38 @@
   }
 
   const ACTIVE_STATUSES = new Set(['queued', 'implementing', 'reviewing', 'fixing', 'waiting_quota']);
-  const ATTENTION_STATUSES = new Set(['needs_human', 'failed', 'cancelled']);
+  const ATTENTION_STATUSES = new Set(['awaiting_input', 'awaiting_approval', 'needs_human', 'failed', 'cancelled']);
+
+  function renderHumanAttention() {
+    const card = document.getElementById('human-attention-card');
+    const countEl = document.getElementById('human-attention-count');
+    const listEl = document.getElementById('human-attention-list');
+    if (!card || !listEl) return;
+    const waiting = (STATE.tasks || []).filter(t => t.status === 'awaiting_input' || t.status === 'awaiting_approval');
+    if (!waiting.length) {
+      card.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    card.classList.remove('hidden');
+    if (countEl) countEl.textContent = String(waiting.length);
+    listEl.innerHTML = waiting.map(t => {
+      const tid = Number(t.id);
+      const isPlan = t.status === 'awaiting_approval';
+      const anchor = isPlan ? '#plan-review-card' : '#user-input-card';
+      const cta = isPlan ? 'Review Plan &rarr;' : 'Answer Questions &rarr;';
+      const qCount = Array.isArray(t.pending_questions) ? t.pending_questions.length : 0;
+      const summary = t.last_summary || (isPlan ? 'Plan ready for review.' : `${qCount || 1} question(s) waiting for your decision.`);
+      return `
+        <div class="attention-banner-item">
+          <span class="badge badge-${escHtml(t.status)}">${isPlan ? 'plan ready' : 'input needed'}</span>
+          <strong class="mono">${escHtml(t.repo_name)}#${Number(t.issue_number)}</strong>
+          <span>${escHtml(t.issue_title || '')}</span>
+          <span class="muted" style="font-size:12px; flex:1; min-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(summary)}">${escHtml(summary)}</span>
+          <a class="btn btn-primary btn-sm" href="/tasks/${tid}${anchor}">${cta}</a>
+        </div>`;
+    }).join('');
+  }
 
   function setStatusGroup(group) {
     STATUS_GROUP = group;
@@ -1178,8 +1240,10 @@
       const safePrUrl = safeHttpUrl(t.pr_url);
       const prLink = t.pr_number > 0
         ? (safePrUrl ? `<a href="${escHtml(safePrUrl)}" target="_blank" rel="noopener noreferrer">#${Number(t.pr_number)}</a>` : `#${Number(t.pr_number)}`)
-        : '<span class="muted">-</span>';
+        : (t.artifact_type === 'plan' ? '<span class="badge badge-provider">plan</span>' : '<span class="muted">-</span>');
       const isActive = activeIds.has(tid);
+      const isAwaitingInput = t.status === 'awaiting_input';
+      const isAwaitingPlan = t.status === 'awaiting_approval';
       const canRetry = ['needs_human', 'failed', 'cancelled'].includes(t.status);
       const canMarkDone = !['approved', 'done'].includes(t.status) && !isActive;
       const tokTitle = `in=${fmtNum(t.input_tokens)} out=${fmtNum(t.output_tokens)} think=${fmtNum(t.thinking_tokens)} cache=${fmtNum(t.cache_read_tokens)}`;
@@ -1206,6 +1270,8 @@
           <td class="mono">${fmtDur(t.total_duration_seconds)}</td>
           <td>
             <div class="row-flex">
+              ${isAwaitingInput ? `<a class="btn btn-primary btn-sm" href="/tasks/${tid}#user-input-card">Answer</a>` : ''}
+              ${isAwaitingPlan ? `<a class="btn btn-primary btn-sm" href="/tasks/${tid}#plan-review-card">Review Plan</a>` : ''}
               <a class="btn btn-sm" href="/tasks/${tid}">Details</a>
               ${isActive ? `<button class="btn-danger btn-sm" onclick="cancelTask(${tid})">Cancel</button>` : ''}
               ${canRetry ? `<button class="btn-sm" onclick="retryTask(${tid})">Retry</button>` : ''}
@@ -1263,6 +1329,7 @@
     renderKpis();
     renderPollClocks();
     renderActiveTask();
+    renderHumanAttention();
     renderRepos();
     renderTasks();
   }

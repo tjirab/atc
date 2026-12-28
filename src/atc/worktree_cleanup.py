@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from atc.analytics import parse_iso_ts
-from atc.db import ACTIVE_TASK_STATUSES, Database
+from atc.db import ACTIVE_TASK_STATUSES, AWAITING_HUMAN_STATUSES, Database
 from atc.providers import TaskProviderError, TaskProviderRegistry
 from atc.workflow import (
     WorktreeCleanupResult,
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _STALE_CANDIDATE_STATUSES = frozenset({"cancelled", "failed", "needs_human"})
+_PROTECTED_TASK_STATUSES = frozenset((*ACTIVE_TASK_STATUSES, *AWAITING_HUMAN_STATUSES))
 
 
 @dataclass(slots=True)
@@ -179,7 +180,7 @@ class WorktreeCleaner:
             wt_str = str(t.get("worktree_dir") or "").strip()
             if not wt_str:
                 continue
-            if t["status"] in ACTIVE_TASK_STATUSES or int(t["id"]) in active_ids:
+            if t["status"] in _PROTECTED_TASK_STATUSES or int(t["id"]) in active_ids:
                 active_paths.add(Path(wt_str).resolve())
         return active_paths
 
@@ -212,11 +213,11 @@ class WorktreeCleaner:
 
         active_ids = set(self._coord.active_task_ids) if self._coord is not None else set()
         wt_str = str(task.get("worktree_dir") or "").strip()
-        if task["status"] in ACTIVE_TASK_STATUSES or task_id in active_ids:
+        if task["status"] in _PROTECTED_TASK_STATUSES or task_id in active_ids:
             res = WorktreeCleanupResult(
                 worktree_dir=Path(wt_str) if wt_str else Path("."),
                 status="skipped_active",
-                reason="Task is currently active",
+                reason="Task is currently active or awaiting human input/approval",
                 branch=str(task.get("branch") or ""),
                 task_id=task_id,
                 repo_name=str(task.get("repo_name") or ""),
@@ -373,7 +374,7 @@ class WorktreeCleaner:
                 latest = group[-1]
                 latest_id = int(latest["id"])
                 is_active = wt_path in active_paths or (
-                    latest["status"] in ACTIVE_TASK_STATUSES or latest_id in active_ids
+                    latest["status"] in _PROTECTED_TASK_STATUSES or latest_id in active_ids
                 )
                 if is_active:
                     if not auto:
@@ -415,7 +416,7 @@ class WorktreeCleaner:
 
                 if not dry_run and res.status in ("removed", "already_missing"):
                     for member in group:
-                        if member["status"] not in ACTIVE_TASK_STATUSES:
+                        if member["status"] not in _PROTECTED_TASK_STATUSES:
                             self.db.update_task(int(member["id"]), worktree_dir="")
                     if res.status == "removed":
                         self.db.add_task_message(

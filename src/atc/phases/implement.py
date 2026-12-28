@@ -6,6 +6,7 @@ import contextlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from atc.human_input import normalize_pending_questions, resolve_artifact_mode
 from atc.prompts import build_worker_prompt
 from atc.providers import DraftReviewProvider, TaskProvider, TaskProviderError, WorkItem
 from atc.workflow import (
@@ -78,6 +79,7 @@ async def run_implement_phase(
     default_branch = "main"
 
     human_guidance = str(task.get("human_guidance") or "")
+    artifact_mode = resolve_artifact_mode(settings, repo, task)
     if auto_worktree and repo_is_git:
         branch_name = str(task.get("branch") or "") or derive_branch_name(
             issue_num, issue_title, issue_labels
@@ -116,6 +118,7 @@ async def run_implement_phase(
             default_branch=default_branch,
             auto_git=True,
             human_guidance=human_guidance,
+            artifact_mode=artifact_mode,
         )
     else:
         prompt = build_worker_prompt(
@@ -123,6 +126,7 @@ async def run_implement_phase(
             command=worker_cmd,
             work_item=work_item,
             human_guidance=human_guidance,
+            artifact_mode=artifact_mode,
         )
 
     coord._workers.set_workdir(task_id, turn_workdir)
@@ -156,6 +160,8 @@ async def run_implement_phase(
 
     out = result.structured_output
     w_status = str(out.get("status") or "")
+    artifact_type = str(out.get("artifact_type") or "").strip().lower()
+    plan_markdown = str(out.get("plan_markdown") or "").strip()
     pr_number = int(out.get("pr_number") or 0)
     pr_url = str(out.get("pr_url") or "")
     branch = str(out.get("branch") or (wt_setup.branch if wt_setup else ""))
@@ -165,6 +171,54 @@ async def run_implement_phase(
     wt_path = Path(raw_wt)
     if raw_wt and not wt_path.is_absolute():
         wt_path = (repo_path / wt_path).resolve()
+
+    if w_status == "needs_input":
+        questions = normalize_pending_questions(out.get("questions"), fallback_summary=summary)
+        await coord._pause_for_input(
+            task,
+            repo,
+            questions=questions,
+            summary=summary or "Additional user input required before continuing.",
+            conv_id=result.conversation_id,
+            branch=branch,
+            worktree_dir=str(wt_path) if raw_wt else "",
+            pr_number=pr_number,
+            pr_url=pr_url,
+            stage="triage",
+        )
+        return False
+
+    if w_status == "plan_ready" or (
+        w_status == "done" and artifact_type == "plan" and plan_markdown
+    ):
+        plan_body = plan_markdown or summary
+        if not plan_body:
+            await coord._escalate_needs_human(
+                task,
+                repo,
+                issue_num,
+                pr_number,
+                f"Worker returned plan_ready without plan content for #{issue_num}.",
+                status="needs_human",
+                extra_fields={
+                    "worker_conv_id": result.conversation_id,
+                    "branch": branch,
+                    "worktree_dir": str(wt_path) if raw_wt else "",
+                    "last_summary": summary,
+                    "human_guidance": "",
+                },
+            )
+            return False
+        await coord._pause_for_plan_approval(
+            task,
+            repo,
+            plan_markdown=plan_body,
+            summary=summary or "Implementation plan ready for review.",
+            conv_id=result.conversation_id,
+            branch=branch,
+            worktree_dir=str(wt_path) if raw_wt else "",
+        )
+        return False
 
     if w_status != "done" or not raw_wt or not wt_path.is_dir():
         await coord._escalate_needs_human(
@@ -328,6 +382,8 @@ async def run_implement_phase(
         last_review_summary="",
         last_review_blocking=[],
         last_reviewed_sha="",
+        artifact_type="pr",
+        pending_questions=[],
         human_guidance="",
     )
     coord._workers.set_workdir(task_id, wt_path)

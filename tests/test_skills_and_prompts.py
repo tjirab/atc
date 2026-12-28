@@ -521,3 +521,84 @@ def test_worker_security_hygiene_and_lean_incremental_review_and_fresh_fix_promp
         fresh_session=True,
     )
     assert "- **Issue**: #10\n" in fix_fresh_no_title
+
+
+def test_worker_prompt_artifact_modes_and_cli_artifact_mode(tmp_path: Path) -> None:
+    auto_prompt = build_worker_prompt(1, artifact_mode="auto")
+    assert "Output Artifact Policy (`auto`)" in auto_prompt
+    assert "needs_input" in auto_prompt
+    assert "plan_ready" in auto_prompt
+
+    plan_prompt = build_worker_prompt(1, artifact_mode="plan")
+    assert "Output Artifact Policy (`plan`)" in plan_prompt
+    assert "Do NOT edit repository files" in plan_prompt
+
+    pr_prompt = build_worker_prompt(1, artifact_mode="pr")
+    assert "Output Artifact Policy (`pr`)" in pr_prompt
+    assert 'Target a pull request (`artifact_type`: `"pr"`' in pr_prompt
+
+    fix_prompt = build_fix_prompt(
+        5, 1, "Review feedback", ["Change X"], worktree_dir=tmp_path, branch="fix/5", auto_git=True
+    )
+    assert '"needs_input"' in fix_prompt
+
+    # CLI add-repo / edit-repo --artifact-mode valid & invalid
+    db_path = tmp_path / "cli.db"
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    assert (
+        main(
+            [
+                "add-repo",
+                str(repo_dir),
+                "--provider",
+                "local",
+                "--artifact-mode",
+                "plan",
+                "--db",
+                str(db_path),
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "edit-repo",
+                "1",
+                "--artifact-mode",
+                "pr",
+                "--db",
+                str(db_path),
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "add-repo",
+                str(repo_dir),
+                "--provider",
+                "local",
+                "--artifact-mode",
+                "invalid",
+                "--db",
+                str(db_path),
+            ]
+        )
+        == 1
+    )
+    assert (
+        main(
+            [
+                "edit-repo",
+                "1",
+                "--artifact-mode",
+                "invalid",
+                "--db",
+                str(db_path),
+            ]
+        )
+        == 1
+    )

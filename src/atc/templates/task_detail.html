@@ -56,6 +56,100 @@
 </div>
 {% endif %}
 
+{% if task.status == 'awaiting_input' %}
+<div class="card human-input-card" id="user-input-card">
+  <div class="escalation-header">
+    <span class="badge badge-awaiting_input">input needed</span>
+    <h2 class="escalation-title">Your Input Is Needed Before Continuing</h2>
+    <div class="spacer"></div>
+    <span class="badge badge-provider">{{ task.phase }} · round {{ task.round }}/{{ task.max_rounds }}</span>
+  </div>
+  {% if task.last_summary %}
+    <div class="escalation-why">{{ task.last_summary }}</div>
+  {% endif %}
+  <form id="user-input-form" onsubmit="submitUserInput(event)">
+    {% for q in task.pending_questions %}
+    <div class="question-item" data-question-id="{{ q.id }}" data-multi="{{ 'true' if q.allow_multiple else 'false' }}">
+      <div style="font-size:14px; font-weight:600;">{{ loop.index }}. {{ q.question }}</div>
+      {% if q.context %}
+        <div class="muted" style="font-size:12px; margin-top:4px;">{{ q.context }}</div>
+      {% endif %}
+      {% if q.options %}
+        <div class="question-options">
+          {% for opt in q.options %}
+          <label class="question-option">
+            <input type="{{ 'checkbox' if q.allow_multiple else 'radio' }}" name="q_{{ q.id }}" value="{{ opt.label }}"{% if q.recommended and opt.label == q.recommended %} checked{% endif %} />
+            <span>
+              <strong>{{ opt.label }}</strong>
+              {% if q.recommended and opt.label == q.recommended %}
+                <span class="badge badge-approved" style="margin-left:6px; padding:1px 6px; font-size:10px;">Recommended</span>
+              {% endif %}
+              {% if opt.description %}
+                <div class="muted" style="font-size:12px; margin-top:2px;">{{ opt.description }}</div>
+              {% endif %}
+            </span>
+          </label>
+          {% endfor %}
+        </div>
+      {% endif %}
+      <input type="text" class="question-custom-input" data-custom-for="{{ q.id }}" placeholder="{% if q.options %}Optional custom answer or nuance...{% else %}Your answer...{% endif %}" style="width:100%; margin-top:6px;" />
+    </div>
+    {% endfor %}
+    <div style="margin-top:10px;">
+      <label>
+        <div class="escalation-section-label">Additional Guidance (optional)</div>
+        <textarea id="user-input-note" rows="2" placeholder="Any extra context, constraints, or preferences..." style="width:100%;"></textarea>
+      </label>
+    </div>
+    <div class="row-flex" style="margin-top:12px;">
+      <button type="submit" class="btn-primary" id="submit-input-btn">Submit Decisions &amp; Resume</button>
+      <span class="spacer"></span>
+      <button type="button" onclick="markTaskDone({{ task.id }})">Mark as Done</button>
+    </div>
+  </form>
+</div>
+{% endif %}
+
+{% if task.plan_markdown %}
+{% if task.status == 'awaiting_approval' %}
+<div class="card plan-review-card" id="plan-review-card">
+  <div class="escalation-header">
+    <span class="badge badge-awaiting_approval">plan ready</span>
+    <h2 class="escalation-title">Review &amp; Approve Implementation Plan</h2>
+    <div class="spacer"></div>
+    <button type="button" class="btn-sm" onclick="copyPlan()">Copy Plan</button>
+  </div>
+  {% if task.last_summary %}
+    <div class="escalation-why">{{ task.last_summary }}</div>
+  {% endif %}
+  <pre id="plan-markdown-pre" class="plan-content-pre">{{ task.plan_markdown }}</pre>
+  <label>
+    <div class="escalation-section-label">Review Feedback / Adjustments</div>
+    <textarea id="plan-review-feedback" rows="3" placeholder="Optional notes when approving, or required feedback when requesting revisions..." style="width:100%;"></textarea>
+  </label>
+  <div class="row-flex" style="margin-top:12px;">
+    <button type="button" class="btn-primary" onclick="reviewTaskPlan('approve')">Approve &amp; Implement PR</button>
+    <button type="button" onclick="reviewTaskPlan('revise')">Request Revisions</button>
+    <button type="button" onclick="reviewTaskPlan('approve_done')">Approve Plan (Mark Done)</button>
+  </div>
+</div>
+{% else %}
+<div class="card" id="plan-review-card">
+  <details class="collapsible-card">
+    <summary>
+      <h2 class="card-title" style="margin:0;">Plan Artifact</h2>
+      {% if task.plan_status %}
+        <span class="badge {% if task.plan_status == 'approved' %}badge-approved{% else %}badge-provider{% endif %}">{{ task.plan_status | replace('_', ' ') }}</span>
+      {% endif %}
+      <span class="spacer"></span>
+      <span class="mono muted" style="font-size:11px;">Click to expand</span>
+    </summary>
+    <pre id="plan-markdown-pre" class="plan-content-pre">{{ task.plan_markdown }}</pre>
+  </details>
+</div>
+{% endif %}
+{% endif %}
+
 {% if escalation %}
 <div class="card escalation-card escalation-card-{{ escalation.severity }}">
   <div class="escalation-header">
@@ -141,6 +235,7 @@
       <tr><th>Providers</th><td class="mono">{{ task.source_provider or task.task_provider or 'github' }} · worker={{ task.agent_provider or 'agy' }}{% if task.review_agent_provider %} · review={{ task.review_agent_provider }}{% endif %}</td></tr>
       {% set safe_pr_url = task.pr_url | safe_http_url %}
       <tr><th>Pull Request</th><td>{% if task.pr_number %}{% if safe_pr_url %}<a href="{{ safe_pr_url }}" target="_blank" rel="noopener noreferrer">#{{ task.pr_number }}</a>{% else %}#{{ task.pr_number }}{% endif %}{% else %}-{% endif %}</td></tr>
+      <tr><th>Output Artifact</th><td class="mono">{{ task.artifact_type or 'auto' }}{% if task.artifact_mode %} (mode={{ task.artifact_mode }}){% endif %}{% if task.plan_status %} · plan={{ task.plan_status }}{% endif %}</td></tr>
       <tr><th>Branch</th><td class="mono">{{ task.branch or '-' }}</td></tr>
       <tr><th>Worktree</th><td class="mono">{{ task.worktree_dir or '-' }}</td></tr>
       <tr><th>Phase / Round</th><td class="mono">{{ task.phase }} ({{ task.round }}/{{ task.max_rounds }})</td></tr>
@@ -690,6 +785,52 @@
     const text = btn?.getAttribute('data-copy') || '';
     if (text && navigator.clipboard) {
       navigator.clipboard.writeText(text).then(() => showToast('Copied command'));
+    }
+  }
+  function copyPlan() {
+    const text = document.getElementById('plan-markdown-pre')?.textContent || '';
+    if (text && navigator.clipboard) {
+      navigator.clipboard.writeText(text).then(() => showToast('Copied plan Markdown'));
+    }
+  }
+  async function submitUserInput(e) {
+    e.preventDefault();
+    const btn = document.getElementById('submit-input-btn');
+    const answers = {};
+    document.querySelectorAll('#user-input-form .question-item').forEach(el => {
+      const qid = el.getAttribute('data-question-id');
+      if (!qid) return;
+      const isMulti = el.getAttribute('data-multi') === 'true';
+      const checked = Array.from(el.querySelectorAll('input:checked')).map(inp => inp.value);
+      const customEl = el.querySelector('.question-custom-input');
+      const custom = (customEl?.value || '').trim();
+      const selected = isMulti ? checked : (checked[0] || '');
+      if ((isMulti && checked.length) || (!isMulti && selected) || custom) {
+        answers[qid] = { selected, custom };
+      }
+    });
+    const note = (document.getElementById('user-input-note')?.value || '').trim();
+    if (btn) btn.disabled = true;
+    try {
+      await apiPost(`/api/tasks/${TASK_ID}/input`, { answers, note });
+      showToast('Submitted input — task re-queued');
+      setTimeout(() => window.location.reload(), 400);
+    } catch (err) {
+      showToast(err.message || 'Failed to submit input', true);
+      if (btn) btn.disabled = false;
+    }
+  }
+  async function reviewTaskPlan(decision) {
+    const feedback = (document.getElementById('plan-review-feedback')?.value || '').trim();
+    try {
+      await apiPost(`/api/tasks/${TASK_ID}/plan-review`, { decision, feedback });
+      const msg = decision === 'approve'
+        ? 'Plan approved — queued PR implementation'
+        : (decision === 'revise' ? 'Revision requested — task re-queued' : 'Plan approved and marked done');
+      showToast(msg);
+      setTimeout(() => window.location.reload(), 400);
+    } catch (err) {
+      showToast(err.message || 'Plan review failed', true);
     }
   }
   async function retryTask(taskId, guidance = '') {
