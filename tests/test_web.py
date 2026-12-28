@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from atc.agents import AgentRegistry, QuotaBucket, QuotaGroup, QuotaReport
@@ -254,6 +259,423 @@ def test_theme_switcher_and_light_assets(tmp_path: Path) -> None:
             assert "prefers-color-scheme: light" in html
             assert "function setTheme" in html
             assert "addEventListener('storage'" in html
+
+
+class _ThemeAssetParser(HTMLParser):
+    """Extract inline head/body scripts and theme switcher button values."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_head = False
+        self._in_script = False
+        self._script_chunks: list[str] = []
+        self.head_scripts: list[str] = []
+        self.body_scripts: list[str] = []
+        self.theme_choices: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if tag == "head":
+            self._in_head = True
+        elif tag == "script":
+            self._in_script = True
+            self._script_chunks = []
+        elif tag == "button" and "data-theme-choice" in attr_map:
+            choice = attr_map["data-theme-choice"]
+            if choice is not None:
+                self.theme_choices.append(choice)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "head":
+            self._in_head = False
+        elif tag == "script" and self._in_script:
+            body = "".join(self._script_chunks)
+            if self._in_head:
+                self.head_scripts.append(body)
+            else:
+                self.body_scripts.append(body)
+            self._in_script = False
+            self._script_chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self._script_chunks.append(data)
+
+
+def _extract_theme_assets(html: str) -> tuple[str, str, list[str]]:
+    parser = _ThemeAssetParser()
+    parser.feed(html)
+    head_script = next(
+        (s for s in parser.head_scripts if "localStorage.getItem('atc-theme')" in s),
+        "",
+    )
+    body_script = next(
+        (s for s in parser.body_scripts if "THEME_STORAGE_KEY" in s),
+        "",
+    )
+    assert head_script
+    assert body_script
+    assert parser.theme_choices == ["light", "dark", "system"]
+    return head_script, body_script, parser.theme_choices
+
+
+def _render_index_theme_assets(tmp_path: Path) -> tuple[str, str, list[str]]:
+    repo_dir = tmp_path / "alpha"
+    repo_dir.mkdir(exist_ok=True)
+    db = Database(tmp_path / "atc.db")
+    db.add_repo("alpha", str(repo_dir))
+
+    agents = AgentRegistry(load_builtins=False, load_entry_points=False)
+    agents.register(StubAgent())
+    providers = TaskProviderRegistry(load_builtins=False, load_entry_points=False)
+    providers.register(StubTaskProvider())
+    coord = Coordinator(db, agents=agents, task_providers=providers)
+    app = create_app(db, coord, start_coordinator=False)
+
+    with TestClient(app) as client:
+        resp = client.get("/")
+        assert resp.status_code == 200
+        return _extract_theme_assets(resp.text)
+
+
+_THEME_JS_HARNESS = """
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+const store = new Map(Object.entries(payload.initialStorage || {}));
+let setItemCalls = 0;
+
+const localStorage = {
+  getItem(k) {
+    if (payload.storageThrows) throw new Error('storage blocked');
+    return store.has(k) ? store.get(k) : null;
+  },
+  setItem(k, v) {
+    setItemCalls += 1;
+    if (payload.storageThrows) throw new Error('storage blocked');
+    store.set(String(k), String(v));
+  },
+  removeItem(k) {
+    if (payload.storageThrows) throw new Error('storage blocked');
+    store.delete(String(k));
+  },
+  clear() {
+    if (payload.storageThrows) throw new Error('storage blocked');
+    store.clear();
+  },
+};
+
+const mqlListeners = new Map();
+const mql = {
+  matches: Boolean(payload.osPrefersLight),
+  media: '(prefers-color-scheme: light)',
+  addEventListener(type, fn) {
+    if (!mqlListeners.has(type)) mqlListeners.set(type, []);
+    mqlListeners.get(type).push(fn);
+  },
+};
+
+const windowListeners = new Map();
+const buttons = payload.themeChoices.map((choice) => {
+  const classes = new Set();
+  const attrs = new Map([['aria-pressed', 'false']]);
+  const listeners = new Map();
+  return {
+    dataset: { themeChoice: choice },
+    classList: {
+      toggle(cls, force) {
+        if (force === undefined) {
+          if (classes.has(cls)) { classes.delete(cls); return false; }
+          classes.add(cls);
+          return true;
+        }
+        if (force) classes.add(cls);
+        else classes.delete(cls);
+        return Boolean(force);
+      },
+      contains(cls) { return classes.has(cls); },
+      add(cls) { classes.add(cls); },
+      remove(cls) { classes.delete(cls); },
+    },
+    setAttribute(name, val) { attrs.set(name, String(val)); },
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    _dispatch(type) {
+      for (const fn of listeners.get(type) || []) fn({ type });
+    },
+  };
+});
+
+const document = {
+  documentElement: { dataset: {} },
+  querySelectorAll(sel) {
+    return sel === '[data-theme-choice]' ? buttons : [];
+  },
+  getElementById() { return null; },
+};
+
+const windowObj = {
+  localStorage,
+  document,
+  matchMedia: payload.hasMatchMedia ? () => mql : undefined,
+  addEventListener(type, fn) {
+    if (!windowListeners.has(type)) windowListeners.set(type, []);
+    windowListeners.get(type).push(fn);
+  },
+};
+
+function snapshot() {
+  return {
+    themePref: document.documentElement.dataset.themePref,
+    theme: document.documentElement.dataset.theme,
+    storage: Object.fromEntries(store.entries()),
+    setItemCalls,
+    buttons: Object.fromEntries(
+      buttons.map((b) => [
+        b.dataset.themeChoice,
+        {
+          active: b.classList.contains('active'),
+          ariaPressed: b.getAttribute('aria-pressed'),
+        },
+      ])
+    ),
+  };
+}
+
+const ctx = vm.createContext({
+  window: windowObj,
+  document,
+  localStorage,
+  setTimeout: () => 0,
+  URL,
+  fetch: () => Promise.reject(new Error('not stubbed')),
+  navigator: {},
+});
+
+vm.runInContext(payload.headScript, ctx);
+const afterHead = snapshot();
+vm.runInContext(payload.bodyScript, ctx);
+const afterLoad = snapshot();
+
+const steps = [];
+for (const action of payload.actions || []) {
+  if (action.type === 'click') {
+    const btn = buttons.find((b) => b.dataset.themeChoice === action.choice);
+    if (!btn) throw new Error(`Unknown button: ${action.choice}`);
+    btn._dispatch('click');
+  } else if (action.type === 'set_os_light') {
+    mql.matches = Boolean(action.matches);
+    const ev = { matches: mql.matches, media: mql.media };
+    for (const fn of mqlListeners.get('change') || []) fn(ev);
+  } else if (action.type === 'storage_set') {
+    store.set(action.key, action.value);
+    const ev = { key: action.key, newValue: action.value };
+    for (const fn of windowListeners.get('storage') || []) fn(ev);
+  } else if (action.type === 'storage_remove') {
+    store.delete(action.key);
+    const ev = { key: action.key, newValue: null };
+    for (const fn of windowListeners.get('storage') || []) fn(ev);
+  } else if (action.type === 'storage_clear') {
+    store.clear();
+    const ev = { key: null, oldValue: null, newValue: null };
+    for (const fn of windowListeners.get('storage') || []) fn(ev);
+  } else if (action.type === 'call_set_theme') {
+    const prefArg = JSON.stringify(action.pref);
+    const code = action.persist === undefined
+      ? `setTheme(${prefArg})`
+      : `setTheme(${prefArg}, ${JSON.stringify(action.persist)})`;
+    vm.runInContext(code, ctx);
+  } else {
+    throw new Error(`Unknown action: ${action.type}`);
+  }
+  steps.push(snapshot());
+}
+
+process.stdout.write(JSON.stringify({ afterHead, afterLoad, steps }));
+"""
+
+
+def _run_theme_js(
+    head_script: str,
+    body_script: str,
+    theme_choices: list[str],
+    *,
+    initial_storage: dict[str, str] | None = None,
+    os_prefers_light: bool = False,
+    storage_throws: bool = False,
+    has_match_media: bool = True,
+    actions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node is required for client-side JS theme behavior tests")
+
+    payload = {
+        "headScript": head_script,
+        "bodyScript": body_script,
+        "themeChoices": theme_choices,
+        "initialStorage": initial_storage or {},
+        "osPrefersLight": os_prefers_light,
+        "storageThrows": storage_throws,
+        "hasMatchMedia": has_match_media,
+        "actions": actions or [],
+    }
+    proc = subprocess.run(
+        [node_bin, "-e", _THEME_JS_HARNESS],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def _assert_theme_state(state: dict[str, Any], *, pref: str, theme: str) -> None:
+    assert state["themePref"] == pref
+    assert state["theme"] == theme
+    for choice, btn in state["buttons"].items():
+        expected_active = choice == pref
+        assert btn["active"] is expected_active
+        assert btn["ariaPressed"] == ("true" if expected_active else "false")
+
+
+def test_theme_js_initial_resolution_and_fallbacks(tmp_path: Path) -> None:
+    head_script, body_script, choices = _render_index_theme_assets(tmp_path)
+
+    cases = [
+        ({}, False, True, False, "system", "dark"),
+        ({}, True, True, False, "system", "light"),
+        ({"atc-theme": "light"}, False, True, False, "light", "light"),
+        ({"atc-theme": "dark"}, True, True, False, "dark", "dark"),
+        ({"atc-theme": "sepia"}, True, True, False, "system", "light"),
+        ({}, True, False, False, "system", "dark"),
+    ]
+    for initial_storage, os_light, has_mm, throws, exp_pref, exp_theme in cases:
+        res = _run_theme_js(
+            head_script,
+            body_script,
+            choices,
+            initial_storage=initial_storage,
+            os_prefers_light=os_light,
+            has_match_media=has_mm,
+            storage_throws=throws,
+        )
+        assert res["afterHead"]["themePref"] == exp_pref
+        assert res["afterHead"]["theme"] == exp_theme
+        _assert_theme_state(res["afterLoad"], pref=exp_pref, theme=exp_theme)
+        assert res["afterLoad"]["setItemCalls"] == 0
+
+    throwing = _run_theme_js(
+        head_script,
+        body_script,
+        choices,
+        os_prefers_light=False,
+        storage_throws=True,
+        actions=[{"type": "click", "choice": "light"}],
+    )
+    assert throwing["afterHead"]["themePref"] == "system"
+    assert throwing["afterHead"]["theme"] == "dark"
+    _assert_theme_state(throwing["afterLoad"], pref="system", theme="dark")
+    _assert_theme_state(throwing["steps"][0], pref="light", theme="light")
+
+
+def test_theme_js_click_toggle_persistence_and_matchmedia(tmp_path: Path) -> None:
+    head_script, body_script, choices = _render_index_theme_assets(tmp_path)
+    res = _run_theme_js(
+        head_script,
+        body_script,
+        choices,
+        os_prefers_light=False,
+        actions=[
+            {"type": "click", "choice": "light"},
+            {"type": "set_os_light", "matches": True},
+            {"type": "set_os_light", "matches": False},
+            {"type": "click", "choice": "dark"},
+            {"type": "set_os_light", "matches": True},
+            {"type": "click", "choice": "system"},
+            {"type": "set_os_light", "matches": False},
+            {"type": "set_os_light", "matches": True},
+            {"type": "call_set_theme", "pref": "neon"},
+        ],
+    )
+    _assert_theme_state(res["afterLoad"], pref="system", theme="dark")
+    s0, s1, s2, s3, s4, s5, s6, s7, s8 = res["steps"]
+
+    # Click light -> persists light and ignores OS switches
+    _assert_theme_state(s0, pref="light", theme="light")
+    assert s0["storage"]["atc-theme"] == "light"
+    calls_after_light = s0["setItemCalls"]
+    _assert_theme_state(s1, pref="light", theme="light")
+    _assert_theme_state(s2, pref="light", theme="light")
+    assert s2["setItemCalls"] == calls_after_light
+
+    # Click dark -> persists dark and ignores OS switch to light
+    _assert_theme_state(s3, pref="dark", theme="dark")
+    assert s3["storage"]["atc-theme"] == "dark"
+    _assert_theme_state(s4, pref="dark", theme="dark")
+
+    # Click system while OS prefers light -> follows live matchMedia without extra writes
+    _assert_theme_state(s5, pref="system", theme="light")
+    assert s5["storage"]["atc-theme"] == "system"
+    calls_after_system = s5["setItemCalls"]
+    _assert_theme_state(s6, pref="system", theme="dark")
+    _assert_theme_state(s7, pref="system", theme="light")
+    assert s7["setItemCalls"] == calls_after_system
+
+    # Invalid explicit preference normalizes and persists as system
+    _assert_theme_state(s8, pref="system", theme="light")
+    assert s8["storage"]["atc-theme"] == "system"
+
+
+def test_theme_js_storage_sync_including_clear(tmp_path: Path) -> None:
+    head_script, body_script, choices = _render_index_theme_assets(tmp_path)
+    res = _run_theme_js(
+        head_script,
+        body_script,
+        choices,
+        initial_storage={"atc-theme": "dark"},
+        os_prefers_light=False,
+        actions=[
+            {"type": "storage_set", "key": "atc-theme", "value": "light"},
+            {"type": "storage_set", "key": "other-key", "value": "foo"},
+            {"type": "storage_clear"},
+            {"type": "storage_set", "key": "atc-theme", "value": "dark"},
+            {"type": "set_os_light", "matches": True},
+            {"type": "storage_clear"},
+            {"type": "storage_set", "key": "atc-theme", "value": "invalid-val"},
+            {"type": "storage_set", "key": "atc-theme", "value": "dark"},
+            {"type": "storage_remove", "key": "atc-theme"},
+        ],
+    )
+    _assert_theme_state(res["afterLoad"], pref="dark", theme="dark")
+    assert res["afterLoad"]["setItemCalls"] == 0
+    s0, s1, s2, s3, s4, s5, s6, s7, s8 = res["steps"]
+
+    # Another tab sets light
+    _assert_theme_state(s0, pref="light", theme="light")
+    # Unrelated key change is ignored
+    _assert_theme_state(s1, pref="light", theme="light")
+    # localStorage.clear() (e.key === null) resets to system (OS dark)
+    _assert_theme_state(s2, pref="system", theme="dark")
+    assert s2["storage"] == {}
+    # Set dark, switch OS to light, then clear() -> resets to system (OS light)
+    _assert_theme_state(s3, pref="dark", theme="dark")
+    _assert_theme_state(s4, pref="dark", theme="dark")
+    _assert_theme_state(s5, pref="system", theme="light")
+    # Invalid cross-tab value falls back to system
+    _assert_theme_state(s6, pref="system", theme="light")
+    # Removing the theme key resets to system
+    _assert_theme_state(s7, pref="dark", theme="dark")
+    _assert_theme_state(s8, pref="system", theme="light")
+
+    # Cross-tab sync never writes back to localStorage
+    assert s8["setItemCalls"] == 0
 
 
 def test_escalation_banner_audit_and_retry_with_guidance(tmp_path: Path) -> None:
